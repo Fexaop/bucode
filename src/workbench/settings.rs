@@ -572,6 +572,7 @@ impl Workbench {
                             placeholder: "Type a shell command and press Enter".to_string(),
                             purpose: InputPurpose::TerminalShell,
                             password: false,
+                            validation_message: None,
                         });
                         this.focus = FocusArea::Input;
                         cx.notify();

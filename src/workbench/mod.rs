@@ -51,7 +51,9 @@ use crate::model::settings::{
 };
 use crate::model::syntax::Language;
 use crate::model::theme::{ColorTheme, IconTheme};
-use crate::model::workspace::{SearchHit, Workspace};
+use crate::model::workspace::{
+    SearchHit, Workspace, copy_path_with_overwrite, move_path, parse_relative_entry_path,
+};
 use crate::services::DebouncedWriter;
 use crate::services::lsp::{CompletionItem, Diagnostic, LspClient, SignatureHelpData};
 use crate::services::marketplace::MarketplaceExtension;
@@ -1505,6 +1507,8 @@ pub enum InputPurpose {
     NewFile,
     NewFolder,
     RenameExplorerEntry,
+    DuplicateActiveFile,
+    RenameActiveFile,
     DebugWatch,
     DebugEditWatch,
     DebugSetVariable,
@@ -1530,6 +1534,14 @@ pub struct ExplorerClipboard {
     pub cut: bool,
 }
 
+/// Target metadata for the active-file Duplicate/Rename input prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveFilePrompt {
+    pub source: PathBuf,
+    pub base: PathBuf,
+    pub relative: String,
+}
+
 #[derive(Debug)]
 pub struct InputState {
     pub title: String,
@@ -1537,6 +1549,7 @@ pub struct InputState {
     pub placeholder: String,
     pub purpose: InputPurpose,
     pub password: bool,
+    pub validation_message: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1620,6 +1633,7 @@ pub enum ConfirmAction {
     DiscardFile { rel_path: std::path::PathBuf, untracked: bool },
     DeletePath { path: PathBuf, is_dir: bool },
     RevertFile(usize),
+    DuplicateActiveFile { source: PathBuf, destination: PathBuf },
 }
 
 #[derive(Debug)]
@@ -2121,6 +2135,8 @@ pub struct Workbench {
     pub context_menu: Option<ContextMenuState>,
     /// Target metadata for the active Explorer new/rename input prompt.
     explorer_prompt: Option<ExplorerPrompt>,
+    /// Target metadata for File: Duplicate/Rename active file prompts.
+    active_file_prompt: Option<ActiveFilePrompt>,
     /// Cut/copied Explorer entries waiting for Paste (or cancel-cut).
     pub explorer_clipboard: Option<ExplorerClipboard>,
     pub find: FindState,
@@ -2430,6 +2446,7 @@ impl Workbench {
             editor_tab_menu_submenus: Vec::new(),
             context_menu: None,
             explorer_prompt: None,
+            active_file_prompt: None,
             explorer_clipboard: None,
             find: FindState::default(),
             dragging: false,
@@ -4675,6 +4692,300 @@ impl Workbench {
         self.open_input(InputPurpose::RenameExplorerEntry, "Rename", &name);
     }
 
+    fn prompt_active_file(&mut self, purpose: InputPurpose) {
+        let title = match purpose {
+            InputPurpose::DuplicateActiveFile => "Duplicate...",
+            InputPurpose::RenameActiveFile => "Rename...",
+            _ => return,
+        };
+        let Some(path) = self
+            .active_doc()
+            .and_then(|open| open.doc.path.clone())
+        else {
+            self.status_message = Some("The active editor must contain a file resource.".into());
+            return;
+        };
+        let source = path.canonicalize().unwrap_or(path);
+        if !source.is_file() {
+            self.status_message = Some("The active editor must contain a file resource.".into());
+            return;
+        }
+        let root = self.workspace.root.clone();
+        let (base, relative) = match root.as_ref() {
+            Some(root) if source.starts_with(root) => {
+                let rel = source
+                    .strip_prefix(root)
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                if rel.is_empty() {
+                    (root.clone(), source.to_string_lossy().into_owned())
+                } else {
+                    (root.clone(), rel)
+                }
+            }
+            _ => {
+                let Some(parent) = source.parent().map(Path::to_path_buf) else {
+                    self.status_message = Some("Cannot determine the parent folder.".into());
+                    return;
+                };
+                let name = source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (parent, name)
+            }
+        };
+        self.active_file_prompt = Some(ActiveFilePrompt {
+            source,
+            base,
+            relative: relative.clone(),
+        });
+        self.open_input(purpose, title, &relative);
+        if let Overlay::Input(state) = &mut self.overlay {
+            state.placeholder = "Enter the new file path".to_string();
+        }
+    }
+
+    fn submit_active_file(&mut self, purpose: InputPurpose, raw: &str, cx: &mut Context<Self>) {
+        let Some(prompt) = self.active_file_prompt.clone() else {
+            return;
+        };
+        let (title, is_duplicate) = match purpose {
+            InputPurpose::DuplicateActiveFile => ("Duplicate...", true),
+            InputPurpose::RenameActiveFile => ("Rename...", false),
+            _ => return,
+        };
+        let placeholder = "Enter the new file path";
+        let value = raw.trim();
+        let parts = match parse_relative_entry_path(value) {
+            Ok(parts) => parts,
+            Err(message) => {
+                self.reopen_input_with_validation(purpose, title, value, placeholder, message);
+                return;
+            }
+        };
+        let normalized = parts.join("/");
+        if normalized == prompt.relative {
+            if is_duplicate {
+                self.reopen_input_with_validation(
+                    purpose,
+                    title,
+                    value,
+                    placeholder,
+                    "The duplicate path must be different from the original.",
+                );
+            } else {
+                self.active_file_prompt = None;
+            }
+            return;
+        }
+        let destination = parts
+            .iter()
+            .fold(prompt.base.clone(), |path, part| path.join(part));
+        if !is_duplicate {
+            if std::fs::symlink_metadata(&destination).is_ok() {
+                self.reopen_input_with_validation(
+                    purpose,
+                    title,
+                    value,
+                    placeholder,
+                    "A file or folder with this path already exists.",
+                );
+                return;
+            }
+            self.active_file_prompt = None;
+            self.rename_active_file(&prompt.source, &destination, cx);
+            return;
+        }
+        if std::fs::symlink_metadata(&destination).is_ok() {
+            let target_name = destination
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| normalized.clone());
+            self.overlay = Overlay::Confirm(ConfirmState {
+                message: format!(
+                    "A file with the name '{target_name}' already exists. Do you want to replace it?"
+                ),
+                action: ConfirmAction::DuplicateActiveFile {
+                    source: prompt.source,
+                    destination,
+                },
+            });
+            return;
+        }
+        self.active_file_prompt = None;
+        self.duplicate_active_file(&prompt.source, &destination, false, cx);
+    }
+
+    fn ensure_active_file_parent(
+        destination: &Path,
+    ) -> std::io::Result<Option<PathBuf>> {
+        let Some(parent) = destination.parent() else {
+            return Ok(None);
+        };
+        if parent.exists() {
+            return Ok(None);
+        }
+        let mut top = parent.to_path_buf();
+        while let Some(up) = top.parent() {
+            if up.exists() {
+                break;
+            }
+            top = up.to_path_buf();
+        }
+        std::fs::create_dir_all(parent)?;
+        Ok(Some(top))
+    }
+
+    fn cleanup_created_parent(created: Option<PathBuf>) {
+        if let Some(dir) = created {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn duplicate_active_file(
+        &mut self,
+        source: &Path,
+        destination: &Path,
+        overwrite: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let source_name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| source.display().to_string());
+        let display = self.rel_path(destination);
+        let created = match Self::ensure_active_file_parent(destination) {
+            Ok(created) => created,
+            Err(err) => {
+                self.status_message = Some(format!("Cannot duplicate {source_name}: {err}"));
+                return;
+            }
+        };
+        let in_workspace = self.workspace.root.as_ref().is_some_and(|root| {
+            source.starts_with(root) && destination.starts_with(root)
+        });
+        let result = if in_workspace {
+            self.workspace
+                .copy_entry_with_overwrite(source, destination, overwrite)
+        } else {
+            copy_path_with_overwrite(source, destination, overwrite)
+        };
+        match result {
+            Ok(path) => {
+                if overwrite {
+                    let dest_key = extensions::canonical_path_key(&path);
+                    if let Some(idx) = self.docs.iter().position(|open| {
+                        open.doc
+                            .path
+                            .as_ref()
+                            .is_some_and(|p| extensions::canonical_path_key(p) == dest_key)
+                    }) {
+                        if !self.docs[idx].doc.dirty {
+                            self.revert_doc_to_disk(idx);
+                        }
+                    }
+                }
+                self.workspace.reload();
+                if let Some(parent) = path.parent() {
+                    if parent.exists() {
+                        self.workspace.expand(parent);
+                    }
+                }
+                self.workspace.reveal(&path);
+                self.workspace.selected = Some(path.clone());
+                self.load_file(&path);
+                self.status_message = Some(format!("Duplicated {source_name} to {display}"));
+                self.focus = FocusArea::Editor;
+                self.schedule_session_save();
+                self.refresh_git(cx);
+            }
+            Err(err) => {
+                Self::cleanup_created_parent(created);
+                self.status_message = Some(format!("Cannot duplicate {source_name}: {err}"));
+                self.focus = FocusArea::Editor;
+            }
+        }
+    }
+
+    fn duplicate_active_file_confirmed(
+        &mut self,
+        source: &Path,
+        destination: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_file_prompt = None;
+        self.duplicate_active_file(source, destination, true, cx);
+    }
+
+    fn duplicate_active_file_after_confirm_cancel(
+        &mut self,
+        _source: &Path,
+        destination: &Path,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self.active_file_prompt.clone() else {
+            return;
+        };
+        let relative = destination
+            .strip_prefix(&prompt.base)
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| destination.to_string_lossy().replace('\\', "/"));
+        self.reopen_input_with_validation(
+            InputPurpose::DuplicateActiveFile,
+            "Duplicate...",
+            &relative,
+            "Enter the new file path",
+            "",
+        );
+    }
+
+    fn rename_active_file(&mut self, source: &Path, destination: &Path, cx: &mut Context<Self>) {
+        let old_display = self.rel_path(source);
+        let new_display = self.rel_path(destination);
+        let created = match Self::ensure_active_file_parent(destination) {
+            Ok(created) => created,
+            Err(err) => {
+                self.status_message = Some(format!("Cannot rename {old_display}: {err}"));
+                self.focus = FocusArea::Editor;
+                return;
+            }
+        };
+        let in_workspace = self.workspace.root.as_ref().is_some_and(|root| {
+            source.starts_with(root) && destination.starts_with(root)
+        });
+        let result = if in_workspace {
+            self.workspace.move_entry(source, destination)
+        } else {
+            move_path(source, destination)
+        };
+        match result {
+            Ok(new_path) => {
+                if new_path != source {
+                    self.apply_explorer_move(source, &new_path);
+                }
+                self.workspace.reload();
+                if let Some(parent) = new_path.parent() {
+                    if parent.exists() {
+                        self.workspace.expand(parent);
+                    }
+                }
+                self.workspace.reveal(&new_path);
+                self.workspace.selected = Some(new_path.clone());
+                self.status_message =
+                    Some(format!("Renamed {old_display} to {new_display}"));
+                self.focus = FocusArea::Editor;
+                self.schedule_session_save();
+                self.refresh_git(cx);
+            }
+            Err(err) => {
+                Self::cleanup_created_parent(created);
+                self.status_message = Some(format!("Cannot rename {old_display}: {err}"));
+                self.focus = FocusArea::Editor;
+            }
+        }
+    }
+
     fn prompt_explorer_delete(&mut self) {
         let Some(root) = self.workspace.root.clone() else {
             self.status_message = Some("Open a folder first".into());
@@ -5167,6 +5478,8 @@ impl Workbench {
             }
             "workbench.action.closeFolder" => self.request_close_folder(cx),
             "file.revert" => self.request_revert_file(),
+            "file.duplicate" => self.prompt_active_file(InputPurpose::DuplicateActiveFile),
+            "file.rename" => self.prompt_active_file(InputPurpose::RenameActiveFile),
             "file.close_editor" => {
                 if self.settings_open {
                     self.settings_open = false;
@@ -5841,6 +6154,12 @@ impl Workbench {
         ) {
             self.explorer_prompt = None;
         }
+        if !matches!(
+            purpose,
+            InputPurpose::DuplicateActiveFile | InputPurpose::RenameActiveFile
+        ) {
+            self.active_file_prompt = None;
+        }
         if purpose != InputPurpose::DebugSetVariable {
             self.debug.set_variable_target = None;
         }
@@ -5859,6 +6178,26 @@ impl Workbench {
             placeholder: "Type a value and press Enter".to_string(),
             purpose,
             password: false,
+            validation_message: None,
+        });
+        self.focus = FocusArea::Input;
+    }
+
+    fn reopen_input_with_validation(
+        &mut self,
+        purpose: InputPurpose,
+        title: &str,
+        value: &str,
+        placeholder: &str,
+        message: &str,
+    ) {
+        self.overlay = Overlay::Input(InputState {
+            title: title.to_string(),
+            value: value.to_string(),
+            placeholder: placeholder.to_string(),
+            purpose,
+            password: false,
+            validation_message: (!message.is_empty()).then(|| message.to_string()),
         });
         self.focus = FocusArea::Input;
     }
@@ -6037,6 +6376,9 @@ impl Workbench {
             }
             InputPurpose::RenameExplorerEntry => {
                 self.submit_explorer_rename(&value, cx);
+            }
+            InputPurpose::DuplicateActiveFile | InputPurpose::RenameActiveFile => {
+                self.submit_active_file(state.purpose, &state.value, cx);
             }
             InputPurpose::TerminalShell => {
                 let value = if value.is_empty() {

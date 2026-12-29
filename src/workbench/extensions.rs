@@ -2238,6 +2238,7 @@ impl Workbench {
             placeholder,
             purpose: InputPurpose::ExtensionInput,
             password,
+            validation_message: None,
         });
         self.focus = FocusArea::Input;
         cx.notify();

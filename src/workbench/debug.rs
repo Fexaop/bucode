@@ -4302,6 +4302,7 @@ impl Workbench {
                     placeholder,
                     purpose: InputPurpose::DebugLaunchInput,
                     password: input.password,
+                    validation_message: None,
                 });
                 self.focus = FocusArea::Input;
             }

@@ -1040,6 +1040,16 @@ impl Workbench {
                 ) {
                     self.pending_save_all = false;
                 }
+                if matches!(
+                    &self.overlay,
+                    Overlay::Input(state)
+                        if matches!(
+                            state.purpose,
+                            InputPurpose::DuplicateActiveFile | InputPurpose::RenameActiveFile
+                        )
+                ) {
+                    self.active_file_prompt = None;
+                }
                 self.overlay = Overlay::None;
                 self.focus = FocusArea::Editor;
             }
@@ -1054,18 +1064,21 @@ impl Workbench {
                     } else {
                         state.value.pop();
                     }
+                    state.validation_message = None;
                 }
             }
             "Delete" => {
                 if mods.control {
                     if let Overlay::Input(state) = &mut self.overlay {
                         super::delete_word_forward(&mut state.value);
+                        state.validation_message = None;
                     }
                 }
             }
             "space" => {
                 if let Overlay::Input(state) = &mut self.overlay {
                     state.value.push(' ');
+                    state.validation_message = None;
                 }
             }
             _ => {
@@ -1074,6 +1087,7 @@ impl Workbench {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
                             if let Overlay::Input(state) = &mut self.overlay {
                                 state.value.push_str(ch);
+                                state.validation_message = None;
                             }
                         }
                     }
@@ -1231,8 +1245,7 @@ impl Workbench {
     ) {
         match e.keystroke.key.as_str() {
             "Escape" => {
-                self.overlay = Overlay::None;
-                cx.notify();
+                self.cancel_confirm(cx);
             }
             "Return" | "KP_Enter" => {
                 self.confirm_choice(true, window, cx);
@@ -1348,12 +1361,38 @@ impl Workbench {
                     self.revert_doc_to_disk(idx);
                 }
             }
+            ConfirmAction::DuplicateActiveFile {
+                source,
+                destination,
+            } => {
+                if save {
+                    self.duplicate_active_file_confirmed(&source, &destination, cx);
+                } else {
+                    // Cancelling the overwrite prompt reopens the Duplicate input
+                    // with the original destination prefilled.
+                    self.duplicate_active_file_after_confirm_cancel(
+                        &source,
+                        &destination,
+                        cx,
+                    );
+                }
+            }
         }
         cx.notify();
     }
 
     pub(crate) fn cancel_confirm(&mut self, cx: &mut Context<Self>) {
-        self.overlay = Overlay::None;
+        if let Overlay::Confirm(state) = std::mem::replace(&mut self.overlay, Overlay::None) {
+            if let ConfirmAction::DuplicateActiveFile {
+                source,
+                destination,
+            } = state.action
+            {
+                self.duplicate_active_file_after_confirm_cancel(&source, &destination, cx);
+                cx.notify();
+                return;
+            }
+        }
         cx.notify();
     }
 
@@ -1621,11 +1660,19 @@ impl Workbench {
         } else {
             input = input.child(state.value.clone());
         }
-        div()
+        let mut panel = div()
             .class("palette-box")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().class("palette-title").child(state.title.clone()))
-            .child(div().class("palette-input-row").child(input))
+            .child(div().class("palette-input-row").child(input));
+        if let Some(validation) = state
+            .validation_message
+            .as_deref()
+            .filter(|message| !message.is_empty())
+        {
+            panel = panel.child(div().class("confirm-message").child(validation.to_string()));
+        }
+        panel
     }
 
     fn render_confirm(&self, state: &ConfirmState, cx: &mut Context<Self>) -> Div {
@@ -1692,6 +1739,17 @@ impl Workbench {
                             this.confirm_choice(true, window, cx)
                         }))
                         .child("Revert"),
+                );
+            }
+            ConfirmAction::DuplicateActiveFile { .. } => {
+                buttons = buttons.child(
+                    div()
+                        .id("confirm-replace")
+                        .class("btn danger")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_choice(true, window, cx)
+                        }))
+                        .child("Replace"),
                 );
             }
         }

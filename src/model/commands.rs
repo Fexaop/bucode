@@ -108,6 +108,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "file.duplicate",
+        title: "Duplicate...",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
+        id: "file.rename",
+        title: "Rename...",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
         id: "file.close_editor",
         title: "Close Editor",
         group: CommandGroup::File,
@@ -1095,6 +1107,8 @@ pub fn canonical_command_id(id: &str) -> &str {
         "workbench.action.files.saveAs" => "file.save_as",
         "workbench.action.files.saveAll" => "file.save_all",
         "workbench.action.files.revert" | "workbench.action.files.revertFile" => "file.revert",
+        "workbench.files.action.duplicateActiveFile" => "file.duplicate",
+        "workbench.files.action.renameActiveFile" => "file.rename",
         "workbench.action.closeActiveEditor" => "file.close_editor",
         "workbench.action.closeAllEditors" => "file.close_all",
         "workbench.action.closeSavedEditors" => "file.close_saved",
@@ -1300,6 +1314,8 @@ mod tests {
         let aliases = [
             ("workbench.action.files.save", "file.save"),
             ("workbench.action.files.saveAll", "file.save_all"),
+            ("workbench.files.action.duplicateActiveFile", "file.duplicate"),
+            ("workbench.files.action.renameActiveFile", "file.rename"),
             ("workbench.action.closeActiveEditor", "file.close_editor"),
             ("explorer.newFile", "explorer.new_file"),
             ("explorer.openToSide", "explorer.open_to_side"),

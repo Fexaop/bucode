@@ -21512,3 +21512,325 @@ fn explorer_cut_copy_paste_and_incremental_naming() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn active_file_duplicate_and_rename_follow_vscode_flows() {
+    let dir = temp_dir("active-file-ops");
+    let root = dir.canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let main = root.join("src/main.rs");
+    let existing = root.join("src/existing.rs");
+    std::fs::write(&main, "fn main() {}\n").unwrap();
+    std::fs::write(&existing, "old content\n").unwrap();
+    std::fs::write(root.join("src/other.txt"), "other\n").unwrap();
+    let cfg = temp_config("active-file-ops");
+    let outside_dir = temp_dir("active-file-outside");
+    let outside = outside_dir.join("outside.txt");
+    std::fs::write(&outside, "outside\n").unwrap();
+
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        let set_input = |cx: &mut App, h: &WindowHandle<Workbench>, value: &str| {
+            let len = match &wb(h, cx).overlay {
+                Overlay::Input(state) => state.value.chars().count(),
+                _ => 0,
+            };
+            for _ in 0..len {
+                cx.simulate_key(w, "", "BackSpace");
+            }
+            type_str(cx, w, value);
+        };
+
+        // No active editor file: the command reports an error instead of
+        // opening an input prompt.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.files.action.duplicateActiveFile", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("must contain a file resource")));
+        }
+
+        // Duplicate uses the workspace-relative path and VS Code input copy.
+        h.update(cx, |wb, _, _| wb.load_file(&main));
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.files.action.duplicateActiveFile", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => {
+                    assert_eq!(state.purpose, InputPurpose::DuplicateActiveFile);
+                    assert_eq!(state.title, "Duplicate...");
+                    assert_eq!(state.value, "src/main.rs");
+                    assert_eq!(state.placeholder, "Enter the new file path");
+                }
+                other => panic!("expected duplicate input, got {other:?}"),
+            }
+        }
+
+        // Invalid paths keep the prompt open with a validation message.
+        set_input(cx, &h, "../escape.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => {
+                    assert_eq!(state.purpose, InputPurpose::DuplicateActiveFile);
+                    assert_eq!(state.value, "../escape.rs");
+                    assert_eq!(
+                        state.validation_message.as_deref(),
+                        Some("The name is not valid as a file or folder name.")
+                    );
+                }
+                other => panic!("expected duplicate input after validation error, got {other:?}"),
+            }
+        }
+        assert!(!root.join("../escape.rs").exists());
+
+        // The duplicate path must differ from the source.
+        set_input(cx, &h, "src/main.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => assert_eq!(
+                    state.validation_message.as_deref(),
+                    Some("The duplicate path must be different from the original.")
+                ),
+                other => panic!("expected duplicate input, got {other:?}"),
+            }
+        }
+
+        // A valid duplicate creates the file, opens it, reveals and selects it.
+        set_input(cx, &h, "src/copy.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let copy = root.join("src/copy.rs");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "fn main() {}\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(copy.as_path())
+            );
+            assert_eq!(wb.workspace.selected.as_deref(), Some(copy.as_path()));
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Duplicated") && m.contains("src/copy.rs")));
+        }
+
+        // Duplicating onto an existing file asks to replace; Cancel returns to
+        // the input with the same path, while Replace overwrites the file.
+        h.update(cx, |wb, _, _| wb.load_file(&main));
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.duplicate", window, cx);
+        });
+        cx.draw(w);
+        set_input(cx, &h, "src/existing.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Confirm(state) => {
+                    assert!(matches!(
+                        state.action,
+                        bucode::workbench::ConfirmAction::DuplicateActiveFile { .. }
+                    ));
+                    assert!(state.message.contains("existing.rs"));
+                    assert!(state.message.contains("replace"));
+                }
+                other => panic!("expected replace confirm, got {other:?}"),
+            }
+        }
+        let cancel = cx
+            .element_bounds(w, "confirm-cancel")
+            .expect("confirm Cancel");
+        cx.simulate_click(
+            w,
+            cancel.origin.x + 8.0,
+            cancel.origin.y + cancel.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "old content\n"
+        );
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => {
+                    assert_eq!(state.purpose, InputPurpose::DuplicateActiveFile);
+                    assert_eq!(state.value, "src/existing.rs");
+                }
+                other => panic!("expected duplicate input after cancel, got {other:?}"),
+            }
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let confirm = cx
+            .element_bounds(w, "confirm-replace")
+            .expect("confirm Replace");
+        cx.simulate_click(
+            w,
+            confirm.origin.x + 8.0,
+            confirm.origin.y + confirm.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "fn main() {}\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(existing.as_path())
+            );
+            assert_eq!(wb.active_doc().unwrap().doc.text(), "fn main() {}\n");
+        }
+
+        // Nested paths create intermediate folders.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.duplicate", window, cx);
+        });
+        cx.draw(w);
+        set_input(cx, &h, "nested/deep/copy2.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let nested = root.join("nested/deep/copy2.rs");
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "fn main() {}\n");
+
+        // Rename prefills the relative path, rejects existing targets, is a
+        // no-op for the same path, and rebases the open document on success.
+        h.update(cx, |wb, _, _| wb.load_file(&main));
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.files.action.renameActiveFile", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => {
+                    assert_eq!(state.purpose, InputPurpose::RenameActiveFile);
+                    assert_eq!(state.title, "Rename...");
+                    assert_eq!(state.value, "src/main.rs");
+                    assert_eq!(state.placeholder, "Enter the new file path");
+                }
+                other => panic!("expected rename input, got {other:?}"),
+            }
+        }
+        set_input(cx, &h, "src/existing.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => {
+                    assert_eq!(state.purpose, InputPurpose::RenameActiveFile);
+                    assert_eq!(
+                        state.validation_message.as_deref(),
+                        Some("A file or folder with this path already exists.")
+                    );
+                }
+                other => panic!("expected rename input, got {other:?}"),
+            }
+        }
+        assert!(main.exists());
+
+        set_input(cx, &h, "src/main.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+        assert!(main.exists());
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.rename", window, cx);
+        });
+        cx.draw(w);
+        set_input(cx, &h, "src/renamed.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let renamed = root.join("src/renamed.rs");
+        assert!(!main.exists());
+        assert_eq!(std::fs::read_to_string(&renamed).unwrap(), "fn main() {}\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(renamed.as_path())
+            );
+            assert_eq!(wb.workspace.selected.as_deref(), Some(renamed.as_path()));
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Renamed") && m.contains("src/renamed.rs")));
+        }
+
+        // A file outside the workspace folder uses its parent as the base and
+        // falls back to direct filesystem copy/move.
+        h.update(cx, |wb, _, _| wb.load_file(&outside));
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.duplicate", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => assert_eq!(state.value, "outside.txt"),
+                other => panic!("expected external duplicate input, got {other:?}"),
+            }
+        }
+        set_input(cx, &h, "outside-copy.txt");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let outside_copy = outside_dir.join("outside-copy.txt");
+        assert_eq!(
+            std::fs::read_to_string(&outside_copy).unwrap(),
+            "outside\n"
+        );
+        assert_eq!(
+            wb(&h, cx)
+                .active_doc()
+                .and_then(|open| open.doc.path.as_deref()),
+            Some(outside_copy.as_path())
+        );
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.rename", window, cx);
+        });
+        cx.draw(w);
+        set_input(cx, &h, "outside-moved.txt");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let outside_moved = outside_dir.join("outside-moved.txt");
+        assert!(!outside_copy.exists());
+        assert_eq!(
+            std::fs::read_to_string(&outside_moved).unwrap(),
+            "outside\n"
+        );
+        assert_eq!(
+            wb(&h, cx)
+                .active_doc()
+                .and_then(|open| open.doc.path.as_deref()),
+            Some(outside_moved.as_path())
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+    let _ = std::fs::remove_dir_all(&outside_dir);
+}

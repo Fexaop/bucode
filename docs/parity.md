@@ -30,7 +30,7 @@ commit.
 
 Every ID in `src/model/commands.rs` (`COMMANDS`) is listed below by group.
 
-**File** — `file.new`, `file.open_file`, `file.open_folder`, `file.save`, `file.save_as`, `file.save_all`, `file.revert`, `file.close_editor`, `file.close_all`, `file.close_saved`, `file.close_others`, `file.close_to_right`, `file.reopen_closed_editor`, `workbench.action.toggleAutoSave`
+**File** — `file.new`, `file.open_file`, `file.open_folder`, `file.save`, `file.save_as`, `file.save_all`, `file.revert`, `file.duplicate`, `file.rename`, `file.close_editor`, `file.close_all`, `file.close_saved`, `file.close_others`, `file.close_to_right`, `file.reopen_closed_editor`, `workbench.action.toggleAutoSave`
 **Workspaces** — `workbench.action.closeFolder`
 **Explorer** — `explorer.new_file`, `explorer.new_folder`, `explorer.rename`, `explorer.delete`, `explorer.refresh`, `explorer.collapse_folders`, `explorer.reveal_active_file`, `explorer.open_to_side`, `explorer.reveal_in_os`, `explorer.copy_path`, `explorer.copy_relative_path`, `explorer.cut`, `explorer.copy`, `explorer.paste`, `explorer.cancel_cut`
 **View** — `view.next_editor`, `view.prev_editor`, `view.split_editor`, `view.split_editor_down`, `view.close_editor_group`, `view.move_editor_to_next_group`, `view.move_editor_to_previous_group`, `view.move_editor_to_new_group`, `editor.toggle_fold`, `editor.fold_all`, `editor.unfold_all`, `view.command_palette`, `view.quick_open`, `view.toggle_sidebar`, `breadcrumbs.toggle`, `editor.action.toggleWordWrap`, `editor.action.toggleMinimap`, `workbench.action.toggleMenuBar`, `workbench.action.toggleActivityBarVisibility`, `workbench.action.toggleStatusbarVisibility`, `view.explorer`, `view.search`, `view.replace`, `view.source_control`, `view.extensions`, `workbench.action.toggleMaximizedPanel`, `workbench.action.toggleZenMode`, `view.toggle_panel`, `view.problems`, `view.output`, `view.debug_console`, `view.chat`, `view.toggle_chat_sidebar`
@@ -58,6 +58,8 @@ keybindings, menus, and extension command references.
 | `workbench.action.files.saveAs` | `file.save_as` | implemented |
 | `workbench.action.files.saveAll` | `file.save_all` | implemented |
 | `workbench.action.files.revert`, `workbench.action.files.revertFile` | `file.revert` | implemented |
+| `workbench.files.action.duplicateActiveFile` | `file.duplicate` | implemented |
+| `workbench.files.action.renameActiveFile` | `file.rename` | implemented |
 | `workbench.action.closeActiveEditor` | `file.close_editor` | implemented |
 | `workbench.action.closeAllEditors` | `file.close_all` | implemented |
 | `workbench.action.closeSavedEditors` | `file.close_saved` | implemented |
@@ -267,7 +269,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Editor groups, split/move/close | implemented | Horizontal/vertical splits, group focus, close group, move tab commands. |
 | Tab drag/reorder | implemented | Pointer drag reorders single-group tabs and moves tabs between split groups with a drop marker; empty source groups collapse. |
 | Tab overflow scrolling | implemented | Tab strip scrolls horizontally with the wheel and reveals the active tab on activation; bar actions stay pinned. |
-| Explorer file operations | partial | Create/rename/delete/copy path/reveal active/open to side/reveal in OS/cut/copy/paste with incremental naming and cut-move rebasing; duplicate/multi-select/drag-drop/undo gaps. |
+| Explorer file operations | partial | Create/rename/delete/copy path/reveal active/open to side/reveal in OS/cut/copy/paste with incremental naming/cut-move rebasing and File: Duplicate/Rename active file; multi-select/drag-drop/undo gaps. |
 | Workspace search and replace | implemented | Filters, include/exclude, regex/whole-word/preserve-case, background replace, atomic writes. |
 | Search editor | gap | Workspace search only; no dedicated search editor. |
 | Quick input / palette / confirm dialogs | partial | Single/multi pick, extension pick/input, confirm flows; full VS Code QuickPick events/buttons and input validation partial. |

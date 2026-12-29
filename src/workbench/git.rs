@@ -693,6 +693,7 @@ impl Workbench {
                         placeholder: "Type a branch name and press Enter".to_string(),
                         purpose: super::InputPurpose::NewBranch,
                         password: false,
+                        validation_message: None,
                     });
                     this.focus = FocusArea::Input;
                     cx.notify();

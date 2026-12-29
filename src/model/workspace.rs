@@ -453,44 +453,21 @@ impl Workspace {
     /// Copy a file, symlink, or directory tree to a new path inside the
     /// workspace without overwriting an existing entry.
     pub fn copy_entry(&self, source: &Path, destination: &Path) -> std::io::Result<PathBuf> {
+        self.copy_entry_with_overwrite(source, destination, false)
+    }
+
+    /// Copy a file, symlink, or directory tree to a path inside the workspace,
+    /// optionally replacing an existing destination (VS Code's Duplicate
+    /// overwrite confirmation).
+    pub fn copy_entry_with_overwrite(
+        &self,
+        source: &Path,
+        destination: &Path,
+        overwrite: bool,
+    ) -> std::io::Result<PathBuf> {
         let source = self.resolve_existing(source)?;
         let destination = self.resolve_destination(destination)?;
-        if source == destination {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "source and destination are the same entry",
-            ));
-        }
-        let source_meta = std::fs::symlink_metadata(&source)?;
-        if source_meta.file_type().is_dir() && destination.starts_with(&source) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "cannot copy a folder into itself",
-            ));
-        }
-        if std::fs::symlink_metadata(&destination).is_ok() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!(
-                    "an entry named {:?} already exists",
-                    destination
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("")
-                ),
-            ));
-        }
-        if let Err(err) = copy_entry_inner(&source, &destination) {
-            if let Ok(meta) = std::fs::symlink_metadata(&destination) {
-                if meta.file_type().is_dir() {
-                    let _ = std::fs::remove_dir_all(&destination);
-                } else {
-                    let _ = std::fs::remove_file(&destination);
-                }
-            }
-            return Err(err);
-        }
-        Ok(destination)
+        copy_path_with_overwrite(&source, &destination, overwrite)
     }
 
     /// Move a file, symlink, or directory tree to a new path inside the
@@ -499,17 +476,33 @@ impl Workspace {
     pub fn move_entry(&self, source: &Path, destination: &Path) -> std::io::Result<PathBuf> {
         let source = self.resolve_existing(source)?;
         let destination = self.resolve_destination(destination)?;
-        if source == destination {
-            return Ok(destination);
-        }
-        let source_meta = std::fs::symlink_metadata(&source)?;
-        if source_meta.file_type().is_dir() && destination.starts_with(&source) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "cannot move a folder into itself",
-            ));
-        }
-        if std::fs::symlink_metadata(&destination).is_ok() {
+        move_path(&source, &destination)
+    }
+}
+
+/// Copy a resolved file, symlink, or directory tree to a destination path,
+/// optionally replacing an existing entry. Shared by workspace-scoped copy and
+/// external active-file Duplicate.
+pub fn copy_path_with_overwrite(
+    source: &Path,
+    destination: &Path,
+    overwrite: bool,
+) -> std::io::Result<PathBuf> {
+    if source == destination {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "source and destination are the same entry",
+        ));
+    }
+    let source_meta = std::fs::symlink_metadata(source)?;
+    if source_meta.file_type().is_dir() && destination.starts_with(source) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot copy a folder into itself",
+        ));
+    }
+    if let Ok(existing) = std::fs::symlink_metadata(destination) {
+        if !overwrite {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!(
@@ -521,40 +514,84 @@ impl Workspace {
                 ),
             ));
         }
-        match std::fs::rename(&source, &destination) {
-            Ok(()) => Ok(destination),
-            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
-                if let Err(err) = copy_entry_inner(&source, &destination) {
-                    if let Ok(meta) = std::fs::symlink_metadata(&destination) {
-                        if meta.file_type().is_dir() {
-                            let _ = std::fs::remove_dir_all(&destination);
-                        } else {
-                            let _ = std::fs::remove_file(&destination);
-                        }
+        if existing.file_type().is_dir() {
+            std::fs::remove_dir_all(destination)?;
+        } else {
+            std::fs::remove_file(destination)?;
+        }
+    }
+    if let Err(err) = copy_entry_inner(source, destination) {
+        if let Ok(meta) = std::fs::symlink_metadata(destination) {
+            if meta.file_type().is_dir() {
+                let _ = std::fs::remove_dir_all(destination);
+            } else {
+                let _ = std::fs::remove_file(destination);
+            }
+        }
+        return Err(err);
+    }
+    Ok(destination.to_path_buf())
+}
+
+/// Move a resolved file, symlink, or directory tree to a destination path
+/// without overwriting an existing entry. Falls back to a copy plus remove
+/// when source and destination are on different filesystems.
+pub fn move_path(source: &Path, destination: &Path) -> std::io::Result<PathBuf> {
+    if source == destination {
+        return Ok(destination.to_path_buf());
+    }
+    let source_meta = std::fs::symlink_metadata(source)?;
+    if source_meta.file_type().is_dir() && destination.starts_with(source) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot move a folder into itself",
+        ));
+    }
+    if std::fs::symlink_metadata(destination).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "an entry named {:?} already exists",
+                destination
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("")
+            ),
+        ));
+    }
+    match std::fs::rename(source, destination) {
+        Ok(()) => Ok(destination.to_path_buf()),
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+            if let Err(err) = copy_entry_inner(source, destination) {
+                if let Ok(meta) = std::fs::symlink_metadata(destination) {
+                    if meta.file_type().is_dir() {
+                        let _ = std::fs::remove_dir_all(destination);
+                    } else {
+                        let _ = std::fs::remove_file(destination);
                     }
-                    return Err(err);
                 }
-                let remove = if source_meta.file_type().is_dir() {
-                    std::fs::remove_dir_all(&source)
-                } else {
-                    std::fs::remove_file(&source)
-                };
-                match remove {
-                    Ok(()) => Ok(destination),
-                    Err(err) => {
-                        // Roll back the copy when the source could not be
-                        // removed so a failed move does not leave two copies.
-                        if destination.is_dir() {
-                            let _ = std::fs::remove_dir_all(&destination);
-                        } else {
-                            let _ = std::fs::remove_file(&destination);
-                        }
-                        Err(err)
+                return Err(err);
+            }
+            let remove = if source_meta.file_type().is_dir() {
+                std::fs::remove_dir_all(source)
+            } else {
+                std::fs::remove_file(source)
+            };
+            match remove {
+                Ok(()) => Ok(destination.to_path_buf()),
+                Err(err) => {
+                    // Roll back the copy when the source could not be removed
+                    // so a failed move does not leave two copies.
+                    if destination.is_dir() {
+                        let _ = std::fs::remove_dir_all(destination);
+                    } else {
+                        let _ = std::fs::remove_file(destination);
                     }
+                    Err(err)
                 }
             }
-            Err(err) => Err(err),
         }
+        Err(err) => Err(err),
     }
 }
 
@@ -817,6 +854,31 @@ pub fn validate_entry_name(name: &str) -> std::io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Parse a relative file path entered for File: Duplicate or File: Rename into
+/// its validated path components. Rejects absolute paths, Windows drive
+/// prefixes, `.`/`..` and invalid entry names, accepting `/` or `\`
+/// separators like VS Code's input box.
+pub fn parse_relative_entry_path(raw: &str) -> Result<Vec<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("A file path must be provided.");
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err("The file path must be relative.");
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return Err("The file path must be relative.");
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split(['/', '\\']) {
+        validate_entry_name(part)
+            .map_err(|_| "The name is not valid as a file or folder name.")?;
+        parts.push(part.to_string());
+    }
+    Ok(parts)
 }
 
 fn push_rows(node: &TreeNode, depth: usize, expanded: &HashSet<PathBuf>, out: &mut Vec<TreeRow>) {
@@ -2939,6 +3001,68 @@ mod tests {
 
         // Copying or moving the workspace root is rejected.
         assert!(ws.copy_entry(&dir, &dir.join("root-copy")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_relative_entry_path_accepts_nested_and_rejects_escapes() {
+        assert_eq!(
+            parse_relative_entry_path("src/deep/file.ts").unwrap(),
+            vec!["src", "deep", "file.ts"]
+        );
+        assert_eq!(
+            parse_relative_entry_path("  src\\nested\\file.rs  ").unwrap(),
+            vec!["src", "nested", "file.rs"]
+        );
+        for bad in [
+            "",
+            "   ",
+            "/absolute/path.ts",
+            "\\absolute\\path.ts",
+            "C:\\Users\\file.ts",
+            "c:file.ts",
+            "../escape.ts",
+            "src/../escape.ts",
+            ".",
+            "a//b",
+            "bad\0name",
+        ] {
+            assert!(
+                parse_relative_entry_path(bad).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_entry_with_overwrite_replaces_existing_destination() {
+        let dir = temp_workspace("copy-overwrite");
+        let mut ws = Workspace::new();
+        ws.open(dir.clone()).unwrap();
+        let src = dir.join("README.md");
+        let dest = dir.join("copy.md");
+        std::fs::write(&dest, "old\n").unwrap();
+        assert_eq!(
+            ws.copy_entry(&src, &dest).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let copied = ws.copy_entry_with_overwrite(&src, &dest, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&copied).unwrap(),
+            "# Hello\nworld\n"
+        );
+        // Directory overwrite replaces the whole tree.
+        let dst_dir = dir.join("src-copy");
+        std::fs::create_dir_all(dst_dir.join("stale")).unwrap();
+        std::fs::write(dst_dir.join("stale/old.txt"), "old").unwrap();
+        let copied = ws
+            .copy_entry_with_overwrite(&dir.join("src"), &dst_dir, true)
+            .unwrap();
+        assert!(!copied.join("stale").exists());
+        assert_eq!(
+            std::fs::read_to_string(copied.join("main.rs")).unwrap(),
+            "fn main() {}\nlet needle = 1;\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
