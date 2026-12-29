@@ -18778,6 +18778,66 @@ fn replace_all_is_a_single_undo_step() {
 }
 
 #[test]
+fn expand_and_shrink_selection_use_local_smart_select_without_lsp() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("smart-select-local");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "fooBar baz\nsecond").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+        });
+        cx.draw(w);
+
+        let mut expand = |expected: Selection| {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("editor.expand_selection_range", window, cx);
+            });
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).docs[0].doc.selection, expected);
+        };
+
+        expand(Selection::between(Position::new(0, 3), Position::new(0, 6)));
+        expand(Selection::between(Position::new(0, 0), Position::new(0, 6)));
+        expand(Selection::between(Position::new(0, 0), Position::new(0, 10)));
+        expand(Selection::between(Position::new(0, 0), Position::new(1, 6)));
+        // Expanding past the full document is a no-op.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.expand_selection_range", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(1, 6))
+        );
+
+        let mut shrink = |expected: Selection| {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("editor.shrink_selection_range", window, cx);
+            });
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).docs[0].doc.selection, expected);
+        };
+        shrink(Selection::between(Position::new(0, 0), Position::new(0, 10)));
+        shrink(Selection::between(Position::new(0, 0), Position::new(0, 6)));
+        shrink(Selection::between(Position::new(0, 3), Position::new(0, 6)));
+        // Shrinking past the word restores the starting cursor.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.shrink_selection_range", window, cx);
+        });
+        cx.draw(w);
+        {
+            let doc = &wb(&h, cx).docs[0].doc;
+            assert_eq!(doc.selection, Selection::new(Position::new(0, 4)));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn expand_line_selection_command_and_multi_cursor() {
     use bucode::model::document::Selection;
 

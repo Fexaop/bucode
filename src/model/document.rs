@@ -1621,6 +1621,325 @@ impl TextDocument {
         self.break_coalesce();
     }
 
+    /// Word range under a cursor for smart selection, honoring the language
+    /// word pattern. Unlike `select_word_at` this does not fall back to
+    /// punctuation or whitespace runs.
+    fn smart_select_word_at(&self, pos: Position) -> Option<(Position, Position)> {
+        let pos = self.clamp_pos(pos);
+        let pattern = self
+            .language
+            .language_configuration()
+            .and_then(|c| c.word_pattern.clone());
+        let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
+        let len = self.line_len(pos.line);
+        if len == 0 {
+            return None;
+        }
+        let line_start = self.rope.line_start(pos.line);
+        let at = |i: usize| self.rope.char_at(line_start + i).unwrap_or('\0');
+        let idx = if pos.col < len && is_word(at(pos.col)) {
+            pos.col
+        } else if pos.col > 0 && is_word(at(pos.col - 1)) {
+            pos.col - 1
+        } else {
+            return None;
+        };
+        let mut s = idx;
+        let mut e = idx + 1;
+        while s > 0 && is_word(at(s - 1)) {
+            s -= 1;
+        }
+        while e < len && is_word(at(e)) {
+            e += 1;
+        }
+        Some((Position::new(pos.line, s), Position::new(pos.line, e)))
+    }
+
+    /// VS Code's `WordSelectionRangeProvider` subword split: camelCase
+    /// humps plus `_`/`-` boundaries.
+    fn smart_select_subword_range(
+        &self,
+        word: (Position, Position),
+        pos: Position,
+    ) -> Option<(Position, Position)> {
+        let (start_pos, end_pos) = word;
+        if start_pos.line != end_pos.line {
+            return None;
+        }
+        let line = self.line(start_pos.line);
+        let chars: Vec<char> = line
+            .chars()
+            .skip(start_pos.col)
+            .take(end_pos.col.saturating_sub(start_pos.col))
+            .collect();
+        if chars.is_empty() {
+            return None;
+        }
+        let offset = pos.col.saturating_sub(start_pos.col).min(chars.len());
+        let mut start = offset as isize;
+        let mut last: Option<char> = None;
+        while start >= 0 {
+            let ch = chars.get(start as usize).copied();
+            if start as usize != offset {
+                if matches!(ch, Some('_') | Some('-')) {
+                    break;
+                }
+            }
+            if let (Some(c), Some(l)) = (ch, last) {
+                if c.is_ascii_lowercase() && l.is_ascii_uppercase() {
+                    break;
+                }
+            }
+            last = ch;
+            start -= 1;
+        }
+        let sub_start = (start + 1) as usize;
+        let mut end = offset;
+        while end < chars.len() {
+            let ch = chars[end];
+            if ch.is_ascii_uppercase() && last.is_some_and(|l| l.is_ascii_lowercase()) {
+                break;
+            }
+            if ch == '_' || ch == '-' {
+                break;
+            }
+            last = Some(ch);
+            end += 1;
+        }
+        if sub_start < end {
+            Some((
+                Position::new(start_pos.line, start_pos.col + sub_start),
+                Position::new(start_pos.line, start_pos.col + end),
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn first_non_whitespace_col(&self, line: usize) -> Option<usize> {
+        self.line(line)
+            .chars()
+            .position(|c| c != ' ' && c != '\t')
+    }
+
+    /// 0-based exclusive end column of the last non-whitespace character,
+    /// matching VS Code's `getLineLastNonWhitespaceColumn` (1-based).
+    fn last_non_whitespace_end_col(&self, line: usize) -> Option<usize> {
+        let text = self.line(line);
+        let total = text.chars().count();
+        text.chars()
+            .rev()
+            .enumerate()
+            .find(|(_, c)| *c != ' ' && *c != '\t')
+            .map(|(rev, _)| total - rev)
+    }
+
+    fn push_bracket_selection_ranges(
+        &self,
+        pos: Position,
+        pairs: &[(char, char)],
+        out: &mut Vec<(Position, Position)>,
+    ) {
+        const BRACKET_SCAN_LIMIT: usize = 300_000;
+        let char_len = self.char_len();
+        let origin = self.offset_of(pos).min(char_len);
+        let mut pending: std::collections::HashMap<char, std::collections::VecDeque<(Position, Position)>> =
+            std::collections::HashMap::new();
+        let mut counts: std::collections::HashMap<char, i32> =
+            std::collections::HashMap::new();
+
+        // Scan right: collect closing brackets that have no matching opener to
+        // their right. These are candidates for enclosing pairs.
+        let right_end = origin.saturating_add(BRACKET_SCAN_LIMIT).min(char_len);
+        let mut off = origin;
+        while off < right_end {
+            let Some(ch) = self.rope.char_at(off) else {
+                break;
+            };
+            if let Some((open, _)) = pairs.iter().find(|(open, _)| *open == ch) {
+                *counts.entry(*open).or_insert(0) += 1;
+            } else if let Some((open, _)) = pairs.iter().find(|(_, close)| *close == ch) {
+                let count = counts.entry(*open).or_insert(0);
+                *count -= 1;
+                if *count < 0 {
+                    *count = 0;
+                    let start = self.position_of_offset(off);
+                    let end = self.position_of_offset(off + 1);
+                    pending.entry(*open).or_default().push_back((start, end));
+                }
+            }
+            off += 1;
+        }
+
+        // Scan left from the cursor: match opening brackets against the
+        // closing brackets collected on the right.
+        counts.clear();
+        let left_start = origin.saturating_sub(BRACKET_SCAN_LIMIT);
+        let mut off = origin;
+        while off > left_start {
+            off -= 1;
+            let Some(ch) = self.rope.char_at(off) else {
+                continue;
+            };
+            if let Some((open, _)) = pairs.iter().find(|(_, close)| *close == ch) {
+                *counts.entry(*open).or_insert(0) += 1;
+            } else if let Some((open, _)) = pairs.iter().find(|(open, _)| *open == ch) {
+                let count = counts.entry(*open).or_insert(0);
+                *count -= 1;
+                if *count < 0 {
+                    *count = 0;
+                    if let Some(closing) = pending
+                        .get_mut(open)
+                        .and_then(|queue| queue.pop_front())
+                    {
+                        let open_start = self.position_of_offset(off);
+                        let open_end = self.position_of_offset(off + 1);
+                        let inner = (open_end, closing.0);
+                        let outer = (open_start, closing.1);
+                        out.push(inner);
+                        out.push(outer);
+                        self.push_bracket_leading(outer, out);
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_bracket_leading(&self, bracket: (Position, Position), out: &mut Vec<(Position, Position)>) {
+        if bracket.0.line == bracket.1.line {
+            return;
+        }
+        let start_line = bracket.0.line;
+        if let Some(col) = self.first_non_whitespace_col(start_line) {
+            if col != bracket.0.col {
+                out.push((Position::new(start_line, col), bracket.1));
+                out.push((Position::new(start_line, 0), bracket.1));
+            }
+        }
+        if start_line > 0 {
+            let above = start_line - 1;
+            if let Some(col) = self.first_non_whitespace_col(above) {
+                let last_col = self.last_non_whitespace_end_col(above);
+                if col == bracket.0.col && last_col.is_some_and(|end| end != col) {
+                    out.push((Position::new(above, col), bracket.1));
+                    out.push((Position::new(above, 0), bracket.1));
+                }
+            }
+        }
+    }
+
+    /// Local fallback matching VS Code smart-select (`expandSelection` /
+    /// `shrinkSelection`) when no language server or extension provider is
+    /// available. Returns nested ranges from innermost to outermost.
+    pub(crate) fn local_selection_ranges(&self, pos: Position) -> Vec<(Position, Position)> {
+        let pos = self.clamp_pos(pos);
+        let mut raw: Vec<(Position, Position)> = Vec::new();
+        let config = self.language.language_configuration();
+        let pairs: Vec<(char, char)> = match config.as_ref().and_then(|c| c.brackets.as_deref()) {
+            Some(list) => list
+                .iter()
+                .filter_map(|(open, close)| {
+                    let mut o = open.chars();
+                    let mut c = close.chars();
+                    let open_ch = o.next()?;
+                    let close_ch = c.next()?;
+                    (o.next().is_none() && c.next().is_none())
+                        .then_some((open_ch, close_ch))
+                })
+                .collect(),
+            None => builtin_bracket_pairs()
+                .iter()
+                .filter_map(|(open, close)| {
+                    Some((open.chars().next()?, close.chars().next()?))
+                })
+                .collect(),
+        };
+        if !pairs.is_empty() {
+            self.push_bracket_selection_ranges(pos, &pairs, &mut raw);
+        }
+        if let Some(word) = self.smart_select_word_at(pos) {
+            if let Some(sub) = self.smart_select_subword_range(word, pos) {
+                raw.push(sub);
+            }
+            raw.push(word);
+        }
+        let line_len = self.line_len(pos.line);
+        if line_len > 0
+            && self.line(pos.line).chars().all(|c| c == ' ' || c == '\t')
+        {
+            raw.push((
+                Position::new(pos.line, 0),
+                Position::new(pos.line, line_len),
+            ));
+        }
+        let last_line = self.line_count().saturating_sub(1);
+        raw.push((
+            Position::new(0, 0),
+            Position::new(last_line, self.line_len(last_line)),
+        ));
+
+        raw.retain(|&(start, end)| start <= pos && pos <= end);
+        raw.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut chain: Vec<(Position, Position)> = Vec::with_capacity(raw.len());
+        for range in raw {
+            let Some(&last) = chain.last() else {
+                chain.push(range);
+                continue;
+            };
+            if range != last && range.0 <= last.0 && last.1 <= range.1 {
+                chain.push(range);
+            }
+        }
+        let Some(&first) = chain.first() else {
+            return chain;
+        };
+        let mut out = Vec::with_capacity(chain.len() + 2);
+        out.push(first);
+        for pair in chain.windows(2) {
+            let prev = pair[0];
+            let cur = pair[1];
+            if cur.0.line != prev.0.line || cur.1.line != prev.1.line {
+                let no_ws = match (
+                    self.first_non_whitespace_col(prev.0.line),
+                    self.last_non_whitespace_end_col(prev.1.line),
+                ) {
+                    (Some(s), Some(e)) => Some((
+                        Position::new(prev.0.line, s),
+                        Position::new(prev.1.line, e),
+                    )),
+                    _ => None,
+                };
+                if let Some(no_ws) = no_ws {
+                    if no_ws != prev
+                        && no_ws.0 <= prev.0
+                        && prev.1 <= no_ws.1
+                        && cur.0 <= no_ws.0
+                        && no_ws.1 <= cur.1
+                        && cur != no_ws
+                    {
+                        out.push(no_ws);
+                    }
+                }
+                let full = (
+                    Position::new(prev.0.line, 0),
+                    Position::new(prev.1.line, self.line_len(prev.1.line)),
+                );
+                if full != prev
+                    && full.0 <= prev.0
+                    && prev.1 <= full.1
+                    && no_ws != Some(full)
+                    && cur.0 <= full.0
+                    && full.1 <= cur.1
+                    && cur != full
+                {
+                    out.push(full);
+                }
+            }
+            out.push(cur);
+        }
+        out
+    }
+
     pub fn select_word_at(&mut self, pos: Position) {
         let pos = self.clamp_pos(pos);
         let pattern = self
@@ -8182,6 +8501,42 @@ mod tests {
         assert_eq!(ch[0].start_utf16, 3);
         assert_eq!(ch[0].end_utf16, 3);
         assert!(d.text() == "a😀Xb");
+    }
+
+    #[test]
+    fn local_selection_ranges_follow_vscode_smart_select() {
+        // camelCase subword -> word -> line -> full document.
+        let d = doc("fooBar baz\nsecond");
+        assert_eq!(
+            d.local_selection_ranges(Position::new(0, 4)),
+            vec![
+                (Position::new(0, 3), Position::new(0, 6)),
+                (Position::new(0, 0), Position::new(0, 6)),
+                (Position::new(0, 0), Position::new(0, 10)),
+                (Position::new(0, 0), Position::new(1, 6)),
+            ]
+        );
+
+        // Bracket pairs wrap the word on a single line.
+        let d = doc("let x = foo(bar);");
+        assert_eq!(
+            d.local_selection_ranges(Position::new(0, 14)),
+            vec![
+                (Position::new(0, 12), Position::new(0, 15)),
+                (Position::new(0, 11), Position::new(0, 16)),
+                (Position::new(0, 0), Position::new(0, 17)),
+            ]
+        );
+
+        // A whitespace-only line is selectable as a range of its own.
+        let d = doc("a\n    \nb");
+        assert_eq!(
+            d.local_selection_ranges(Position::new(1, 2)),
+            vec![
+                (Position::new(1, 0), Position::new(1, 4)),
+                (Position::new(0, 0), Position::new(2, 1)),
+            ]
+        );
     }
 
     #[test]
