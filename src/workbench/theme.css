@@ -3508,6 +3508,142 @@ html, body {
   text-overflow: ellipsis;
 }
 
+/* ---- keyboard shortcuts editor ---------------------------------------- */
+
+.keybindings-hint {
+  padding: 0;
+  align-self: center;
+}
+
+.keybindings-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.keybinding-row {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.keybinding-row:hover {
+  background: var(--hover);
+}
+
+.keybinding-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.keybinding-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg);
+}
+
+.keybinding-command {
+  font-size: 11px;
+  color: var(--fg-dim);
+  font-family: 'JetBrains Mono', monospace;
+}
+
+.keybinding-when {
+  font-size: 10.5px;
+  color: var(--fg-dim);
+}
+
+.keybinding-conflict {
+  font-size: 11px;
+  color: var(--warning-fg, #cca700);
+  padding-top: 2px;
+}
+
+.keybinding-meta {
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+
+.keybinding-source {
+  font-size: 10.5px;
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+
+.keybinding-controls {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.keybinding-key {
+  min-width: 96px;
+  text-align: center;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-family: 'JetBrains Mono', monospace;
+  color: var(--fg);
+  border: 1px solid var(--input-border);
+  border-radius: 3px;
+  background: var(--input-bg);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.keybinding-key:hover {
+  border-color: var(--accent);
+}
+
+.keybinding-key.recording {
+  border-color: var(--accent);
+  color: var(--fg-title);
+  background: var(--selected);
+}
+
+.keybinding-key.unassigned {
+  color: var(--placeholder);
+}
+
+.keybinding-reset {
+  padding: 3px 8px;
+  font-size: 11px;
+  color: var(--fg);
+  border: 1px solid var(--input-border);
+  border-radius: 3px;
+  background: var(--input-bg);
+  cursor: pointer;
+}
+
+.keybinding-reset:hover {
+  border-color: var(--accent);
+  background: var(--hover);
+}
+
+.keybindings-empty {
+  padding: 18px 0;
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+
+.keybindings-recording-banner {
+  flex: none;
+  padding: 6px 30px;
+  font-size: 11.5px;
+  color: var(--fg-title);
+  background: var(--selected);
+  border-top: 1px solid var(--accent);
+}
+
 .settings-content {
   flex: 1;
   min-height: 0;

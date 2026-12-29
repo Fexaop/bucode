@@ -12,6 +12,7 @@ mod editor;
 mod extensions;
 mod git;
 mod icons;
+mod keybindings;
 mod lsp;
 mod multicursor;
 mod navigation;
@@ -34,6 +35,7 @@ use std::rc::Rc;
 
 use blenderui::prelude::*;
 
+pub use keybindings::KeybindingRecording;
 pub use notifications::{
     EXTENSION_NOTIFICATION_SOURCE, NotificationCenter, NotificationFilter, NotificationRecord,
     notifications_state_path,
@@ -132,6 +134,7 @@ pub enum FocusArea {
     Chat,
     ScmInput,
     Settings,
+    Keybindings,
     ExtensionsSearch,
 }
 
@@ -2433,6 +2436,11 @@ pub struct Workbench {
     pub settings_query: String,
     pub settings_scope: SettingsScope,
 
+    /// Graphical Keyboard Shortcuts editor tab.
+    pub keybindings_open: bool,
+    pub keybindings_query: String,
+    pub keybinding_recording: Option<KeybindingRecording>,
+
     pub geom: Geom,
     pub char_w: f32,
     pub char_measured: bool,
@@ -2720,6 +2728,9 @@ impl Workbench {
             settings_open: false,
             settings_query: String::new(),
             settings_scope: SettingsScope::User,
+            keybindings_open: false,
+            keybindings_query: String::new(),
+            keybinding_recording: None,
             geom: Geom::default(),
             char_w: DEFAULT_CHAR_W,
             char_measured: false,
@@ -3117,6 +3128,8 @@ impl Workbench {
                 self.active = Some(i);
                 self.active_webview = None;
                 self.settings_open = false;
+                self.keybindings_open = false;
+                self.keybinding_recording = None;
                 self.note_split_active();
                 self.focus = FocusArea::Editor;
                 self.find.index = 0;
@@ -3130,6 +3143,8 @@ impl Workbench {
                 self.active = Some(idx);
                 self.active_webview = None;
                 self.settings_open = false;
+                self.keybindings_open = false;
+                self.keybinding_recording = None;
                 self.note_split_active();
                 self.focus = FocusArea::Editor;
                 self.find.index = 0;
@@ -3157,6 +3172,8 @@ impl Workbench {
         self.active = Some(self.docs.len() - 1);
         self.active_webview = None;
         self.settings_open = false;
+        self.keybindings_open = false;
+        self.keybinding_recording = None;
         self.note_split_active();
         self.focus = FocusArea::Editor;
         self.schedule_session_save();
@@ -3224,6 +3241,8 @@ impl Workbench {
     pub(super) fn show_global_webview(&mut self, panel_id: &str) {
         self.collapse_split_for_global_view();
         self.settings_open = false;
+        self.keybindings_open = false;
+        self.keybinding_recording = None;
         self.active_webview = Some(panel_id.to_string());
         self.focus = FocusArea::Editor;
     }
@@ -3911,6 +3930,8 @@ impl Workbench {
             self.active = Some(idx);
             self.active_webview = None;
             self.settings_open = false;
+            self.keybindings_open = false;
+            self.keybinding_recording = None;
             self.note_split_active();
             self.focus = FocusArea::Editor;
             self.find.index = 0;
@@ -4044,6 +4065,8 @@ impl Workbench {
         self.active = Some(idx);
         self.active_webview = None;
         self.settings_open = false;
+        self.keybindings_open = false;
+        self.keybinding_recording = None;
         self.note_split_active();
         self.focus = FocusArea::Editor;
         self.find.index = 0;
@@ -4500,6 +4523,8 @@ impl Workbench {
         self.scm_message.clear();
         self.active_webview = None;
         self.settings_open = false;
+        self.keybindings_open = false;
+        self.keybinding_recording = None;
         self.reset_exthost_for_workspace();
         self.closed_editors.clear();
         self.navigation.clear();
@@ -5612,6 +5637,8 @@ impl Workbench {
         self.active = Some(idx);
         self.active_webview = None;
         self.settings_open = false;
+        self.keybindings_open = false;
+        self.keybinding_recording = None;
         self.focus = FocusArea::Editor;
         self.find.index = 0;
         self.workspace.reveal(&path);
@@ -6144,7 +6171,11 @@ impl Workbench {
             "file.duplicate" => self.prompt_active_file(InputPurpose::DuplicateActiveFile),
             "file.rename" => self.prompt_active_file(InputPurpose::RenameActiveFile),
             "file.close_editor" => {
-                if self.settings_open {
+                if self.keybindings_open {
+                    self.keybindings_open = false;
+                    self.keybinding_recording = None;
+                    self.focus = FocusArea::Editor;
+                } else if self.settings_open {
                     self.settings_open = false;
                     self.focus = FocusArea::Editor;
                 } else if let Some(panel_id) = self.active_webview.clone() {
@@ -6760,6 +6791,9 @@ impl Workbench {
                     self.status_message = Some("Open a folder first".into());
                 }
             }
+            "preferences.open_keybindings_ui" => {
+                self.open_keybindings_view(cx);
+            }
             "preferences.open_keybindings" => {
                 let path = user_keybindings_path(&self.config_dir);
                 if !path.exists() {
@@ -6943,6 +6977,8 @@ impl Workbench {
                         self.scm_message.clear();
                         self.active_webview = None;
                         self.settings_open = false;
+                        self.keybindings_open = false;
+                        self.keybinding_recording = None;
                         self.reset_exthost_for_workspace();
                         self.closed_editors.clear();
                         self.navigation.clear();
@@ -7955,7 +7991,10 @@ impl Workbench {
             panel_focus: matches!(focus, FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat),
             input_focus,
             text_input_focus: input_focus
-                || matches!(focus, FocusArea::Editor | FocusArea::Palette),
+                || matches!(
+                    focus,
+                    FocusArea::Editor | FocusArea::Palette | FocusArea::Keybindings
+                ),
             quick_input_visible,
             quick_pick_visible,
             input_box_visible,

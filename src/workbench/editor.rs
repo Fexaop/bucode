@@ -677,6 +677,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.keybinding_recording.is_some() {
+            self.keybinding_record_key(e, cx);
+            return;
+        }
         match &self.overlay {
             Overlay::Palette(_) => {
                 self.palette_key(e, window, cx);
@@ -798,6 +802,7 @@ impl Workbench {
             FocusArea::Chat => self.chat_key(e, window, cx),
             FocusArea::ScmInput => self.scm_key(e, window, cx),
             FocusArea::Settings => self.settings_key(e, cx),
+            FocusArea::Keybindings => self.keybindings_key(e, cx),
             FocusArea::ExtensionsSearch => self.extensions_search_key(e, window, cx),
             FocusArea::Editor => self.editor_key(e, window, cx),
             _ => {}
@@ -2201,7 +2206,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let active_tab = if self.settings_open || self.active_webview.is_some() {
+        let active_tab = if self.settings_open
+            || self.keybindings_open
+            || self.active_webview.is_some()
+        {
             None
         } else if let Some(split) = self.split.as_ref() {
             self.active
@@ -2221,7 +2229,11 @@ impl Workbench {
         } else {
             self.last_active_tab = None;
         }
-        if self.split.is_some() && !self.settings_open && self.active_webview.is_none() {
+        if self.split.is_some()
+            && !self.settings_open
+            && !self.keybindings_open
+            && self.active_webview.is_none()
+        {
             let mut col = div().class("editor-col");
             col = col.child(self.render_editor_groups(window, cx));
             if self.panel_shown() {
@@ -2236,6 +2248,14 @@ impl Workbench {
         }
         if self.settings_open {
             col = col.child(self.render_settings_view(cx));
+            if self.panel_shown() {
+                col = col.child(self.render_panel_resizer(cx));
+                col = col.child(self.render_panel(window, cx));
+            }
+            return col;
+        }
+        if self.keybindings_open {
+            col = col.child(self.render_keybindings_view(cx));
             if self.panel_shown() {
                 col = col.child(self.render_panel_resizer(cx));
                 col = col.child(self.render_panel(window, cx));
@@ -2792,13 +2812,15 @@ impl Workbench {
         self.reveal_pending_tab(window, 0, false, cx);
         let mut scroll = div().id("tabs-scroll-0").class("tabs-scroll");
         let settings_open = self.settings_open;
+        let keybindings_open = self.keybindings_open;
         let webview_active = self.active_webview.is_some();
         let mut visual = 0usize;
         for i in 0..self.docs.len() {
             if drop_index == Some(visual) {
                 scroll = scroll.child(div().class("tab-drop-marker"));
             }
-            let active = !settings_open && !webview_active && self.active == Some(i);
+            let active =
+                !settings_open && !keybindings_open && !webview_active && self.active == Some(i);
             let name = self.doc_display_name(i);
             let dirty = self.docs[i].doc.dirty;
             let lang = self.docs[i].doc.language;
@@ -2811,6 +2833,8 @@ impl Workbench {
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                         this.settings_open = false;
+                        this.keybindings_open = false;
+                        this.keybinding_recording = None;
                         this.active_webview = None;
                         this.activate_doc(i);
                         this.begin_tab_drag(0, i, e.position.x.0, e.position.y.0);
@@ -2821,6 +2845,8 @@ impl Workbench {
                     move |this, e: &ContextMenuEvent, _, cx| {
                         cx.stop_propagation();
                         this.settings_open = false;
+                        this.keybindings_open = false;
+                        this.keybinding_recording = None;
                         this.active_webview = None;
                         this.activate_doc(i);
                         this.context_menu = Some(super::ContextMenuState {
@@ -2890,13 +2916,44 @@ impl Workbench {
                     ),
             );
         }
+        if keybindings_open {
+            scroll = scroll.child(
+                div()
+                    .id("tab-keybindings")
+                    .class("tab active")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_keybindings_view(cx);
+                        }),
+                    )
+                    .child(div().class("tab-top"))
+                    .child(div().class("icon").child(icons::icon(icons::KEYBOARD)))
+                    .child(span().class("tab-name").child("Keyboard Shortcuts"))
+                    .child(
+                        div()
+                            .id("tab-close-keybindings")
+                            .class("tab-close")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_keybindings_view(cx);
+                                }),
+                            )
+                            .child(icons::icon(icons::CLOSE)),
+                    ),
+            );
+        }
         let webviews: Vec<(String, String)> = self
             .ext_webviews
             .values()
             .map(|panel| (panel.id.clone(), panel.title.clone()))
             .collect();
         for (panel_id, title) in webviews {
-            let active = !settings_open && self.active_webview.as_deref() == Some(panel_id.as_str());
+            let active = !settings_open
+                && !keybindings_open
+                && self.active_webview.as_deref() == Some(panel_id.as_str());
             let class = if active { "tab active" } else { "tab" };
             let pid_click = panel_id.clone();
             let pid_menu = panel_id.clone();
@@ -2949,7 +3006,7 @@ impl Workbench {
                     ),
             );
         }
-        let tab_doc = if settings_open || self.active_webview.is_some() {
+        let tab_doc = if settings_open || keybindings_open || self.active_webview.is_some() {
             None
         } else {
             self.active

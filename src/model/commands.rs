@@ -1002,6 +1002,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "preferences.open_keybindings_ui",
+        title: "Open Keyboard Shortcuts",
+        group: CommandGroup::Preferences,
+        keybinding: Some("Ctrl+K Ctrl+S"),
+    },
+    Command {
         id: "preferences.open_keybindings",
         title: "Open Keyboard Shortcuts (JSON)",
         group: CommandGroup::Preferences,
@@ -1170,7 +1176,8 @@ pub fn canonical_command_id(id: &str) -> &str {
         "workbench.action.openGlobalSettings" => "preferences.open_settings_ui",
         "workbench.action.openSettingsJson" => "preferences.open_settings",
         "workbench.action.openWorkspaceSettings" => "preferences.open_workspace_settings",
-        "workbench.action.openGlobalKeybindings" => "preferences.open_keybindings",
+        "workbench.action.openGlobalKeybindings" => "preferences.open_keybindings_ui",
+        "workbench.action.openGlobalKeybindingsFile" => "preferences.open_keybindings",
         "workbench.action.selectTheme" => "preferences.color_theme",
         "workbench.action.selectIconTheme" => "preferences.icon_theme",
         "workbench.action.showAboutDialog" => "help.about",

@@ -39,7 +39,7 @@ Every ID in `src/model/commands.rs` (`COMMANDS`) is listed below by group.
 **Go** — `editor.action.marker.nextInFiles`, `editor.action.marker.prevInFiles`, `go.back`, `go.forward`, `go.definition`, `go.symbol`, `go.workspace_symbol`, `go.to_line`, `editor.action.jumpToBracket`, `go.line_start`, `go.line_end`
 **Run** — `run.start`, `debug.open`, `debug.select_configuration`, `debug.add_watch`, `debug.open_launch`, `debug.create_launch`, `debug.add_inline_breakpoint`, `debug.remove_all_breakpoints`, `run.run_without_debugging`, `run.stop`, `run.restart`, `debug.continue`, `debug.toggle_breakpoint`, `debug.step_over`, `debug.step_into`, `debug.step_out`, `debug.pause`
 **Extensions** — `extensions.install_vsix`
-**Preferences** — `preferences.open_settings`, `preferences.open_settings_ui`, `preferences.open_workspace_settings`, `preferences.open_keybindings`, `preferences.color_theme`, `preferences.icon_theme`
+**Preferences** — `preferences.open_settings`, `preferences.open_settings_ui`, `preferences.open_workspace_settings`, `preferences.open_keybindings_ui`, `preferences.open_keybindings`, `preferences.color_theme`, `preferences.icon_theme`
 **Terminal** — `terminal.toggle`, `terminal.new`
 **Help** — `help.about`
 
@@ -106,7 +106,8 @@ keybindings, menus, and extension command references.
 | `workbench.action.openSettings`, `workbench.action.openGlobalSettings` | `preferences.open_settings_ui` | implemented |
 | `workbench.action.openSettingsJson` | `preferences.open_settings` | implemented |
 | `workbench.action.openWorkspaceSettings` | `preferences.open_workspace_settings` | implemented |
-| `workbench.action.openGlobalKeybindings` | `preferences.open_keybindings` | implemented |
+| `workbench.action.openGlobalKeybindings` | `preferences.open_keybindings_ui` | implemented |
+| `workbench.action.openGlobalKeybindingsFile` | `preferences.open_keybindings` | implemented |
 | `workbench.action.selectTheme` | `preferences.color_theme` | implemented |
 | `workbench.action.selectIconTheme` | `preferences.icon_theme` | implemented |
 | `workbench.action.showAboutDialog` | `help.about` | implemented |
@@ -243,7 +244,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Extension-contributed keybindings | implemented | Loaded before user bindings so user wins. |
 | Context-dependent chords (`when`) | implemented | `when` grammar covers `&&`, `||`, `!`, parentheses, comparisons, regex, and unknown keys. |
 | Full workbench context keys | implemented | Focus, visibility, search/find, quick input, debug, dirty/untitled, multi-selection, terminal, SCM conflict. |
-| Keybinding editor UI | gap | No recording/search/conflict UI yet; JSON editing works. |
+| Keybinding editor UI | implemented | Keyboard Shortcuts page with search, chord recording, duplicate-chord conflict warnings, Reset to defaults, and JSON file sync. |
 | Menu contribution points | partial | Core titlebar/editor/explorer/tab menus exist; extension contribution lookup is being hardened. |
 | Keybinding/context hot-path cache | gap | Parsed `when` expressions are not cached yet; measure before optimizing. |
 

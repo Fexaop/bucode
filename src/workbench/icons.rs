@@ -22,6 +22,7 @@ pub const ARROW_LEFT: &str = "\u{ea9b}";
 pub const ATTACH: &str = "\u{ec34}";
 pub const CHAT_SPARKLE: &str = "\u{ec4f}";
 pub const HISTORY: &str = "\u{ea82}";
+pub const KEYBOARD: &str = "\u{ea65}";
 pub const ARROW_RIGHT: &str = "\u{ea9c}";
 pub const BELL: &str = "\u{eaa2}";
 pub const BELL_DOT: &str = "\u{eb9a}";

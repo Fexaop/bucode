@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use super::commands::{CommandGroup, COMMANDS};
 use super::settings::parse_jsonc;
@@ -1071,6 +1072,108 @@ pub fn parse_sequence(text: &str) -> Option<Vec<Chord>> {
     }
 }
 
+const MAX_USER_KEYBINDINGS_BYTES: u64 = 4 * 1024 * 1024;
+
+fn ensure_user_keybindings_file(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{}: refusing symlinked keybindings file",
+            path.display()
+        )),
+        Ok(meta) if !meta.file_type().is_file() => Err(format!(
+            "{}: keybindings path is not a regular file",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn read_user_keybindings_array(path: &Path) -> Result<Vec<Value>, String> {
+    ensure_user_keybindings_file(path)?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if text.len() as u64 > MAX_USER_KEYBINDINGS_BYTES {
+        return Err(format!(
+            "{}: keybindings file exceeds {MAX_USER_KEYBINDINGS_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let value = parse_jsonc(&text)
+        .map_err(|e| format!("{}: malformed keybindings JSON: {e}", path.display()))?;
+    match value {
+        Value::Array(items) => Ok(items),
+        _ => Err(format!("{}: expected a JSON array", path.display())),
+    }
+}
+
+fn write_user_keybindings_array(path: &Path, items: &[Value]) -> Result<(), String> {
+    let pretty = serde_json::to_string_pretty(&Value::Array(items.to_vec()))
+        .map_err(|e| e.to_string())?;
+    crate::services::persist::write_atomic(path, &format!("{pretty}\n"))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Set (or replace) the user keybinding for one command in
+/// `keybindings.json`. Existing positive entries and `-command` removal
+/// markers for the command are replaced so the keyboard shortcuts editor
+/// writes a single authoritative user override per command.
+pub fn write_user_keybinding(
+    path: &Path,
+    key: &str,
+    command: &str,
+    when: Option<&str>,
+) -> Result<(), String> {
+    let key = key.trim();
+    let command = command.trim();
+    if parse_sequence(key).is_none() {
+        return Err(format!("keybindings: cannot parse key {key:?}"));
+    }
+    if command.is_empty() || command.starts_with('-') {
+        return Err("keybindings: invalid command id".to_string());
+    }
+    let mut items = read_user_keybindings_array(path)?;
+    let removal = format!("-{command}");
+    items.retain(|item| {
+        item.get("command")
+            .and_then(Value::as_str)
+            .is_none_or(|existing| existing != command && existing != removal)
+    });
+    let mut entry = Map::new();
+    entry.insert("key".to_string(), Value::String(key.to_string()));
+    entry.insert("command".to_string(), Value::String(command.to_string()));
+    if let Some(when) = when.map(str::trim).filter(|w| !w.is_empty()) {
+        entry.insert("when".to_string(), Value::String(when.to_string()));
+    }
+    items.push(Value::Object(entry));
+    write_user_keybindings_array(path, &items)
+}
+
+/// Remove every user keybinding override for one command (including
+/// `-command` removal markers), restoring the default binding set.
+pub fn remove_user_keybinding(path: &Path, command: &str) -> Result<(), String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Ok(());
+    }
+    let mut items = read_user_keybindings_array(path)?;
+    let removal = format!("-{command}");
+    let before = items.len();
+    items.retain(|item| {
+        item.get("command")
+            .and_then(Value::as_str)
+            .is_none_or(|existing| existing != command && existing != removal)
+    });
+    if items.len() == before {
+        return Ok(());
+    }
+    write_user_keybindings_array(path, &items)
+}
+
 /// One keybinding contributed by an extension manifest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtensionKeybinding {
@@ -2003,6 +2106,53 @@ mod tests {
             km.lookup(&[chord], &ctx_editor()),
             Lookup::Exact("edit.redo".into())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_user_keybinding_replaces_command_and_removal_marker() {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-keys-write-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("User").join("keybindings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"[
+  { "key": "ctrl+alt+s", "command": "file.save", "when": "editorTextFocus" },
+  { "key": "ctrl+shift+p", "command": "file.save" },
+  { "key": "ctrl+shift+p", "command": "-file.save" },
+  { "key": "ctrl+shift+p", "command": "file.save_all" }
+]"#,
+        )
+        .unwrap();
+
+        write_user_keybinding(&path, "ctrl+k ctrl+s", "file.save", None).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let items = value.as_array().unwrap();
+        assert_eq!(items.len(), 2, "{text}");
+        assert_eq!(items[0]["command"], "file.save_all");
+        assert_eq!(items[1]["key"], "ctrl+k ctrl+s");
+        assert_eq!(items[1]["command"], "file.save");
+        assert!(items[1].get("when").is_none());
+
+        // Removing the override leaves unrelated entries untouched.
+        remove_user_keybinding(&path, "file.save").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value.as_array().unwrap().len(), 1);
+        assert_eq!(value[0]["command"], "file.save_all");
+
+        // Invalid key and malformed files are rejected without rewriting.
+        assert!(write_user_keybinding(&path, "ctrl+space+", "file.save", None).is_err());
+        std::fs::write(&path, "not json").unwrap();
+        assert!(write_user_keybinding(&path, "ctrl+k ctrl+s", "file.save", None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

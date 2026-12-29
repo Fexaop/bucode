@@ -240,7 +240,7 @@ fn quick_open_command_palette_and_sidebar() {
         assert_eq!(wb(&h, cx).docs.len(), 0);
 
         // Command palette: Ctrl+Shift+P, filter, Enter runs Toggle Side Bar.
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         assert!(matches!(
             &wb(&h, cx).overlay,
@@ -2070,7 +2070,7 @@ fn settings_keybindings_and_theme_palette() {
         assert!(wb(&h, cx).sidebar_visible);
 
         // Overridden binding: Ctrl+Shift+P now opens Quick Open.
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         assert!(matches!(
             &wb(&h, cx).overlay,
@@ -2118,7 +2118,7 @@ fn editing_and_saving_settings_reloads_them() {
         let w = h.id;
 
         // Open Settings (JSON) from the command palette.
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "open settings");
         cx.draw(w);
@@ -2423,7 +2423,7 @@ fn lsp_diagnostics_completion_hover_definition_and_formatting() {
         })
         .unwrap();
         cx.draw(w);
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "format document");
         cx.draw(w);
@@ -2880,7 +2880,7 @@ exports.deactivate = function () {};
         );
 
         // Formatting via the command palette applies the extension TextEdit.
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "format document");
         cx.draw(w);
@@ -3741,7 +3741,7 @@ exports.deactivate = function () {};
             cx.draw(w);
             cx.run_pending();
         }
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "hello");
         cx.draw(w);
@@ -4783,7 +4783,7 @@ exports.activate = function () {
         cx.draw(w);
 
         // Formatting provider edits apply through the Format Document command.
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "format document");
         cx.draw(w);
@@ -4924,7 +4924,7 @@ exports.activate = function () {
         })
         .unwrap();
         cx.draw(w);
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "format selection");
         cx.draw(w);
@@ -5291,7 +5291,7 @@ exports.activate = function () {
         assert!(cx.element_bounds(w, "signature-popup").is_none());
 
         // Manual Trigger Parameter Hints opens it again from the palette.
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "parameter hints");
         cx.draw(w);
@@ -10905,7 +10905,7 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         cx.draw(w);
         assert_eq!(wb(&h, cx).docs[0].doc.cursor().line, 0);
         // Use palette: Fold All folds fn a; Unfold All restores.
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "Fold All");
         cx.draw(w);
@@ -10913,7 +10913,7 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         cx.draw(w);
         assert!(wb(&h, cx).docs[0].folds.contains(&0), "Fold All via palette");
         assert_eq!(wb(&h, cx).active_row_count(), 3);
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "Unfold All");
         cx.draw(w);
@@ -10925,7 +10925,7 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         // line 2 with Go to Line (Ctrl+G "3").
         cx.simulate_key_with(w, "", "Home", true, false);
         cx.draw(w);
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "Toggle Fold");
         cx.draw(w);
@@ -10962,7 +10962,7 @@ fn multi_cursor_add_edit_backspace_return_and_escape() {
         assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 0));
         // Add cursors on lines 1 and 2 via the command palette.
         for _ in 0..2 {
-            cx.simulate_key_with(w, "", "p", true, true);
+            cx.simulate_key_with(w, "", "k", true, true);
             cx.draw(w);
             type_str(cx, w, "Add Cursor Below");
             cx.draw(w);
@@ -11754,6 +11754,121 @@ fn settings_view_opens_from_bottom_gear_has_scope_search_and_toggles() {
 }
 
 #[test]
+fn keybindings_view_records_searches_conflicts_resets_and_closes() {
+    let dir = temp_dir("keybindings-ui");
+    std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    let file = dir.join("a.txt");
+    let cfg = temp_config("keybindings-ui");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.openGlobalKeybindings", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.keybindings_open);
+            assert!(!wb.settings_open);
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Keybindings);
+        }
+        assert!(cx.element_bounds(w, "tab-keybindings").is_some());
+        assert!(cx.element_bounds(w, "keybindings-page").is_some());
+        assert!(cx.element_bounds(w, "keybindings-search").is_some());
+        assert!(cx.element_bounds(w, "keybindings-list").is_some());
+        assert!(cx.element_bounds(w, "keybindings-row-file.save").is_some());
+        assert_eq!(
+            wb(&h, cx)
+                .keymap
+                .display_for("file.save")
+                .as_deref(),
+            Some("Ctrl+S")
+        );
+
+        // Search filters rows by command id and title.
+        let search = cx.element_bounds(w, "keybindings-search").unwrap();
+        cx.simulate_click(w, search.origin.x + 40.0, search.origin.y + 12.0);
+        cx.draw(w);
+        type_str(cx, w, "file.save");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).keybindings_query, "file.save");
+        assert!(cx.element_bounds(w, "keybindings-row-file.save").is_some());
+        assert!(cx.element_bounds(w, "keybindings-row-preferences.color_theme").is_none());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).keybindings_query, "");
+        assert!(wb(&h, cx).keybindings_open);
+
+        // Record a replacement chord (Ctrl+Shift+K overlaps Delete Line in the editor).
+        let key = cx.element_bounds(w, "keybindings-key-file.save").unwrap();
+        cx.simulate_click(w, key.origin.x + 10.0, key.origin.y + 10.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).keybinding_recording.is_some());
+        assert!(cx.element_bounds(w, "keybindings-recording-banner").is_some());
+        cx.simulate_key_with(w, "", "k", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let recording = wb.keybinding_recording.as_ref().expect("recording");
+            assert_eq!(recording.command, "file.save");
+            assert_eq!(recording.keys.len(), 1);
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(wb(&h, cx).keybinding_recording.is_none());
+        let text = std::fs::read_to_string(cfg.join("User/keybindings.json")).unwrap();
+        assert!(text.contains("\"command\": \"file.save\""), "{text}");
+        assert!(text.to_lowercase().contains("ctrl+shift+k"), "{text}");
+        {
+            let wb = wb(&h, cx);
+            let chord = bucode::model::keymap::Chord::parse("ctrl+shift+k").unwrap();
+            let editor_ctx = bucode::model::keymap::KeyContext {
+                editor_text_focus: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                wb.keymap.lookup(&[chord], &editor_ctx),
+                bucode::model::keymap::Lookup::Exact("file.save".into())
+            );
+        }
+        assert!(cx.element_bounds(w, "keybindings-reset-file.save").is_some());
+        assert!(cx.element_bounds(w, "keybindings-conflict-file.save").is_some());
+
+        // Reset removes the user override and restores the default binding.
+        let reset = cx.element_bounds(w, "keybindings-reset-file.save").unwrap();
+        cx.simulate_click(w, reset.origin.x + 8.0, reset.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let save = bucode::model::keymap::Chord::parse("ctrl+s").unwrap();
+            assert_eq!(
+                wb.keymap.lookup(&[save], &wb.key_context()),
+                bucode::model::keymap::Lookup::Exact("file.save".into())
+            );
+            let palette = bucode::model::keymap::Chord::parse("ctrl+shift+p").unwrap();
+            assert_eq!(
+                wb.keymap.lookup(&[palette], &wb.key_context()),
+                bucode::model::keymap::Lookup::Exact("view.command_palette".into())
+            );
+        }
+        assert!(cx.element_bounds(w, "keybindings-conflict-file.save").is_none());
+        assert!(cx.element_bounds(w, "keybindings-reset-file.save").is_none());
+        let text = std::fs::read_to_string(cfg.join("User/keybindings.json")).unwrap();
+        assert!(!text.contains("\"file.save\""), "{text}");
+
+        // Close the Keyboard Shortcuts tab.
+        let close = cx.element_bounds(w, "tab-close-keybindings").unwrap();
+        cx.simulate_click(w, close.origin.x + 5.0, close.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).keybindings_open);
+        assert!(cx.element_bounds(w, "keybindings-page").is_none());
+        assert!(cx.element_bounds(w, "tab-0").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn palette_theme_hover_preview_and_ctrl_backspace() {
     let dir = temp_dir("theme-preview");
     std::fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
@@ -11827,7 +11942,7 @@ fn ctrl_shift_k_deletes_line_separately_from_ctrl_shift_p() {
         assert_eq!(text_of(&h, cx, 0), "one\nthree\n");
         assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(1, 0));
         // Ctrl+Shift+P still opens the command palette.
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         assert!(matches!(
             &wb(&h, cx).overlay,
@@ -15015,7 +15130,7 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
         assert!(cx.element_bounds(w, "run-config-0").is_some());
 
         // The configuration picker lists launch.json configurations.
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "Select Debug Configuration");
         cx.draw(w);
@@ -16028,7 +16143,7 @@ exports.activate = async function (context) {
         };
 
         // commandPalette when clauses hide menu.hidden until its context key is true.
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "hidden action");
         cx.draw(w);
@@ -16040,7 +16155,7 @@ exports.activate = async function (context) {
         cx.simulate_key(w, "", "Escape");
         cx.draw(w);
 
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "palette conditional action");
         cx.draw(w);
@@ -16064,7 +16179,7 @@ exports.activate = async function (context) {
         });
         assert!(enabled, "failed to enable menu.hidden context key");
 
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         type_str(cx, w, "hidden action");
         cx.draw(w);
@@ -17101,7 +17216,7 @@ exports.activate = function () {
 
         // Failed extension commandPalette entries neither advertise commands
         // nor hide built-in commands such as file.save.
-        cx.simulate_key_with(w, "", "p", true, true);
+        cx.simulate_key_with(w, "", "k", true, true);
         cx.draw(w);
         let items = match &wb(&h, cx).overlay {
             Overlay::Palette(state) if state.mode == PaletteMode::Command => state.items.clone(),
