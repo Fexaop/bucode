@@ -570,6 +570,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+B"),
     },
     Command {
+        id: "breadcrumbs.toggle",
+        title: "Toggle Breadcrumbs",
+        group: CommandGroup::View,
+        keybinding: None,
+    },
+    Command {
         id: "editor.action.toggleWordWrap",
         title: "Toggle Word Wrap",
         group: CommandGroup::View,

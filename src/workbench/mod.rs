@@ -4515,6 +4515,14 @@ impl Workbench {
             "view.toggle_sidebar" => {
                 self.sidebar_visible = !self.sidebar_visible;
             }
+            "breadcrumbs.toggle" => {
+                let next = !self.settings.breadcrumbs;
+                if self.persist_user_setting("breadcrumbs.enabled", Value::Bool(next)) {
+                    self.settings.breadcrumbs = next;
+                    self.ensure_cursor_visible();
+                    self.clamp_scroll();
+                }
+            }
             "editor.action.toggleWordWrap" => {
                 let base = self.settings.word_wrap;
                 if let Some(open) = self.active_doc_mut() {
