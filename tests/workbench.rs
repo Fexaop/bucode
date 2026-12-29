@@ -12497,6 +12497,118 @@ fn move_editor_commands_change_groups_and_collapse_empty_source() {
 }
 
 #[test]
+fn tab_drag_reorders_single_group_and_moves_between_groups() {
+    let dir = temp_dir("tab-drag");
+    let a = dir.join("a.py");
+    let b = dir.join("b.py");
+    let c = dir.join("c.py");
+    let d = dir.join("d.py");
+    std::fs::write(&a, "def a():\n    return 1\n").unwrap();
+    std::fs::write(&b, "def b():\n    return 2\n").unwrap();
+    std::fs::write(&c, "def c():\n    return 3\n").unwrap();
+    std::fs::write(&d, "def d():\n    return 4\n").unwrap();
+    let cfg = temp_config("tab-drag");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+        for name in ["b.py", "c.py"] {
+            let row = cx
+                .element_bounds(w, &format!("tree-{name}"))
+                .unwrap_or_else(|| panic!("{name} row"));
+            cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+            cx.draw(w);
+        }
+        let doc_names = |cx: &App| -> Vec<String> {
+            wb(&h, cx)
+                .docs
+                .iter()
+                .map(|o| {
+                    o.doc
+                        .path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect()
+        };
+        assert_eq!(doc_names(cx), vec!["a.py", "b.py", "c.py"]);
+
+        // Drag a.py (tab-0) past c.py (tab-2) within the single group.
+        let tab_a = cx.element_bounds(w, "tab-0").unwrap();
+        let tab_c = cx.element_bounds(w, "tab-2").unwrap();
+        let from = (tab_a.origin.x + tab_a.size.width / 2.0, tab_a.origin.y + 12.0);
+        let to = (tab_c.origin.x + tab_c.size.width - 4.0, tab_c.origin.y + 12.0);
+        cx.simulate_drag(w, from, to);
+        cx.draw(w);
+        assert_eq!(doc_names(cx), vec!["b.py", "c.py", "a.py"]);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.tab_drag.is_none());
+            let active = wb.active.expect("active after drag");
+            assert_eq!(
+                wb.docs[active]
+                    .doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name()),
+                Some(std::ffi::OsStr::new("a.py"))
+            );
+        }
+
+        // Drag a.py (now tab-2) back before b.py (tab-0).
+        let tab_a = cx.element_bounds(w, "tab-2").unwrap();
+        let tab_b = cx.element_bounds(w, "tab-0").unwrap();
+        let from = (tab_a.origin.x + tab_a.size.width / 2.0, tab_a.origin.y + 12.0);
+        let to = (tab_b.origin.x + 4.0, tab_b.origin.y + 12.0);
+        cx.simulate_drag(w, from, to);
+        cx.draw(w);
+        assert_eq!(doc_names(cx), vec!["a.py", "b.py", "c.py"]);
+
+        // Split right (duplicating the active a.py into group 1), then open
+        // d.py in the secondary group so it has a second tab.
+        cx.simulate_key_with(w, "\\", "\\", true, false);
+        cx.draw(w);
+        let row_d = cx.element_bounds(w, "tree-d.py").expect("d.py row");
+        cx.simulate_click(w, row_d.origin.x + 40.0, row_d.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().unwrap();
+            assert_eq!(split.groups.len(), 2);
+            assert_eq!(split.groups[1].tabs, vec![0, 3]);
+        }
+
+        // Drag the duplicated a.py from group 1 into group 0 between b.py and
+        // c.py. Group 1 keeps d.py so the split remains open, and group 0
+        // moves its existing a.py tab rather than duplicating it.
+        let tab_a_split = cx.element_bounds(w, "tab-1-0").expect("a tab in group 1");
+        let tab_b = cx.element_bounds(w, "tab-0-1").expect("b tab in group 0");
+        let from = (
+            tab_a_split.origin.x + tab_a_split.size.width / 2.0,
+            tab_a_split.origin.y + 12.0,
+        );
+        let to = (
+            tab_b.origin.x + tab_b.size.width - 3.0,
+            tab_b.origin.y + 12.0,
+        );
+        cx.simulate_drag(w, from, to);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("still split");
+            assert_eq!(split.groups.len(), 2);
+            assert_eq!(split.groups[0].tabs, vec![1, 0, 2]);
+            assert_eq!(split.groups[1].tabs, vec![3]);
+            assert_eq!(wb.active, Some(0));
+            assert_eq!(split.active_group, 0);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn supports_more_than_two_editor_groups_with_focus_resize_close_and_remap() {
     let dir = temp_dir("split-many");
     let a = dir.join("a.py");

@@ -943,6 +943,50 @@ pub enum ResizeDrag {
     Panel,
 }
 
+/// Pointer drag in progress on an editor tab. The drag only becomes active
+/// after the pointer moves past a small threshold so plain clicks keep
+/// behaving as clicks. Drop targets are recomputed from the laid-out tab bars
+/// on each move; no allocation or hit-test work happens while idle.
+#[derive(Clone, Debug)]
+pub struct TabDrag {
+    pub group: usize,
+    pub doc: usize,
+    pub start: (f32, f32),
+    pub pointer: (f32, f32),
+    pub active: bool,
+    pub drop_group: Option<usize>,
+    pub drop_index: Option<usize>,
+}
+
+const TAB_DRAG_THRESHOLD: f32 = 4.0;
+const TAB_DROP_VERTICAL_SLOP: f32 = 24.0;
+
+/// Last rendered rectangle of a tab or tab bar, in window coordinates. Kept
+/// only while a tab drag is in flight because `Window::bounds_of` cannot see
+/// arbitrary elements while an event listener is running.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TabRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl TabRect {
+    fn from_bounds(bounds: Bounds<f32>) -> Self {
+        Self {
+            x: bounds.origin.x,
+            y: bounds.origin.y,
+            w: bounds.size.width,
+            h: bounds.size.height,
+        }
+    }
+
+    fn center_x(&self) -> f32 {
+        self.x + self.w * 0.5
+    }
+}
+
 /// One editor group in a split: its open tab indices and active tab.
 #[derive(Clone, Debug, Default)]
 pub struct EditorGroup {
@@ -2049,6 +2093,9 @@ pub struct Workbench {
     pub sidebar_w: f32,
     pub panel_h: f32,
     pub resize_drag: Option<ResizeDrag>,
+    pub tab_drag: Option<TabDrag>,
+    tab_bar_rects: Vec<TabRect>,
+    tab_rects: Vec<(usize, usize, TabRect)>,
     pub focus: FocusArea,
     pub overlay: Overlay,
     pub menu: Option<CommandGroup>,
@@ -2354,6 +2401,9 @@ impl Workbench {
             sidebar_w: SIDEBAR_W,
             panel_h: PANEL_H,
             resize_drag: None,
+            tab_drag: None,
+            tab_bar_rects: Vec::new(),
+            tab_rects: Vec::new(),
             focus: FocusArea::Editor,
             overlay: Overlay::None,
             menu: None,
@@ -3044,6 +3094,7 @@ impl Workbench {
     /// split grid. Collapse any active split first so the split state never
     /// remains hidden behind those views with stale group tabs and splitters.
     pub(super) fn collapse_split_for_global_view(&mut self) {
+        self.tab_drag = None;
         if self.split.take().is_some() {
             if matches!(self.resize_drag, Some(ResizeDrag::EditorSplit { .. })) {
                 self.resize_drag = None;
@@ -3242,6 +3293,25 @@ impl Workbench {
         if doc >= self.docs.len() {
             return false;
         }
+        if self.split.is_none() {
+            if from_group != 0 || to_group != 0 {
+                return false;
+            }
+            let Some(index) = insert_index else {
+                return false;
+            };
+            let order: Vec<usize> = (0..self.docs.len()).filter(|&i| i != doc).collect();
+            let target = index.min(order.len());
+            if target == doc {
+                return false;
+            }
+            let mut order = order;
+            order.insert(target, doc);
+            self.reorder_docs(&order);
+            self.find.index = 0;
+            self.schedule_session_save();
+            return true;
+        }
         let Some(mut split) = self.split.take() else {
             return false;
         };
@@ -3308,6 +3378,151 @@ impl Workbench {
         self.tab_menu_reset();
         self.schedule_session_save();
         true
+    }
+
+    pub(crate) fn begin_tab_drag(&mut self, group: usize, doc: usize, x: f32, y: f32) {
+        self.tab_drag = Some(TabDrag {
+            group,
+            doc,
+            start: (x, y),
+            pointer: (x, y),
+            active: false,
+            drop_group: None,
+            drop_index: None,
+        });
+    }
+
+    fn update_tab_drag(
+        &mut self,
+        x: f32,
+        y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.tab_drag.as_ref() else {
+            return;
+        };
+        let start = drag.start;
+        let became_active = !drag.active
+            && (x - start.0).powi(2) + (y - start.1).powi(2)
+                >= TAB_DRAG_THRESHOLD * TAB_DRAG_THRESHOLD;
+        let dragged_doc = drag.doc;
+        if became_active {
+            window.set_pointer_capture(cx);
+            if let Some(drag) = self.tab_drag.as_mut() {
+                drag.active = true;
+            }
+        } else if !drag.active {
+            if let Some(drag) = self.tab_drag.as_mut() {
+                drag.pointer = (x, y);
+            }
+            return;
+        }
+        let target = self.tab_drop_target(x, y, dragged_doc);
+        if let Some(drag) = self.tab_drag.as_mut() {
+            drag.pointer = (x, y);
+            drag.drop_group = target.map(|(group, _)| group);
+            drag.drop_index = target.map(|(_, index)| index);
+        }
+    }
+
+    /// Snapshot tab bar/tab rectangles from the last rendered frame while a
+    /// drag is active. Event listeners cannot query arbitrary element bounds
+    /// because the frame is lent out during dispatch.
+    pub(super) fn capture_tab_layout(&mut self, window: &Window) {
+        self.tab_bar_rects.clear();
+        self.tab_rects.clear();
+        let split_mode = self.split.is_some();
+        let group_count = self
+            .split
+            .as_ref()
+            .map(|split| split.groups.len())
+            .unwrap_or(1);
+        for group in 0..group_count {
+            let bar = window
+                .bounds_of(&format!("tabs-bar-{group}"))
+                .map(TabRect::from_bounds)
+                .unwrap_or_default();
+            self.tab_bar_rects.push(bar);
+            if split_mode {
+                let tabs = self
+                    .split
+                    .as_ref()
+                    .map(|split| split.tabs(group).to_vec())
+                    .unwrap_or_default();
+                for doc in tabs {
+                    if let Some(bounds) = window.bounds_of(&format!("tab-{group}-{doc}")) {
+                        self.tab_rects
+                            .push((group, doc, TabRect::from_bounds(bounds)));
+                    }
+                }
+            } else {
+                for doc in 0..self.docs.len() {
+                    if let Some(bounds) = window.bounds_of(&format!("tab-{doc}")) {
+                        self.tab_rects
+                            .push((group, doc, TabRect::from_bounds(bounds)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_tab_drag(&mut self) {
+        let Some(drag) = self.tab_drag.take() else {
+            return;
+        };
+        if !drag.active {
+            return;
+        }
+        if let (Some(group), Some(index)) = (drag.drop_group, drag.drop_index) {
+            self.move_tab_to_group(drag.group, drag.doc, group, Some(index));
+        }
+    }
+
+    /// Resolve the tab bar under the pointer and the insertion index within
+    /// that group's tabs (counting only tabs other than the dragged one, so
+    /// the index applies after the drag source is removed).
+    fn tab_drop_target(&self, x: f32, y: f32, dragged_doc: usize) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, f32)> = None;
+        for (group, bar) in self.tab_bar_rects.iter().enumerate() {
+            if bar.w <= 0.0 || bar.h <= 0.0 {
+                continue;
+            }
+            let left = bar.x;
+            let top = bar.y;
+            let right = left + bar.w;
+            let bottom = top + bar.h;
+            let dx = if x < left {
+                left - x
+            } else if x > right {
+                x - right
+            } else {
+                0.0
+            };
+            let dy = if y < top {
+                top - y
+            } else if y > bottom {
+                y - bottom
+            } else {
+                0.0
+            };
+            if dy > TAB_DROP_VERTICAL_SLOP {
+                continue;
+            }
+            let score = dx * dx + dy * dy;
+            match best {
+                Some((_, best_score)) if best_score <= score => {}
+                _ => best = Some((group, score)),
+            }
+        }
+        let (group, _) = best?;
+        let mut insert = 0usize;
+        for &(rect_group, doc, rect) in &self.tab_rects {
+            if rect_group == group && doc != dragged_doc && x > rect.center_x() {
+                insert += 1;
+            }
+        }
+        Some((group, insert))
     }
 
     /// Move the active editor into a newly created split group to the right.
@@ -7902,9 +8117,12 @@ impl Render for Workbench {
         if let Some(notes) = self.render_notifications(cx) {
             root = root.child(notes);
         }
-        // Only attach window-wide pointer listeners while a splitter drag is
+        if self.tab_drag.is_some() {
+            self.capture_tab_layout(window);
+        }
+        // Only attach window-wide pointer listeners while a pointer drag is
         // active; an idle workbench pays nothing for mouse motion/up events.
-        if self.resize_drag.is_some() {
+        if self.resize_drag.is_some() || self.tab_drag.is_some() {
             let weak = cx.weak_entity();
             root = root.on_mouse_event::<MouseMoveEvent>(move |e, phase, window, app| {
                 if !phase.bubble() {
@@ -7915,6 +8133,11 @@ impl Render for Workbench {
                     if this.resize_drag.is_some() {
                         this.update_resize(x, y, window);
                         cx.notify();
+                        return;
+                    }
+                    if this.tab_drag.is_some() {
+                        this.update_tab_drag(x, y, window, cx);
+                        cx.notify();
                     }
                 });
             });
@@ -7923,7 +8146,15 @@ impl Render for Workbench {
                     return;
                 }
                 weak.update(app, |this, cx| {
+                    let mut changed = false;
                     if this.resize_drag.take().is_some() {
+                        changed = true;
+                    }
+                    if this.tab_drag.is_some() {
+                        this.finish_tab_drag();
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 });

@@ -2451,10 +2451,26 @@ impl Workbench {
         active_idx: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut bar = div().class("tabs-bar");
+        let drop_index = self.tab_drag.as_ref().and_then(|drag| {
+            (drag.active && drag.drop_group == Some(group))
+                .then_some(drag.drop_index)
+                .flatten()
+        });
+        let bar_class = if drop_index.is_some() {
+            "tabs-bar drop-target"
+        } else {
+            "tabs-bar"
+        };
+        let mut bar = div()
+            .id(format!("tabs-bar-{group}"))
+            .class(bar_class);
+        let mut visual = 0usize;
         for &i in tabs {
             if i >= self.docs.len() {
                 continue;
+            }
+            if drop_index == Some(visual) {
+                bar = bar.child(div().class("tab-drop-marker"));
             }
             let active = active_idx == Some(i);
             let name = self.doc_display_name(i);
@@ -2467,10 +2483,11 @@ impl Workbench {
                 .class(class)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         this.focus_editor_group(group);
                         this.activate_doc(i);
+                        this.begin_tab_drag(group, i, e.position.x.0, e.position.y.0);
                         cx.notify();
                     }),
                 )
@@ -2509,6 +2526,10 @@ impl Workbench {
                     .child(icons::icon(icons::CLOSE)),
             );
             bar = bar.child(tab);
+            visual += 1;
+        }
+        if drop_index == Some(visual) {
+            bar = bar.child(div().class("tab-drop-marker"));
         }
         bar = bar.child(div().class("tabs-spacer"));
         bar.child(self.render_tab_actions(group, active_idx, cx))
@@ -2651,10 +2672,24 @@ impl Workbench {
     }
 
     fn render_tabs(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut bar = div().class("tabs-bar");
+        let drop_index = self.tab_drag.as_ref().and_then(|drag| {
+            (drag.active && drag.drop_group == Some(0))
+                .then_some(drag.drop_index)
+                .flatten()
+        });
+        let bar_class = if drop_index.is_some() {
+            "tabs-bar drop-target"
+        } else {
+            "tabs-bar"
+        };
+        let mut bar = div().id("tabs-bar-0").class(bar_class);
         let settings_open = self.settings_open;
         let webview_active = self.active_webview.is_some();
+        let mut visual = 0usize;
         for i in 0..self.docs.len() {
+            if drop_index == Some(visual) {
+                bar = bar.child(div().class("tab-drop-marker"));
+            }
             let active = !settings_open && !webview_active && self.active == Some(i);
             let name = self.doc_display_name(i);
             let dirty = self.docs[i].doc.dirty;
@@ -2666,10 +2701,11 @@ impl Workbench {
                 .class(class)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                         this.settings_open = false;
                         this.active_webview = None;
                         this.activate_doc(i);
+                        this.begin_tab_drag(0, i, e.position.x.0, e.position.y.0);
                         cx.notify();
                     }),
                 )
@@ -2709,6 +2745,10 @@ impl Workbench {
                     .child(icons::icon(icons::CLOSE)),
             );
             bar = bar.child(tab);
+            visual += 1;
+        }
+        if drop_index == Some(visual) {
+            bar = bar.child(div().class("tab-drop-marker"));
         }
         if settings_open {
             let class = if settings_open { "tab active" } else { "tab" };

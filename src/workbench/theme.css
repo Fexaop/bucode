@@ -1040,6 +1040,18 @@ html, body {
   overflow: hidden;
 }
 
+.tabs-bar.drop-target {
+  background: var(--hover);
+}
+
+.tab-drop-marker {
+  width: 2px;
+  margin: 0 -1px;
+  flex: none;
+  height: 35px;
+  background: var(--accent);
+}
+
 .tab {
   display: flex;
   flex-direction: row;
