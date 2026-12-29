@@ -18694,3 +18694,92 @@ fn replace_all_is_a_single_undo_step() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn expand_line_selection_command_and_multi_cursor() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("expand-line-selection");
+    let file = dir.join("lines.txt");
+    std::fs::write(&file, "alpha\nbeta\ngamma").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 2), false);
+        });
+        cx.draw(w);
+
+        // Ctrl+L selects the current line including its newline.
+        cx.simulate_key_with(w, "", "l", true, false);
+        cx.draw(w);
+        {
+            let doc = &wb(&h, cx).docs[0].doc;
+            assert_eq!(
+                doc.selection,
+                Selection::between(Position::new(0, 0), Position::new(1, 0))
+            );
+            assert_eq!(doc.selected_text(), "alpha\n");
+        }
+
+        // Repeating grows one line at a time and stops at the end of the last line.
+        cx.simulate_key_with(w, "", "l", true, false);
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 0))
+        );
+        cx.simulate_key_with(w, "", "l", true, false);
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 5))
+        );
+        cx.simulate_key_with(w, "", "l", true, false);
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 5))
+        );
+
+        // Multi-cursor expansion maps every cursor/selection without edits.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 1), false);
+            open.extra_cursors = vec![Position::new(2, 2)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("expandLineSelection", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(0, 0), Position::new(1, 0))
+            );
+            assert!(open.extra_cursors.is_empty());
+            assert_eq!(
+                open.extra_selections,
+                vec![Selection::between(Position::new(2, 0), Position::new(2, 5))]
+            );
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("expandLineSelection", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(0, 0), Position::new(2, 0))
+            );
+            assert_eq!(
+                open.extra_selections,
+                vec![Selection::between(Position::new(2, 0), Position::new(2, 5))]
+            );
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

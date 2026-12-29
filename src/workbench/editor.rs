@@ -1188,35 +1188,20 @@ impl Workbench {
     /// Indent or outdent the lines touched by every multi-cursor state as one
     /// atomic edit. For single-cursor documents this falls back to the
     /// existing line commands.
-    pub(super) fn multi_shift_lines(&mut self, is_unshift: bool) -> bool {
-        let Some(open) = self.active_doc_mut() else {
-            return false;
-        };
-        if !open.has_multi_cursor() {
-            return if is_unshift {
-                open.doc.outdent_lines()
-            } else {
-                open.doc.indent_lines()
-            };
-        }
+    fn multi_selection_states(open: &OpenDoc) -> Vec<Selection> {
         let mut states = Vec::with_capacity(
             1 + open.extra_selections.len() + open.extra_cursors.len(),
         );
         states.push(open.doc.selection);
         states.extend(open.extra_selections.iter().copied());
         states.extend(open.extra_cursors.iter().map(|&p| Selection::new(p)));
-        let changed = open.doc.shift_lines_multi(
-            &mut states,
-            is_unshift,
-            TAB_WIDTH,
-            TAB_WIDTH,
-            true,
-            true,
-        );
-        if !changed {
-            return false;
-        }
-        let primary = states[0];
+        states
+    }
+
+    fn store_multi_selection_states(open: &mut OpenDoc, states: Vec<Selection>) {
+        let Some(&primary) = states.first() else {
+            return;
+        };
         open.doc.set_selection(primary.anchor, primary.cursor);
         open.extra_selections.clear();
         open.extra_cursors.clear();
@@ -1242,7 +1227,52 @@ impl Workbench {
             (start, end, s.anchor, s.cursor)
         });
         open.extra_cursors.sort();
+    }
+
+    pub(super) fn multi_shift_lines(&mut self, is_unshift: bool) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            return if is_unshift {
+                open.doc.outdent_lines()
+            } else {
+                open.doc.indent_lines()
+            };
+        }
+        let mut states = Self::multi_selection_states(open);
+        let changed = open.doc.shift_lines_multi(
+            &mut states,
+            is_unshift,
+            TAB_WIDTH,
+            TAB_WIDTH,
+            true,
+            true,
+        );
+        if !changed {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
         true
+    }
+
+    /// VS Code `expandLineSelection` (Ctrl+L): grow every selection one line
+    /// downward from its starting line without modifying the buffer.
+    pub(crate) fn expand_line_selection(&mut self) {
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
+        if !open.has_multi_cursor() {
+            open.doc.expand_line_selection();
+        } else {
+            let states = Self::multi_selection_states(open);
+            let mapped: Vec<Selection> = states
+                .iter()
+                .map(|state| open.doc.expand_line_selection_state(*state))
+                .collect();
+            Self::store_multi_selection_states(open, mapped);
+        }
+        self.ensure_cursor_visible();
     }
 
     fn editor_key(&mut self, e: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -3851,7 +3881,9 @@ impl Workbench {
                             }
                             if let Some(open) = this.active_doc_mut() {
                                 open.clear_multi_cursors();
-                                if e.click_count >= 2 {
+                                if e.click_count >= 3 {
+                                    open.doc.select_line_at(pos.line);
+                                } else if e.click_count == 2 {
                                     open.doc.select_word_at(pos);
                                 } else if e.modifiers.shift {
                                     open.doc.set_cursor(pos, true);

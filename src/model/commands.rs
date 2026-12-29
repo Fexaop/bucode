@@ -624,6 +624,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "expandLineSelection",
+        title: "Expand Line Selection",
+        group: CommandGroup::Selection,
+        keybinding: Some("Ctrl+L"),
+    },
+    Command {
         id: "editor.expand_selection_range",
         title: "Expand Selection",
         group: CommandGroup::Selection,

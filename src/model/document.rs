@@ -1569,6 +1569,34 @@ impl TextDocument {
         self.break_coalesce();
     }
 
+    /// Expand the primary selection to the next line (VS Code's
+    /// `expandLineSelection` / Ctrl+L). The anchor moves to the start of the
+    /// first selected line and the end grows one line down, stopping at the
+    /// end of the last line.
+    pub fn expand_line_selection(&mut self) {
+        let next = self.expand_line_selection_state(self.selection);
+        self.selection = next;
+        self.goal_col = None;
+        self.break_coalesce();
+    }
+
+    pub(crate) fn expand_line_selection_state(&self, selection: Selection) -> Selection {
+        let line_count = self.line_count();
+        if line_count == 0 {
+            return selection;
+        }
+        let (start, end) = selection.normalized();
+        let start_line = start.line.min(line_count - 1);
+        let end_line = end.line.min(line_count - 1);
+        let anchor = Position::new(start_line, 0);
+        let cursor = if end_line + 1 >= line_count {
+            Position::new(end_line, self.line_len(end_line))
+        } else {
+            Position::new(end_line + 1, 0)
+        };
+        Selection::between(anchor, cursor)
+    }
+
     // ---- editing ----------------------------------------------------------
 
     pub(crate) fn end_of_text(start: Position, text: &str) -> Position {
@@ -4971,6 +4999,41 @@ mod tests {
         assert_eq!(d.selected_text(), "bar_baz");
         d.select_line_at(0);
         assert_eq!(d.selected_text(), "foo bar_baz qux");
+    }
+
+    #[test]
+    fn expand_line_selection_grows_to_last_line_end() {
+        let mut d = doc("alpha\nbeta\ngamma");
+        d.set_cursor(Position::new(0, 2), false);
+        d.expand_line_selection();
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(1, 0))
+        );
+        d.expand_line_selection();
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 0))
+        );
+        d.expand_line_selection();
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 5))
+        );
+        // Further expansions keep the whole document selected.
+        d.expand_line_selection();
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 5))
+        );
+
+        // Reversed selections anchor at the start of the first selected line.
+        d.set_selection(Position::new(2, 2), Position::new(1, 1));
+        d.expand_line_selection();
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(1, 0), Position::new(2, 5))
+        );
     }
 
     #[test]
