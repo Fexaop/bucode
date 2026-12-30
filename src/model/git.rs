@@ -21,6 +21,17 @@ pub struct GitChange {
     pub status: char,
 }
 
+/// Multi-step git operation currently in progress (set by conflict/merge state
+/// files inside the repository git directory).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitOperation {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+    Bisect,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitStatus {
     pub is_repo: bool,
@@ -37,6 +48,8 @@ pub struct GitStatus {
     pub recent_commits: Vec<String>,
     /// Stash entries (`stash@{0}: ...`), newest first.
     pub stashes: Vec<String>,
+    /// In-progress merge/rebase/cherry-pick/revert/bisect, if any.
+    pub operation: Option<GitOperation>,
 }
 
 impl GitStatus {
@@ -56,6 +69,7 @@ fn git_command(root: &Path, c_locale: bool) -> Command {
         // Background UI commands must never wait on a terminal credential or
         // commit-message prompt (offline / missing-auth repositories).
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
         .env("GIT_PAGER", "cat");
     if c_locale {
         // Parsed query output (porcelain branch header, line-oriented log and
@@ -282,7 +296,52 @@ fn parse_status_output(out: impl AsRef<[u8]>) -> Option<GitStatus> {
         conflicts,
         recent_commits: Vec::new(),
         stashes: Vec::new(),
+        operation: None,
     })
+}
+
+/// Resolve the repository git directory containing `root` without spawning
+/// git. Handles both regular `.git` directories and worktree/submodule
+/// `gitdir:` pointer files.
+fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
+    for ancestor in root.ancestors() {
+        let dotgit = ancestor.join(".git");
+        if dotgit.is_dir() {
+            return Some(dotgit);
+        }
+        if dotgit.is_file() {
+            let content = std::fs::read_to_string(&dotgit).ok()?;
+            let rest = content.trim().strip_prefix("gitdir:")?.trim();
+            if rest.is_empty() {
+                return None;
+            }
+            let path = Path::new(rest);
+            return Some(if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                ancestor.join(path)
+            });
+        }
+    }
+    None
+}
+
+/// Detect an in-progress sequencer operation from repository state files.
+fn detect_operation(root: &Path) -> Option<GitOperation> {
+    let dir = resolve_git_dir(root)?;
+    if dir.join("rebase-merge").exists() || dir.join("rebase-apply").exists() {
+        Some(GitOperation::Rebase)
+    } else if dir.join("MERGE_HEAD").exists() {
+        Some(GitOperation::Merge)
+    } else if dir.join("CHERRY_PICK_HEAD").exists() {
+        Some(GitOperation::CherryPick)
+    } else if dir.join("REVERT_HEAD").exists() {
+        Some(GitOperation::Revert)
+    } else if dir.join("BISECT_LOG").exists() {
+        Some(GitOperation::Bisect)
+    } else {
+        None
+    }
 }
 
 /// Query only the branch header and working-tree changes for `root` in one
@@ -305,7 +364,11 @@ pub fn query_status_core(root: &Path) -> GitStatus {
         Ok(out) => out,
         Err(_) => return GitStatus::default(),
     };
-    parse_status_output(&out).unwrap_or_default()
+    let mut status = parse_status_output(&out).unwrap_or_default();
+    if status.is_repo {
+        status.operation = detect_operation(root);
+    }
+    status
 }
 
 /// Recent commit summaries and stashes, loaded independently from status.
@@ -654,15 +717,101 @@ pub fn stash_push(root: &Path, message: &str) -> Result<String, String> {
     })
 }
 
+/// Build a safe `stash@{N}` ref; only digits are interpolated.
+fn stash_spec(index: Option<usize>) -> String {
+    format!("stash@{{{}}}", index.unwrap_or(0))
+}
+
+fn stash_result(out: String, fallback: &str) -> String {
+    let first = out.lines().next().unwrap_or(fallback).trim();
+    if first.is_empty() {
+        fallback.to_string()
+    } else {
+        first.to_string()
+    }
+}
+
+pub fn stash_apply(root: &Path, index: Option<usize>) -> Result<String, String> {
+    let spec = stash_spec(index);
+    run_git(root, &["stash", "apply", &spec])
+        .map(|out| stash_result(out, &format!("Applied {spec}")))
+}
+
+pub fn stash_pop_at(root: &Path, index: Option<usize>) -> Result<String, String> {
+    let spec = stash_spec(index);
+    run_git(root, &["stash", "pop", &spec])
+        .map(|out| stash_result(out, &format!("Popped {spec}")))
+}
+
 pub fn stash_pop(root: &Path) -> Result<String, String> {
-    run_git(root, &["stash", "pop"]).map(|out| {
-        let first = out.lines().next().unwrap_or("Popped stash").trim();
-        if first.is_empty() {
-            "Popped stash".to_string()
-        } else {
-            first.to_string()
+    stash_pop_at(root, None)
+}
+
+pub fn stash_drop(root: &Path, index: usize) -> Result<String, String> {
+    let spec = stash_spec(Some(index));
+    run_git(root, &["stash", "drop", &spec])
+        .map(|out| stash_result(out, &format!("Dropped {spec}")))
+}
+
+/// Merge another branch into the current branch. A conflict is a successful
+/// operation state (the repository is now mid-merge) rather than an error.
+pub fn merge_branch(root: &Path, name: &str) -> Result<String, String> {
+    let name = validate_branch_name(name)?;
+    match run_git(root, &["merge", "--no-edit", name]) {
+        Ok(out) => Ok(stash_result(out, &format!("Merged {name}"))),
+        Err(error) => {
+            if detect_operation(root) == Some(GitOperation::Merge) {
+                Ok(format!("Merge of {name} stopped with conflicts"))
+            } else {
+                Err(error)
+            }
         }
-    })
+    }
+}
+
+pub fn merge_abort(root: &Path) -> Result<String, String> {
+    run_git(root, &["merge", "--abort"]).map(|_| "Aborted merge".to_string())
+}
+
+pub fn rebase_onto(root: &Path, name: &str) -> Result<String, String> {
+    let name = validate_branch_name(name)?;
+    match run_git(root, &["rebase", name]) {
+        Ok(out) => Ok(stash_result(out, &format!("Rebased onto {name}"))),
+        Err(error) => {
+            if detect_operation(root) == Some(GitOperation::Rebase) {
+                Ok(format!(
+                    "Rebase onto {name} stopped with conflicts; resolve and continue or abort"
+                ))
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+fn rebase_step(root: &Path, args: &[&str], fallback: &str) -> Result<String, String> {
+    match run_git(root, args) {
+        Ok(out) => Ok(stash_result(out, fallback)),
+        Err(error) => {
+            if detect_operation(root) == Some(GitOperation::Rebase) {
+                Ok("Rebase still in progress".to_string())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+pub fn rebase_continue(root: &Path) -> Result<String, String> {
+    rebase_step(root, &["rebase", "--continue"], "Rebase continued")
+}
+
+pub fn rebase_skip(root: &Path) -> Result<String, String> {
+    rebase_step(root, &["rebase", "--skip"], "Skipped rebase commit")
+}
+
+pub fn rebase_abort(root: &Path) -> Result<String, String> {
+    run_git(root, &["rebase", "--abort"]).map(|_| "Aborted rebase".to_string())
 }
 
 #[cfg(test)]
@@ -803,6 +952,62 @@ mod tests {
         assert_eq!(st.unstaged[0].status, 'M');
         discard(&dir, "a.txt", false).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+
+        // Apply and drop a specific stash entry.
+        std::fs::write(dir.join("a.txt"), "three\n").unwrap();
+        stash_push(&dir, "first").unwrap();
+        std::fs::write(dir.join("a.txt"), "four\n").unwrap();
+        stash_push(&dir, "second").unwrap();
+        let stashes = query_extras(&dir).stashes;
+        assert_eq!(stashes.len(), 2, "{stashes:?}");
+        stash_apply(&dir, Some(1)).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "three\n");
+        discard(&dir, "a.txt", false).unwrap();
+        stash_drop(&dir, 1).unwrap();
+        assert_eq!(query_extras(&dir).stashes.len(), 1);
+        discard(&dir, "a.txt", false).unwrap();
+        stash_pop_at(&dir, Some(0)).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "four\n");
+        discard(&dir, "a.txt", false).unwrap();
+
+        // Merge a branch and detect the in-progress operation on conflict.
+        let main_branch = query_status_core(&dir).branch.unwrap();
+        create_branch(&dir, "topic").unwrap();
+        std::fs::write(dir.join("a.txt"), "topic\n").unwrap();
+        stage(&dir, "a.txt").unwrap();
+        commit(&dir, "topic change").unwrap();
+        checkout_branch(&dir, &main_branch).unwrap();
+        std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+        stage(&dir, "a.txt").unwrap();
+        commit(&dir, "main change").unwrap();
+        let merged = merge_branch(&dir, "topic").unwrap();
+        assert!(merged.contains("conflicts"), "{merged}");
+        let st = query_status_core(&dir);
+        assert_eq!(st.operation, Some(GitOperation::Merge));
+        assert_eq!(st.conflicts.len(), 1);
+        merge_abort(&dir).unwrap();
+        assert_eq!(query_status_core(&dir).operation, None);
+
+        // Rebase detects conflicts and can be continued after resolving.
+        create_branch(&dir, "feature").unwrap();
+        std::fs::write(dir.join("a.txt"), "feature\n").unwrap();
+        stage(&dir, "a.txt").unwrap();
+        commit(&dir, "feature change").unwrap();
+        checkout_branch(&dir, &main_branch).unwrap();
+        std::fs::write(dir.join("a.txt"), "main2\n").unwrap();
+        stage(&dir, "a.txt").unwrap();
+        commit(&dir, "main change 2").unwrap();
+        checkout_branch(&dir, "feature").unwrap();
+        let rebased = rebase_onto(&dir, &main_branch).unwrap();
+        assert!(rebased.contains("conflicts"), "{rebased}");
+        assert_eq!(query_status_core(&dir).operation, Some(GitOperation::Rebase));
+        rebase_abort(&dir).unwrap();
+        assert_eq!(query_status_core(&dir).operation, None);
+        checkout_branch(&dir, &main_branch).unwrap();
+        // Clean rebase onto main succeeds.
+        rebase_onto(&dir, &main_branch).unwrap();
+        assert_eq!(query_status_core(&dir).operation, None);
+        rebase_abort(&dir).ok();
 
         // Untracked discard deletes the file.
         std::fs::write(dir.join("tmp.txt"), "x\n").unwrap();

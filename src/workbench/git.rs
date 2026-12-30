@@ -6,7 +6,7 @@ use std::thread;
 
 use blenderui::prelude::*;
 
-use crate::model::git::{self, GitChange};
+use crate::model::git::{self, GitChange, GitOperation};
 use crate::model::keymap::KeyContext;
 
 use super::extensions::serialize_path_uri;
@@ -31,8 +31,16 @@ pub(super) enum GitAction {
     Push,
     Stash(String),
     StashPop,
+    StashApply(usize),
+    StashDrop(usize),
     CreateBranch(String),
     Checkout(String),
+    MergeBranch(String),
+    MergeAbort,
+    Rebase(String),
+    RebaseContinue,
+    RebaseSkip,
+    RebaseAbort,
 }
 
 struct ActionResult {
@@ -104,6 +112,18 @@ impl GitAction {
                 message,
                 clear_message: false,
             }),
+            GitAction::StashApply(index) => {
+                git::stash_apply(root, Some(index)).map(|message| ActionResult {
+                    message,
+                    clear_message: false,
+                })
+            }
+            GitAction::StashDrop(index) => {
+                git::stash_drop(root, index).map(|message| ActionResult {
+                    message,
+                    clear_message: false,
+                })
+            }
             GitAction::CreateBranch(name) => {
                 git::create_branch(root, &name).map(|message| ActionResult {
                     message,
@@ -112,6 +132,40 @@ impl GitAction {
             }
             GitAction::Checkout(name) => {
                 git::checkout_branch(root, &name).map(|message| ActionResult {
+                    message,
+                    clear_message: false,
+                })
+            }
+            GitAction::MergeBranch(name) => {
+                git::merge_branch(root, &name).map(|message| ActionResult {
+                    message,
+                    clear_message: false,
+                })
+            }
+            GitAction::MergeAbort => git::merge_abort(root).map(|message| ActionResult {
+                message,
+                clear_message: false,
+            }),
+            GitAction::Rebase(name) => {
+                git::rebase_onto(root, &name).map(|message| ActionResult {
+                    message,
+                    clear_message: false,
+                })
+            }
+            GitAction::RebaseContinue => {
+                git::rebase_continue(root).map(|message| ActionResult {
+                    message,
+                    clear_message: false,
+                })
+            }
+            GitAction::RebaseSkip => {
+                git::rebase_skip(root).map(|message| ActionResult {
+                    message,
+                    clear_message: false,
+                })
+            }
+            GitAction::RebaseAbort => {
+                git::rebase_abort(root).map(|message| ActionResult {
                     message,
                     clear_message: false,
                 })
@@ -170,12 +224,20 @@ impl Workbench {
         // stashes load once the Source Control panel is visible (its open,
         // refresh and actions all call back here) or while the branch palette
         // is open, keeping the initial worker to a single git process.
-        let branch_palette_open = matches!(
+        let git_palette_open = matches!(
             &self.overlay,
-            Overlay::Palette(state) if state.mode == PaletteMode::Branches
+            Overlay::Palette(state)
+                if matches!(
+                    state.mode,
+                    PaletteMode::Branches
+                        | PaletteMode::MergeBranch
+                        | PaletteMode::RebaseBranch
+                        | PaletteMode::Stashes
+                        | PaletteMode::StashDrop
+                )
         );
         let include_extras = (self.sidebar_visible && self.sidebar == SidebarView::SourceControl)
-            || branch_palette_open;
+            || git_palette_open;
         let expected_root = root.clone();
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
@@ -215,29 +277,62 @@ impl Workbench {
                             wb.git_branches.clear();
                         }
                         wb.git_status = status;
-                        wb.refresh_branch_palette_items();
+                        wb.refresh_git_palette_items();
                         cx.notify();
                     });
                 });
             });
     }
 
-    /// Rebuild an open branch palette when a background refresh delivers the
-    /// branch list, so opening it before the worker finishes still populates.
-    fn refresh_branch_palette_items(&mut self) {
-        let query = match &self.overlay {
-            Overlay::Palette(state) if state.mode == PaletteMode::Branches => state.query.clone(),
+    /// Rebuild an open git palette when a background refresh delivers the
+    /// branch list or stash list, so opening it before the worker finishes
+    /// still populates.
+    fn refresh_git_palette_items(&mut self) {
+        let (mode, query) = match &self.overlay {
+            Overlay::Palette(state)
+                if matches!(
+                    state.mode,
+                    PaletteMode::Branches
+                        | PaletteMode::MergeBranch
+                        | PaletteMode::RebaseBranch
+                        | PaletteMode::Stashes
+                        | PaletteMode::StashDrop
+                ) =>
+            {
+                (state.mode, state.query.clone())
+            }
             _ => return,
         };
-        let items = self.build_palette_items(PaletteMode::Branches, &query);
+        let items = self.build_palette_items(mode, &query);
         if let Overlay::Palette(state) = &mut self.overlay {
-            if state.mode == PaletteMode::Branches {
+            if state.mode == mode {
                 state.items = items;
                 if state.selected >= state.items.len() {
                     state.selected = state.items.len().saturating_sub(1);
                 }
             }
         }
+    }
+
+    /// Open a git-related picker and refresh its backing data.
+    pub(super) fn open_git_palette(&mut self, mode: PaletteMode, cx: &mut Context<Self>) {
+        self.open_palette(mode);
+        self.refresh_git(cx);
+    }
+
+    /// Show the branch-name prompt used by the SCM menu and command palette.
+    pub(super) fn open_new_branch_input(&mut self) {
+        self.overlay = Overlay::Input(super::InputState {
+            title: "Create Branch".to_string(),
+            value: String::new(),
+            cursor: 0,
+            anchor: None,
+            placeholder: "Type a branch name and press Enter".to_string(),
+            purpose: super::InputPurpose::NewBranch,
+            password: false,
+            validation_message: None,
+        });
+        self.focus = FocusArea::Input;
     }
 
     pub(super) fn run_git_action(&mut self, action: GitAction, cx: &mut Context<Self>) {
@@ -584,6 +679,14 @@ impl Workbench {
         if self.git_status.behind > 0 {
             branch_text.push_str(&format!(" ↓{}", self.git_status.behind));
         }
+        match self.git_status.operation {
+            Some(GitOperation::Merge) => branch_text.push_str(" (Merging)"),
+            Some(GitOperation::Rebase) => branch_text.push_str(" (Rebasing)"),
+            Some(GitOperation::CherryPick) => branch_text.push_str(" (Cherry-Picking)"),
+            Some(GitOperation::Revert) => branch_text.push_str(" (Reverting)"),
+            Some(GitOperation::Bisect) => branch_text.push_str(" (Bisecting)"),
+            None => {}
+        }
         let title_ctx = self.scm_title_context();
         let title_args = self.scm_title_args();
         let title_inline = self.render_menu_inline_actions(
@@ -602,10 +705,9 @@ impl Workbench {
                     .id("scm-branch")
                     .class("scm-branch")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_git(cx);
                         this.scm_more_open = false;
                         this.scm_more_submenus.clear();
-                        this.open_palette(PaletteMode::Branches);
+                        this.open_git_palette(PaletteMode::Branches, cx);
                         cx.notify();
                     }))
                     .child(branch_text),
@@ -684,22 +786,70 @@ impl Workbench {
                     this.run_git_action(GitAction::StashPop, cx);
                     cx.notify();
                 })))
+                .child(item("scm-stash-apply", "Apply Stash...").on_click(cx.listener(|this, _, _, cx| {
+                    this.scm_more_open = false;
+                    this.scm_more_submenus.clear();
+                    this.open_git_palette(PaletteMode::Stashes, cx);
+                    cx.notify();
+                })))
+                .child(item("scm-stash-drop", "Drop Stash...").on_click(cx.listener(|this, _, _, cx| {
+                    this.scm_more_open = false;
+                    this.scm_more_submenus.clear();
+                    this.open_git_palette(PaletteMode::StashDrop, cx);
+                    cx.notify();
+                })))
                 .child(item("scm-new-branch", "Create Branch...").on_click(cx.listener(|this, _, _, cx| {
                     this.scm_more_open = false;
                     this.scm_more_submenus.clear();
-                    this.overlay = Overlay::Input(super::InputState {
-                        title: "Create Branch".to_string(),
-                        value: String::new(),
-                        cursor: 0,
-                        anchor: None,
-                        placeholder: "Type a branch name and press Enter".to_string(),
-                        purpose: super::InputPurpose::NewBranch,
-                        password: false,
-                        validation_message: None,
-                    });
-                    this.focus = FocusArea::Input;
+                    this.open_new_branch_input();
+                    cx.notify();
+                })))
+                .child(item("scm-checkout", "Checkout to Branch...").on_click(cx.listener(|this, _, _, cx| {
+                    this.scm_more_open = false;
+                    this.scm_more_submenus.clear();
+                    this.open_git_palette(PaletteMode::Branches, cx);
+                    cx.notify();
+                })))
+                .child(item("scm-merge", "Merge Branch...").on_click(cx.listener(|this, _, _, cx| {
+                    this.scm_more_open = false;
+                    this.scm_more_submenus.clear();
+                    this.open_git_palette(PaletteMode::MergeBranch, cx);
+                    cx.notify();
+                })))
+                .child(item("scm-rebase", "Rebase Branch...").on_click(cx.listener(|this, _, _, cx| {
+                    this.scm_more_open = false;
+                    this.scm_more_submenus.clear();
+                    this.open_git_palette(PaletteMode::RebaseBranch, cx);
                     cx.notify();
                 })));
+            match self.git_status.operation {
+                Some(GitOperation::Rebase) => {
+                    menu = menu
+                        .child(item("scm-rebase-continue", "Continue Rebase").on_click(cx.listener(|this, _, _, cx| {
+                            this.scm_more_open = false;
+                            this.run_git_action(GitAction::RebaseContinue, cx);
+                            cx.notify();
+                        })))
+                        .child(item("scm-rebase-skip", "Skip Rebase Commit").on_click(cx.listener(|this, _, _, cx| {
+                            this.scm_more_open = false;
+                            this.run_git_action(GitAction::RebaseSkip, cx);
+                            cx.notify();
+                        })))
+                        .child(item("scm-rebase-abort", "Abort Rebase").on_click(cx.listener(|this, _, _, cx| {
+                            this.scm_more_open = false;
+                            this.run_git_action(GitAction::RebaseAbort, cx);
+                            cx.notify();
+                        })));
+                }
+                Some(GitOperation::Merge) => {
+                    menu = menu.child(item("scm-merge-abort", "Abort Merge").on_click(cx.listener(|this, _, _, cx| {
+                        this.scm_more_open = false;
+                        this.run_git_action(GitAction::MergeAbort, cx);
+                        cx.notify();
+                    })));
+                }
+                _ => {}
+            }
             let ext_rows = self.render_scm_title_overflow_extensions(cx);
             if !ext_rows.is_empty() {
                 menu = menu.child(div().class("menu-sep"));

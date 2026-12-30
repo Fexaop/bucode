@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use blenderui::prelude::*;
 use bucode::model::document::Position;
+use bucode::model::git::GitOperation;
 use bucode::model::settings::Theme;
 use bucode::workbench::{
     BREADCRUMB_H, EditorLayout, InputPurpose, LINE_H, Overlay, PaletteMode,
@@ -13849,6 +13850,208 @@ fn source_control_more_menu_branch_stash_and_amend() {
             branches.contains(&initial_branch) && branches.contains("feature"),
             "{branches}"
         );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn source_control_stash_apply_drop_and_merge_rebase_commands() {
+    if !require_git("source_control_stash_apply_drop_and_merge_rebase_commands") {
+        return;
+    }
+    let dir = temp_dir("scm-stash-rebase");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-q", "-m", "initial"]);
+    let main_branch = run(&["symbolic-ref", "--short", "HEAD"]).trim().to_string();
+    let cfg = temp_config("scm-stash-rebase");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("view.source_control", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.is_repo && wb.git_status.branch.is_some()
+        }));
+
+        // Stash twice through palette commands.
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.refresh", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.change_count() == 1
+        }));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.stash", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.change_count() == 0 && wb.git_status.stashes.len() == 1
+        }));
+        std::fs::write(dir.join("a.txt"), "three\n").unwrap();
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.refresh", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.change_count() == 1
+        }));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.stash", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.change_count() == 0 && wb.git_status.stashes.len() == 2
+        }));
+
+        // Apply the newest stash via the Stashes palette.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.stash_apply", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::Palette(state)
+                    if state.mode == PaletteMode::Stashes && state.items.len() == 2
+            )
+        }));
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.change_count() == 1 && wb.git_status.stashes.len() == 2
+        }));
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "three\n");
+        run(&["checkout", "-q", "--", "a.txt"]);
+
+        // Drop the newest stash via the StashDrop palette.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.refresh", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.change_count() == 0
+        }));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.stash_drop", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::Palette(state)
+                    if state.mode == PaletteMode::StashDrop && state.items.len() == 2
+            )
+        }));
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.stashes.len() == 1
+        }));
+        run(&["stash", "clear"]);
+
+        // Merge conflict via the Merge Branch palette, then abort via command.
+        run(&["checkout", "-q", "-b", "topic"]);
+        std::fs::write(dir.join("a.txt"), "topic\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-q", "-m", "topic change"]);
+        run(&["checkout", "-q", &main_branch]);
+        std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-q", "-m", "main change"]);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.refresh", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.change_count() == 0
+                && wb.git_status.branch.as_deref() == Some(main_branch.as_str())
+        }));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.merge", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::Palette(state)
+                    if state.mode == PaletteMode::MergeBranch
+                        && state.items.iter().any(|item| item.label == "topic")
+            )
+        }));
+        type_str(cx, w, "topic");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.operation == Some(GitOperation::Merge)
+                && wb.git_status.conflicts.len() == 1
+        }));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.merge_abort", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.operation.is_none() && wb.git_status.change_count() == 0
+        }));
+
+        // Rebase conflict via the Rebase Branch palette, then abort via command.
+        run(&["checkout", "-q", "topic"]);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.refresh", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.operation.is_none()
+                && wb.git_status.branch.as_deref() == Some("topic")
+        }));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.rebase", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::Palette(state)
+                    if state.mode == PaletteMode::RebaseBranch
+                        && state.items.iter().any(|item| item.label == main_branch)
+            )
+        }));
+        type_str(cx, w, &main_branch);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.operation == Some(GitOperation::Rebase)
+                && wb.git_status.conflicts.len() == 1
+        }));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.rebase_abort", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.operation.is_none() && wb.git_status.conflicts.is_empty()
+        }));
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);

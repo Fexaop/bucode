@@ -568,7 +568,7 @@ impl Workbench {
                     }
                 }
             }
-            PaletteMode::Branches => {
+            PaletteMode::Branches | PaletteMode::MergeBranch | PaletteMode::RebaseBranch => {
                 let current = self.git_status.branch.clone();
                 for branch in &self.git_branches {
                     let label = branch.clone();
@@ -577,7 +577,54 @@ impl Workbench {
                     } else {
                         String::new()
                     };
-                    let payload = PalettePayload::Branch(branch.clone());
+                    let payload = match mode {
+                        PaletteMode::MergeBranch => {
+                            PalettePayload::MergeBranch(branch.clone())
+                        }
+                        PaletteMode::RebaseBranch => {
+                            PalettePayload::RebaseBranch(branch.clone())
+                        }
+                        _ => PalettePayload::Branch(branch.clone()),
+                    };
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
+            PaletteMode::Stashes | PaletteMode::StashDrop => {
+                for (idx, stash) in self.git_status.stashes.iter().enumerate() {
+                    let label = stash.clone();
+                    let detail = if idx == 0 {
+                        "Latest".to_string()
+                    } else {
+                        String::new()
+                    };
+                    let payload = if mode == PaletteMode::StashDrop {
+                        PalettePayload::StashDrop(idx)
+                    } else {
+                        PalettePayload::StashApply(idx)
+                    };
                     if query.is_empty() {
                         scored.push((
                             0,
@@ -1009,6 +1056,22 @@ impl Workbench {
                 }
                 PalettePayload::Branch(branch) => {
                     self.run_git_action(super::git::GitAction::Checkout(branch), cx);
+                    return;
+                }
+                PalettePayload::MergeBranch(branch) => {
+                    self.run_git_action(super::git::GitAction::MergeBranch(branch), cx);
+                    return;
+                }
+                PalettePayload::RebaseBranch(branch) => {
+                    self.run_git_action(super::git::GitAction::Rebase(branch), cx);
+                    return;
+                }
+                PalettePayload::StashApply(index) => {
+                    self.run_git_action(super::git::GitAction::StashApply(index), cx);
+                    return;
+                }
+                PalettePayload::StashDrop(index) => {
+                    self.run_git_action(super::git::GitAction::StashDrop(index), cx);
                     return;
                 }
                 PalettePayload::Theme(theme) => {
@@ -1923,6 +1986,10 @@ impl Workbench {
             PaletteMode::Command => "Type the name of a command to run.".to_string(),
             PaletteMode::QuickOpen => "Search files by name".to_string(),
             PaletteMode::Branches => "Switch to a branch".to_string(),
+            PaletteMode::MergeBranch => "Select a branch to merge into the current branch".to_string(),
+            PaletteMode::RebaseBranch => "Select a branch to rebase the current branch onto".to_string(),
+            PaletteMode::Stashes => "Select a stash to apply".to_string(),
+            PaletteMode::StashDrop => "Select a stash to drop".to_string(),
             PaletteMode::ColorTheme => "Select color theme".to_string(),
             PaletteMode::IconTheme => "Select file icon theme".to_string(),
             PaletteMode::Symbols => "Go to symbol in editor".to_string(),

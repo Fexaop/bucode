@@ -1231,6 +1231,10 @@ pub enum PaletteMode {
     Command,
     QuickOpen,
     Branches,
+    MergeBranch,
+    RebaseBranch,
+    Stashes,
+    StashDrop,
     ColorTheme,
     IconTheme,
     Symbols,
@@ -1341,6 +1345,10 @@ pub enum PalettePayload {
     Command(&'static str),
     File(PathBuf),
     Branch(String),
+    MergeBranch(String),
+    RebaseBranch(String),
+    StashApply(usize),
+    StashDrop(usize),
     Theme(Theme),
     NamedColorTheme(String),
     IconTheme(String),
@@ -7396,6 +7404,25 @@ impl Workbench {
                 self.focused_view = None;
                 self.refresh_git(cx);
             }
+            "git.refresh" => self.refresh_git(cx),
+            "git.fetch" => self.run_git_action(git::GitAction::Fetch, cx),
+            "git.pull" => self.run_git_action(git::GitAction::Pull, cx),
+            "git.push" => self.run_git_action(git::GitAction::Push, cx),
+            "git.stash" => {
+                let message = self.scm_message.trim().to_string();
+                self.run_git_action(git::GitAction::Stash(message), cx);
+            }
+            "git.stash_apply" => self.open_git_palette(PaletteMode::Stashes, cx),
+            "git.stash_pop" => self.run_git_action(git::GitAction::StashPop, cx),
+            "git.stash_drop" => self.open_git_palette(PaletteMode::StashDrop, cx),
+            "git.create_branch" => self.open_new_branch_input(),
+            "git.checkout" => self.open_git_palette(PaletteMode::Branches, cx),
+            "git.merge" => self.open_git_palette(PaletteMode::MergeBranch, cx),
+            "git.merge_abort" => self.run_git_action(git::GitAction::MergeAbort, cx),
+            "git.rebase" => self.open_git_palette(PaletteMode::RebaseBranch, cx),
+            "git.rebase_continue" => self.run_git_action(git::GitAction::RebaseContinue, cx),
+            "git.rebase_skip" => self.run_git_action(git::GitAction::RebaseSkip, cx),
+            "git.rebase_abort" => self.run_git_action(git::GitAction::RebaseAbort, cx),
             "view.search" => {
                 self.sidebar = SidebarView::Search;
                 self.sidebar_visible = true;
