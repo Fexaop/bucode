@@ -889,6 +889,21 @@ function cloneSettings(settings) {
   return sanitizeSettingsObject(settings);
 }
 
+function lookupSettingKeyPath(settings, parts, start) {
+  if (!settings || typeof settings !== 'object') {
+    return { found: false, value: undefined };
+  }
+  for (let take = parts.length - start; take >= 1; take--) {
+    const key = parts.slice(start, start + take).join('.');
+    if (!Object.prototype.hasOwnProperty.call(settings, key)) continue;
+    const value = settings[key];
+    if (start + take === parts.length) return { found: true, value };
+    const nested = lookupSettingKeyPath(value, parts, start + take);
+    if (nested.found) return nested;
+  }
+  return { found: false, value: undefined };
+}
+
 function lookupSettingKey(settings, key) {
   if (!settings || typeof settings !== 'object') return { found: false, value: undefined };
   const text = String(key);
@@ -898,14 +913,56 @@ function lookupSettingKey(settings, key) {
   }
   const parts = text.split('.');
   if (parts.length < 2) return { found: false, value: undefined };
-  let current = settings;
-  for (let index = 0; index < parts.length; index++) {
-    if (!current || typeof current !== 'object' || !Object.prototype.hasOwnProperty.call(current, parts[index])) {
-      return { found: false, value: undefined };
+  return lookupSettingKeyPath(settings, parts, 0);
+}
+
+// Bound recursive schema/settings traversal so giant or malicious configs
+// cannot create unbounded enumeration or contextKey event storms.
+const CONFIG_CONTEXT_MAX_KEY_DEPTH = 8;
+const CONFIG_CONTEXT_MAX_DESCENDANT_KEYS = 1024;
+
+function isLanguageOverrideKey(key) {
+  return typeof key === 'string' && key.startsWith('[');
+}
+
+function collectNestedSettingContextKeys(keys, value, prefix, depth, budget) {
+  if (!isPlainObject(value) || depth >= CONFIG_CONTEXT_MAX_KEY_DEPTH) return;
+  for (const key of Object.keys(value)) {
+    if (budget.remaining <= 0) return;
+    if (typeof key !== 'string' || !key || isUnsafeKey(key)) continue;
+    if (isLanguageOverrideKey(key)) continue;
+    const path = `${prefix}.${key}`;
+    if (!path || isUnsafeKey(path)) continue;
+    budget.remaining -= 1;
+    keys.add(path);
+    const child = value[key];
+    if (isPlainObject(child)) {
+      collectNestedSettingContextKeys(keys, child, path, depth + 1, budget);
     }
-    current = current[parts[index]];
   }
-  return { found: true, value: current };
+}
+
+function schemaContextDefaultFromSchema(schema, depth, budget) {
+  if (!isPlainObject(schema) || depth > CONFIG_CONTEXT_MAX_KEY_DEPTH) return undefined;
+  if (budget.remaining <= 0) return undefined;
+  budget.remaining -= 1;
+  if (Object.prototype.hasOwnProperty.call(schema, 'default')) {
+    const value = cloneJsonValue(schema.default);
+    if (value !== undefined) return value;
+  }
+  const properties = schema.properties;
+  if (!isPlainObject(properties)) return undefined;
+  const out = {};
+  let found = false;
+  for (const key of Object.keys(properties)) {
+    if (budget.remaining <= 0) break;
+    if (!key || isUnsafeKey(key) || isLanguageOverrideKey(key)) continue;
+    const child = schemaContextDefaultFromSchema(properties[key], depth + 1, budget);
+    if (child === undefined) continue;
+    defineSafeKey(out, key, child);
+    found = true;
+  }
+  return found ? out : undefined;
 }
 
 function publishConfigContextKeys() {
@@ -917,14 +974,41 @@ function publishConfigContextKeys() {
   ]);
   const settings =
     state.settings && typeof state.settings === 'object' ? state.settings : {};
+  const nestedBudget = { remaining: CONFIG_CONTEXT_MAX_DESCENDANT_KEYS };
   for (const key of Object.keys(settings)) {
-    if (typeof key === 'string' && key && !isUnsafeKey(key)) keys.add(key);
+    if (typeof key !== 'string' || !key || isUnsafeKey(key)) continue;
+    keys.add(key);
+    if (isLanguageOverrideKey(key)) continue;
+    const value = settings[key];
+    if (isPlainObject(value)) {
+      const depth = key.split('.').length;
+      if (depth < CONFIG_CONTEXT_MAX_KEY_DEPTH) {
+        collectNestedSettingContextKeys(keys, value, key, depth, nestedBudget);
+      }
+    }
   }
   const published = state.publishedConfigKeys;
+  // Keep previously published keys in the candidate set so removing an
+  // uncontributed top-level or nested setting emits its `false` event.
+  for (const fullKey of Object.keys(published)) {
+    if (!fullKey.startsWith('config.')) continue;
+    const key = fullKey.slice('config.'.length);
+    if (key && !isUnsafeKey(key)) keys.add(key);
+  }
+  const schemaDefaultBudget = { remaining: CONFIG_CONTEXT_MAX_DESCENDANT_KEYS };
   for (const key of keys) {
     if (!key || isUnsafeKey(key)) continue;
     let found = lookupSettingKey(settings, key);
     if (!found.found) found = lookupSettingKey(state.configDefaults, key);
+    if (!found.found) {
+      const meta = Object.prototype.hasOwnProperty.call(state.configMeta, key)
+        ? state.configMeta[key]
+        : null;
+      if (meta && isPlainObject(meta)) {
+        const schemaDefault = schemaContextDefaultFromSchema(meta, 0, schemaDefaultBudget);
+        if (schemaDefault !== undefined) found = { found: true, value: schemaDefault };
+      }
+    }
     const fullKey = `config.${key}`;
     if (!found.found || found.value === undefined) {
       if (Object.prototype.hasOwnProperty.call(published, fullKey)) {
@@ -3809,8 +3893,48 @@ function cloneJsonValue(value) {
   return safe === undefined ? undefined : safe;
 }
 
-function recordConfigurationContributions(manifest, extensionId) {
+function recordConfigurationSchemaProperty(key, safeSchema, extensionId, depth, budget) {
+  if (!key || isUnsafeKey(key) || !isPlainObject(safeSchema)) return;
+  if (depth > CONFIG_CONTEXT_MAX_KEY_DEPTH) return;
+  if (!Object.prototype.hasOwnProperty.call(state.configMeta, key)) {
+    defineSafeKey(state.configMeta, key, { ...safeSchema, id: key, extension: extensionId });
+  }
+  if (Object.prototype.hasOwnProperty.call(safeSchema, 'default')) {
+    const alreadyDefined =
+      Object.prototype.hasOwnProperty.call(state.configDefaults, key) ||
+      (depth > 1 && lookupSettingKey(state.configDefaults, key).found);
+    if (!alreadyDefined) {
+      const defaultValue = cloneJsonValue(safeSchema.default);
+      if (defaultValue !== undefined) defineSafeKey(state.configDefaults, key, defaultValue);
+    }
+  }
+  if (depth >= CONFIG_CONTEXT_MAX_KEY_DEPTH) return;
+  const properties = safeSchema.properties;
+  if (!isPlainObject(properties)) return;
+  for (const childKey of Object.keys(properties)) {
+    if (budget.remaining <= 0) break;
+    if (!childKey || isUnsafeKey(childKey) || isLanguageOverrideKey(childKey)) continue;
+    const childSchema = properties[childKey];
+    if (!isPlainObject(childSchema)) continue;
+    const childPath = `${key}.${childKey}`;
+    if (!childPath || isUnsafeKey(childPath)) continue;
+    budget.remaining -= 1;
+    recordConfigurationSchemaProperty(
+      childPath,
+      childSchema,
+      extensionId,
+      depth + 1,
+      budget
+    );
+  }
+}
+
+function recordConfigurationContributions(manifest, extensionId, budget) {
   if (!manifest || !manifest.contributes || typeof manifest.contributes !== 'object') return;
+  const schemaBudget =
+    budget && typeof budget === 'object'
+      ? budget
+      : { remaining: CONFIG_CONTEXT_MAX_DESCENDANT_KEYS };
   const rawConfig = manifest.contributes.configuration;
   const parts = Array.isArray(rawConfig)
     ? rawConfig
@@ -3827,16 +3951,7 @@ function recordConfigurationContributions(manifest, extensionId) {
       if (!schema || typeof schema !== 'object' || Array.isArray(schema)) continue;
       const safeSchema = sanitizeJsonValue(schema, new Set(), 0);
       if (!safeSchema || typeof safeSchema !== 'object' || Array.isArray(safeSchema)) continue;
-      if (!Object.prototype.hasOwnProperty.call(state.configMeta, key)) {
-        defineSafeKey(state.configMeta, key, { ...safeSchema, id: key, extension: extensionId });
-      }
-      if (
-        Object.prototype.hasOwnProperty.call(schema, 'default') &&
-        !Object.prototype.hasOwnProperty.call(state.configDefaults, key)
-      ) {
-        const defaultValue = cloneJsonValue(schema.default);
-        if (defaultValue !== undefined) defineSafeKey(state.configDefaults, key, defaultValue);
-      }
+      recordConfigurationSchemaProperty(key, safeSchema, extensionId, 1, schemaBudget);
     }
   }
   const rawDefaults = manifest.contributes.configurationDefaults;
@@ -3869,9 +3984,10 @@ let problemContributionsBuilt = false;
 function ensureConfigContributions() {
   if (configContributionsBuilt) return;
   configContributionsBuilt = true;
+  const schemaBudget = { remaining: CONFIG_CONTEXT_MAX_DESCENDANT_KEYS };
   for (const ext of state.extensions) {
     if (!ext || !ext.enabled || !ext.manifest) continue;
-    recordConfigurationContributions(ext.manifest, ext.id);
+    recordConfigurationContributions(ext.manifest, ext.id, schemaBudget);
   }
 }
 

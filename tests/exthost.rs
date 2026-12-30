@@ -181,6 +181,19 @@ impl HostHarness {
     }
 }
 
+fn drain_context_keys(h: &mut HostHarness) -> Vec<(String, Value)> {
+    let mut keys = Vec::new();
+    let mut remaining = Vec::new();
+    for event in h.events.drain(..) {
+        match event {
+            ExtHostEvent::ContextKey { key, value } => keys.push((key, value)),
+            other => remaining.push(other),
+        }
+    }
+    h.events = remaining;
+    keys
+}
+
 fn command_exists(commands: &[CommandContribution], id: &str) -> Option<CommandContribution> {
     commands.iter().find(|c| c.command == id).cloned()
 }
@@ -6824,6 +6837,304 @@ exports.activate = function (context) {
         ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
         other => unreachable!("unexpected: {other:?}"),
     }
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn nested_configuration_schema_and_settings_publish_context_keys() {
+    let root = temp_root("nested-config-context");
+    let extensions_dir = root.join("extensions");
+    fs::create_dir_all(&extensions_dir).unwrap();
+
+    let manifest = json!({
+        "name": "nested-config-ext",
+        "publisher": "acme",
+        "version": "0.1.0",
+        "main": "index.js",
+        "activationEvents": [],
+        "contributes": {
+            "configuration": [{
+                "title": "Nested Schema",
+                "properties": {
+                    "nested.schema": {
+                        "type": "object",
+                        "properties": {
+                            "enabled": { "type": "boolean", "default": true },
+                            "level": { "type": "number", "default": 3 },
+                            "deep": {
+                                "type": "object",
+                                "properties": {
+                                    "label": { "type": "string", "default": "deep-default" }
+                                }
+                            }
+                        }
+                    },
+                    "unsafe.schema": {
+                        "type": "object",
+                        "properties": {
+                            "constructor": { "type": "string", "default": "bad" },
+                            "__proto__": { "type": "string", "default": "bad" }
+                        }
+                    }
+                }
+            }]
+        }
+    });
+    write_extension(
+        &extensions_dir,
+        "nested-config-ext",
+        &manifest,
+        "index.js",
+        "exports.activate = function () { return {}; };\n",
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        settings: json!({
+            "nested.settings": {
+                "flag": true,
+                "nested": { "count": 2 },
+                "items": [1, 2],
+                "constructor": "bad",
+                "__proto__": "bad"
+            },
+            "nested.flat.key": "flat-value",
+            "uncontributed": {
+                "child": "value",
+                "deeper": { "leaf": 7 }
+            },
+            "[python]": {
+                "nested.settings": { "flag": false }
+            },
+            "evil.constructor.flag": true
+        }),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    let initial: std::collections::BTreeMap<String, Value> =
+        drain_context_keys(&mut h).into_iter().collect();
+
+    assert_eq!(
+        initial.get("config.nested.schema"),
+        Some(&json!({
+            "enabled": true,
+            "level": 3,
+            "deep": { "label": "deep-default" }
+        })),
+        "parent schema default should be published"
+    );
+    assert_eq!(
+        initial.get("config.nested.schema.enabled"),
+        Some(&json!(true))
+    );
+    assert_eq!(initial.get("config.nested.schema.level"), Some(&json!(3)));
+    assert_eq!(
+        initial.get("config.nested.schema.deep"),
+        Some(&json!({ "label": "deep-default" }))
+    );
+    assert_eq!(
+        initial.get("config.nested.schema.deep.label"),
+        Some(&json!("deep-default"))
+    );
+
+    assert_eq!(
+        initial.get("config.nested.settings"),
+        Some(&json!({
+            "flag": true,
+            "nested": { "count": 2 },
+            "items": [1, 2]
+        }))
+    );
+    assert_eq!(
+        initial.get("config.nested.settings.flag"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        initial.get("config.nested.settings.nested"),
+        Some(&json!({ "count": 2 }))
+    );
+    assert_eq!(
+        initial.get("config.nested.settings.nested.count"),
+        Some(&json!(2))
+    );
+    assert_eq!(
+        initial.get("config.nested.settings.items"),
+        Some(&json!([1, 2]))
+    );
+    assert!(!initial.contains_key("config.nested.settings.items.0"));
+
+    assert_eq!(
+        initial.get("config.nested.flat.key"),
+        Some(&json!("flat-value"))
+    );
+    assert_eq!(
+        initial.get("config.uncontributed"),
+        Some(&json!({ "child": "value", "deeper": { "leaf": 7 } }))
+    );
+    assert_eq!(
+        initial.get("config.uncontributed.child"),
+        Some(&json!("value"))
+    );
+    assert_eq!(
+        initial.get("config.uncontributed.deeper.leaf"),
+        Some(&json!(7))
+    );
+
+    assert!(
+        !initial
+            .keys()
+            .any(|key| key.starts_with("config.[python].")),
+        "language override section must not publish nested keys: {:?}",
+        initial.keys().collect::<Vec<_>>()
+    );
+    for key in initial.keys() {
+        assert!(
+            !key.contains("__proto__")
+                && !key.contains("constructor")
+                && !key.contains("prototype"),
+            "unsafe key leaked into context keys: {key}"
+        );
+    }
+    assert!(!initial.contains_key("config.evil"));
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn nested_config_context_keys_suppress_unchanged_and_unpublish_removed() {
+    let root = temp_root("nested-config-diff");
+    let extensions_dir = root.join("extensions");
+    fs::create_dir_all(&extensions_dir).unwrap();
+
+    let manifest = json!({
+        "name": "nested-diff-ext",
+        "publisher": "acme",
+        "version": "0.1.0",
+        "main": "index.js",
+        "activationEvents": ["onCommand:demo.ping"],
+        "contributes": {
+            "commands": [{ "command": "demo.ping", "title": "Ping" }],
+            "configuration": {
+                "title": "Diff Schema",
+                "properties": {
+                    "demo.options": {
+                        "type": "object",
+                        "properties": {
+                            "alpha": { "type": "number", "default": 1 },
+                            "beta": { "type": "string", "default": "two" }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('demo.ping', () => 'pong');
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "nested-diff-ext",
+        &manifest,
+        "index.js",
+        source,
+    );
+
+    let initial_settings = json!({
+        "demo.options": { "alpha": 5, "beta": "custom" },
+        "demo.extra": { "keep": 1, "drop": 2 },
+        "demo.flat.one": "flat",
+        "demo.flat.removed": "gone"
+    });
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        settings: initial_settings.clone(),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    let initial: std::collections::BTreeMap<String, Value> =
+        drain_context_keys(&mut h).into_iter().collect();
+    assert_eq!(
+        initial.get("config.demo.options"),
+        Some(&json!({ "alpha": 5, "beta": "custom" }))
+    );
+    assert_eq!(initial.get("config.demo.options.alpha"), Some(&json!(5)));
+    assert_eq!(
+        initial.get("config.demo.options.beta"),
+        Some(&json!("custom"))
+    );
+    assert_eq!(
+        initial.get("config.demo.extra"),
+        Some(&json!({ "keep": 1, "drop": 2 }))
+    );
+    assert_eq!(initial.get("config.demo.extra.keep"), Some(&json!(1)));
+    assert_eq!(initial.get("config.demo.extra.drop"), Some(&json!(2)));
+    assert_eq!(initial.get("config.demo.flat.one"), Some(&json!("flat")));
+    assert_eq!(
+        initial.get("config.demo.flat.removed"),
+        Some(&json!("gone"))
+    );
+
+    // Re-sending the same snapshot must not emit any contextKey events.
+    assert!(h.host.update_settings(initial_settings));
+    let (ok, error, result) = execute_command_result(&mut h, "demo.ping", 101, timeout);
+    assert!(ok, "error: {error:?}");
+    assert_eq!(result, Some(json!("pong")));
+    let unchanged = drain_context_keys(&mut h);
+    assert!(
+        unchanged.is_empty(),
+        "unchanged settings emitted context keys: {unchanged:?}"
+    );
+
+    let updated_settings = json!({
+        "demo.options": { "alpha": 6, "beta": "custom" },
+        "demo.extra": { "keep": 1 },
+        "demo.flat.one": "flat"
+    });
+    assert!(h.host.update_settings(updated_settings.clone()));
+    let (ok, error, _) = execute_command_result(&mut h, "demo.ping", 102, timeout);
+    assert!(ok, "error: {error:?}");
+    let changes: std::collections::BTreeMap<String, Value> =
+        drain_context_keys(&mut h).into_iter().collect();
+    assert_eq!(changes.get("config.demo.options.alpha"), Some(&json!(6)));
+    assert_eq!(
+        changes.get("config.demo.options"),
+        Some(&json!({ "alpha": 6, "beta": "custom" }))
+    );
+    assert_eq!(changes.get("config.demo.extra.drop"), Some(&json!(false)));
+    assert_eq!(
+        changes.get("config.demo.extra"),
+        Some(&json!({ "keep": 1 }))
+    );
+    assert_eq!(
+        changes.get("config.demo.flat.removed"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        changes.len(),
+        5,
+        "unexpected context key diff: {changes:?}"
+    );
+    assert!(!changes.contains_key("config.demo.options.beta"));
+    assert!(!changes.contains_key("config.demo.extra.keep"));
+    assert!(!changes.contains_key("config.demo.flat.one"));
+
+    // Removed keys stay unpublished and do not emit another false event.
+    assert!(h.host.update_settings(updated_settings));
+    let (ok, error, _) = execute_command_result(&mut h, "demo.ping", 103, timeout);
+    assert!(ok, "error: {error:?}");
+    let repeated = drain_context_keys(&mut h);
+    assert!(
+        repeated.is_empty(),
+        "removed keys should not republish false: {repeated:?}"
+    );
 
     assert_eq!(h.shutdown_and_wait(timeout), Some(0));
     let _ = fs::remove_dir_all(&root);
