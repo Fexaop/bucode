@@ -8,6 +8,53 @@
 
 pub const MAX_SCROLLBACK: usize = 2000;
 
+/// Xterm mouse tracking mode selected through DECSET 1000/1002/1003.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerminalMouseMode {
+    #[default]
+    Off,
+    Click,
+    Drag,
+    Move,
+}
+
+/// One terminal mouse interaction to encode as an xterm mouse report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalMouseEvent {
+    Press {
+        button: u8,
+        row: usize,
+        col: usize,
+        shift: bool,
+        alt: bool,
+        ctrl: bool,
+    },
+    Release {
+        button: u8,
+        row: usize,
+        col: usize,
+        shift: bool,
+        alt: bool,
+        ctrl: bool,
+    },
+    Motion {
+        button: Option<u8>,
+        row: usize,
+        col: usize,
+        shift: bool,
+        alt: bool,
+        ctrl: bool,
+    },
+    Wheel {
+        up: bool,
+        row: usize,
+        col: usize,
+        shift: bool,
+        alt: bool,
+        ctrl: bool,
+    },
+}
+
 /// Maximum OSC payload forwarded to `vte`. With the `std` feature its raw OSC
 /// buffer grows without bound, so oversized DCS/OSC-style output from a child
 /// process could otherwise grow memory arbitrarily. Editing tools such as
@@ -86,6 +133,11 @@ pub struct TerminalModel {
     responses: Vec<u8>,
     /// DECSET 2004 bracketed-paste mode.
     pub bracketed_paste: bool,
+    mouse_click: bool,
+    mouse_drag: bool,
+    mouse_move: bool,
+    /// DECSET 1006 SGR extended mouse coordinates.
+    mouse_sgr: bool,
     parser: vte::Parser,
     filter_state: FeedFilterState,
     osc_payload_len: usize,
@@ -121,6 +173,10 @@ impl Clone for TerminalModel {
             inverse: self.inverse,
             responses: self.responses.clone(),
             bracketed_paste: self.bracketed_paste,
+            mouse_click: self.mouse_click,
+            mouse_drag: self.mouse_drag,
+            mouse_move: self.mouse_move,
+            mouse_sgr: self.mouse_sgr,
             parser: vte::Parser::new(),
             filter_state: FeedFilterState::Normal,
             osc_payload_len: 0,
@@ -144,6 +200,10 @@ impl std::fmt::Debug for TerminalModel {
             .field("underline", &self.underline)
             .field("inverse", &self.inverse)
             .field("bracketed_paste", &self.bracketed_paste)
+            .field("mouse_click", &self.mouse_click)
+            .field("mouse_drag", &self.mouse_drag)
+            .field("mouse_move", &self.mouse_move)
+            .field("mouse_sgr", &self.mouse_sgr)
             .finish_non_exhaustive()
     }
 }
@@ -168,6 +228,10 @@ impl TerminalModel {
             inverse: false,
             responses: Vec::new(),
             bracketed_paste: false,
+            mouse_click: false,
+            mouse_drag: false,
+            mouse_move: false,
+            mouse_sgr: false,
             parser: vte::Parser::new(),
             filter_state: FeedFilterState::Normal,
             osc_payload_len: 0,
@@ -193,6 +257,140 @@ impl TerminalModel {
 
     pub fn cols(&self) -> usize {
         self.cols
+    }
+
+    pub fn mouse_mode(&self) -> TerminalMouseMode {
+        if self.mouse_move {
+            TerminalMouseMode::Move
+        } else if self.mouse_drag {
+            TerminalMouseMode::Drag
+        } else if self.mouse_click {
+            TerminalMouseMode::Click
+        } else {
+            TerminalMouseMode::Off
+        }
+    }
+
+    pub fn mouse_tracking(&self) -> bool {
+        self.mouse_mode() != TerminalMouseMode::Off
+    }
+
+    pub fn mouse_sgr(&self) -> bool {
+        self.mouse_sgr
+    }
+
+    /// Encode a terminal mouse event as xterm mouse-report bytes. Returns
+    /// `None` when the application has not enabled a compatible tracking mode.
+    pub fn encode_mouse_event(&self, event: TerminalMouseEvent) -> Option<Vec<u8>> {
+        let mode = self.mouse_mode();
+        if mode == TerminalMouseMode::Off {
+            return None;
+        }
+        let (base_code, row, col, shift, alt, ctrl, motion, release) = match event {
+            TerminalMouseEvent::Press {
+                button,
+                row,
+                col,
+                shift,
+                alt,
+                ctrl,
+            } => (
+                u32::from(button.min(2)),
+                row,
+                col,
+                shift,
+                alt,
+                ctrl,
+                false,
+                false,
+            ),
+            TerminalMouseEvent::Release {
+                button,
+                row,
+                col,
+                shift,
+                alt,
+                ctrl,
+            } => (
+                u32::from(button.min(2)),
+                row,
+                col,
+                shift,
+                alt,
+                ctrl,
+                false,
+                true,
+            ),
+            TerminalMouseEvent::Motion {
+                button,
+                row,
+                col,
+                shift,
+                alt,
+                ctrl,
+            } => {
+                let allowed = match mode {
+                    TerminalMouseMode::Off | TerminalMouseMode::Click => return None,
+                    TerminalMouseMode::Drag => button.is_some(),
+                    TerminalMouseMode::Move => true,
+                };
+                if !allowed {
+                    return None;
+                }
+                (
+                    u32::from(button.map(|b| b.min(2)).unwrap_or(3)),
+                    row,
+                    col,
+                    shift,
+                    alt,
+                    ctrl,
+                    true,
+                    false,
+                )
+            }
+            TerminalMouseEvent::Wheel {
+                up,
+                row,
+                col,
+                shift,
+                alt,
+                ctrl,
+            } => (
+                if up { 64 } else { 65 },
+                row,
+                col,
+                shift,
+                alt,
+                ctrl,
+                false,
+                false,
+            ),
+        };
+        let mods = u32::from(shift) * 4 + u32::from(alt) * 8 + u32::from(ctrl) * 16;
+        let code = base_code + if motion { 32 } else { 0 } + mods;
+        let col = col.saturating_add(1).max(1);
+        let row = row.saturating_add(1).max(1);
+        let mut out = Vec::with_capacity(16);
+        if self.mouse_sgr {
+            out.extend_from_slice(
+                format!(
+                    "\x1b[<{code};{};{}{}",
+                    col.min(4095),
+                    row.min(4095),
+                    if release { 'm' } else { 'M' }
+                )
+                .as_bytes(),
+            );
+            return Some(out);
+        }
+        // Legacy X10 encoding reserves the high bytes for release/motion and
+        // coordinates are limited to 223 cells.
+        let legacy_code = if release { 3 + mods } else { code };
+        out.extend_from_slice(b"\x1b[M");
+        out.push((legacy_code + 32).min(255) as u8);
+        out.push((col.min(223) + 32) as u8);
+        out.push((row.min(223) + 32) as u8);
+        Some(out)
     }
 
     pub fn cursor(&self) -> (usize, usize) {
@@ -636,11 +834,16 @@ impl TerminalModel {
                 _ => {}
             },
             'h' | 'l' if prefix == Some('?') => {
-                if params
-                    .iter()
-                    .any(|param| param.first().copied().unwrap_or(0) == 2004)
-                {
-                    self.bracketed_paste = final_byte == 'h';
+                let enabled = final_byte == 'h';
+                for param in params.iter() {
+                    match param.first().copied().unwrap_or(0) {
+                        1000 => self.mouse_click = enabled,
+                        1002 => self.mouse_drag = enabled,
+                        1003 => self.mouse_move = enabled,
+                        1006 => self.mouse_sgr = enabled,
+                        2004 => self.bracketed_paste = enabled,
+                        _ => {}
+                    }
                 }
             }
             'h' | 'l' | 'r' => {}
@@ -1255,5 +1458,119 @@ mod tests {
         let back_first: String = back[0].iter().map(|c| c.ch).collect();
         assert!(back_first.contains("line"));
         assert_ne!(bottom_first, back_first);
+    }
+
+    #[test]
+    fn mouse_reporting_encodes_sgr_legacy_and_modes() {
+        let mut t = TerminalModel::new(4, 20);
+        let press = TerminalMouseEvent::Press {
+            button: 0,
+            row: 1,
+            col: 2,
+            shift: false,
+            alt: false,
+            ctrl: false,
+        };
+        let release = TerminalMouseEvent::Release {
+            button: 0,
+            row: 1,
+            col: 2,
+            shift: false,
+            alt: false,
+            ctrl: false,
+        };
+        let motion = |button| TerminalMouseEvent::Motion {
+            button,
+            row: 1,
+            col: 2,
+            shift: false,
+            alt: false,
+            ctrl: false,
+        };
+        let wheel = |up| TerminalMouseEvent::Wheel {
+            up,
+            row: 0,
+            col: 0,
+            shift: false,
+            alt: false,
+            ctrl: false,
+        };
+        assert_eq!(t.mouse_mode(), TerminalMouseMode::Off);
+        assert_eq!(t.encode_mouse_event(press), None);
+
+        // Click mode with SGR coordinates.
+        t.feed(b"\x1b[?1000;1006h");
+        assert_eq!(t.mouse_mode(), TerminalMouseMode::Click);
+        assert!(t.mouse_sgr());
+        assert_eq!(t.encode_mouse_event(press).unwrap(), b"\x1b[<0;3;2M");
+        assert_eq!(t.encode_mouse_event(release).unwrap(), b"\x1b[<0;3;2m");
+        assert_eq!(t.encode_mouse_event(wheel(true)).unwrap(), b"\x1b[<64;1;1M");
+        assert_eq!(t.encode_mouse_event(wheel(false)).unwrap(), b"\x1b[<65;1;1M");
+        assert_eq!(t.encode_mouse_event(motion(Some(0))), None);
+        assert_eq!(t.encode_mouse_event(motion(None)), None);
+        // Modifier bits: shift=4, alt=8, ctrl=16.
+        let modified = TerminalMouseEvent::Press {
+            button: 2,
+            row: 3,
+            col: 4,
+            shift: true,
+            alt: true,
+            ctrl: true,
+        };
+        assert_eq!(t.encode_mouse_event(modified).unwrap(), b"\x1b[<30;5;4M");
+
+        // Legacy X10 fallback: button/coordinate bytes rebased at 32, release=3+mods.
+        t.feed(b"\x1b[?1006l");
+        assert!(!t.mouse_sgr());
+        assert_eq!(t.encode_mouse_event(press).unwrap(), b"\x1b[M #\"");
+        assert_eq!(t.encode_mouse_event(release).unwrap(), b"\x1b[M##\"");
+        let shifted_release = TerminalMouseEvent::Release {
+            button: 0,
+            row: 1,
+            col: 2,
+            shift: true,
+            alt: false,
+            ctrl: false,
+        };
+        assert_eq!(t.encode_mouse_event(shifted_release).unwrap(), b"\x1b[M'#\"");
+
+        // Drag mode reports motion only while a button is held.
+        t.feed(b"\x1b[?1000l\x1b[?1006h\x1b[?1002h");
+        assert_eq!(t.mouse_mode(), TerminalMouseMode::Drag);
+        assert_eq!(t.encode_mouse_event(motion(Some(0))).unwrap(), b"\x1b[<32;3;2M");
+        assert_eq!(t.encode_mouse_event(motion(None)), None);
+
+        // Move mode reports hover motion with button=3 (code 35).
+        t.feed(b"\x1b[?1003h");
+        assert_eq!(t.mouse_mode(), TerminalMouseMode::Move);
+        assert_eq!(t.encode_mouse_event(motion(None)).unwrap(), b"\x1b[<35;3;2M");
+
+        // Enabling 1000 again must not downgrade the still-active 1003 mode;
+        // disabling 1003 falls back to 1002, then 1000, then off.
+        t.feed(b"\x1b[?1000h");
+        assert_eq!(t.mouse_mode(), TerminalMouseMode::Move);
+        t.feed(b"\x1b[?1003l");
+        assert_eq!(t.mouse_mode(), TerminalMouseMode::Drag);
+        t.feed(b"\x1b[?1002l");
+        assert_eq!(t.mouse_mode(), TerminalMouseMode::Click);
+        t.feed(b"\x1b[?1000l");
+        assert_eq!(t.mouse_mode(), TerminalMouseMode::Off);
+        assert!(!t.mouse_tracking());
+        assert_eq!(t.encode_mouse_event(press), None);
+
+        // Clone preserves tracking state; coordinates clamp to protocol limits.
+        t.feed(b"\x1b[?1000h\x1b[?1006h");
+        let copy = t.clone();
+        assert_eq!(copy.mouse_mode(), TerminalMouseMode::Click);
+        assert!(copy.mouse_sgr());
+        let far = TerminalMouseEvent::Press {
+            button: 0,
+            row: 9000,
+            col: 9000,
+            shift: false,
+            alt: false,
+            ctrl: false,
+        };
+        assert_eq!(copy.encode_mouse_event(far).unwrap(), b"\x1b[<0;4095;4095M");
     }
 }
