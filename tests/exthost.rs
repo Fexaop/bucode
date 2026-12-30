@@ -2053,12 +2053,21 @@ exports.activate = function (context) {
     generated.hide();
     generated.dispose();
 
-    const lang = vscode.languages.createLanguageStatusItem('acme.lang', { language: '*' });
+    const lang = vscode.languages.createLanguageStatusItem('acme.lang', { language: 'python' });
     lang.name = 'Acme Lang';
     lang.accessibilityInformation = { label: 'Acme language status', role: 'status' };
+    lang.detail = 'Lang detail';
     lang.text = 'Lang ready';
+    lang.severity = vscode.LanguageStatusSeverity.Error;
+    lang.busy = true;
     lang.show();
     lang.dispose();
+
+    const other = vscode.languages.createLanguageStatusItem('acme.other', { language: 'markdown' });
+    other.name = 'Other Lang';
+    other.text = 'Other ready';
+    other.show();
+    other.dispose();
 
     vscode.window.showInformationMessage('statusbar:report:' + JSON.stringify({
       explicitId: explicit.id,
@@ -2083,11 +2092,19 @@ exports.activate = function (context) {
     );
     let mut h = HostHarness::start(ExtensionHostOptions {
         extensions_dir: Some(extensions_dir),
-        workspace_root: Some(workspace),
+        workspace_root: Some(workspace.clone()),
         ..Default::default()
     });
     let timeout = Duration::from_secs(10);
     h.wait_ready(timeout);
+    let active_path = workspace.join("main.py");
+    fs::write(&active_path, "print(1)
+").unwrap();
+    assert!(h.host.set_active_editor(Some(ActiveEditorSnapshot::new(
+        &active_path,
+        "python",
+        "print(1)\n",
+    ))));
     let (ok, error, _) = execute_command_result(&mut h, "statusbar.run", 52, timeout);
     assert!(ok, "statusbar.run failed: {error:?}");
     let report = wait_info_message(&mut h, timeout, "statusbar:report:");
@@ -2208,7 +2225,26 @@ exports.activate = function (context) {
         .iter()
         .filter(|event| matches!(event, ExtHostEvent::StatusBar { id, .. } if id.starts_with("langstatus.")))
         .collect();
-    let last_lang = lang_events.last().expect("language status events");
+    assert!(
+        lang_events.iter().any(|event| matches!(
+            event,
+            ExtHostEvent::StatusBar { id, text, visible: true, alignment: 2, severity: 2, busy: true, tooltip, .. }
+                if id.starts_with("langstatus.") && text == "Lang ready" && tooltip.as_deref() == Some("Lang detail")
+        )),
+        "matching active language status item should be visible with severity/busy: {lang_events:?}"
+    );
+    assert!(
+        lang_events.iter().all(|event| !matches!(
+            event,
+            ExtHostEvent::StatusBar { text, visible: true, .. } if text == "Other ready"
+        )),
+        "non-matching selector item should stay hidden: {lang_events:?}"
+    );
+    let last_lang = lang_events
+        .iter()
+        .rev()
+        .find(|event| matches!(event, ExtHostEvent::StatusBar { text, .. } if text == "Lang ready"))
+        .expect("Acme language status events");
     match last_lang {
         ExtHostEvent::StatusBar {
             text,
@@ -2219,15 +2255,19 @@ exports.activate = function (context) {
             background_color,
             name,
             accessibility_information,
+            severity,
+            busy,
             ..
         } => {
             assert!(!*visible);
             assert_eq!(text.as_str(), "Lang ready");
-            assert_eq!(*alignment, 1);
+            assert_eq!(*alignment, 2);
             assert_eq!(*priority, 0);
             assert_eq!(color, &None);
             assert_eq!(background_color, &None);
             assert_eq!(name.as_str(), "Acme Lang");
+            assert_eq!(*severity, 2);
+            assert!(*busy);
             let accessibility = accessibility_information
                 .as_ref()
                 .expect("language status accessibility information");
@@ -8204,6 +8244,7 @@ exports.activate = function (context) {
     item.text = 'Ready $(check)';
     item.detail = 'Tooltip detail';
     item.severity = vscode.LanguageStatusSeverity.Warning;
+    item.busy = true;
     item.command = { command: 'compat.noop', title: 'Noop' };
     report('status', item.id + ':' + item.severity);
     item.text = 'Updated';
@@ -8252,12 +8293,19 @@ exports.activate = function (context) {
     );
     let mut h = HostHarness::start(ExtensionHostOptions {
         extensions_dir: Some(extensions_dir),
-        workspace_root: Some(workspace),
+        workspace_root: Some(workspace.clone()),
         theme_kind: Some("light".to_string()),
         ..Default::default()
     });
     let timeout = Duration::from_secs(10);
     h.wait_ready(timeout);
+    let active_path = workspace.join("main.txt");
+    fs::write(&active_path, "hello\n").unwrap();
+    assert!(h.host.set_active_editor(Some(ActiveEditorSnapshot::new(
+        &active_path,
+        "plaintext",
+        "hello\n",
+    ))));
     assert!(h.host.execute_command("compat.run", 88));
 
     let env_line = wait_info_message(&mut h, timeout, "compat:env:");
@@ -8309,11 +8357,23 @@ exports.activate = function (context) {
         })
         .expect("updated language status item");
     match status {
-        ExtHostEvent::StatusBar { text, tooltip, command, visible, .. } => {
+        ExtHostEvent::StatusBar {
+            text,
+            tooltip,
+            command,
+            visible,
+            alignment,
+            severity,
+            busy,
+            ..
+        } => {
             assert_eq!(text, "Updated");
             assert_eq!(tooltip.as_deref(), Some("Tooltip detail"));
             assert_eq!(command.as_deref(), Some("compat.noop"));
             assert!(visible);
+            assert_eq!(alignment, 2);
+            assert_eq!(severity, 1);
+            assert!(busy);
         }
         other => unreachable!("unexpected: {other:?}"),
     }

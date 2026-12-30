@@ -1325,6 +1325,10 @@ StatusBar {
         background_color: Option<String>,
         name: String,
         accessibility_information: Option<ExtAccessibilityInformation>,
+        /// Language status severity: 0 information, 1 warning, 2 error.
+        severity: i32,
+        /// Whether a language status item is busy (renders a spinner).
+        busy: bool,
     },
     /// Edits requested by `activeTextEditor.edit(...)`. Positions are 0-based
     /// line/character; `insert` has `start == end`.
@@ -3087,6 +3091,10 @@ struct RawStatusBar {
     name: String,
     #[serde(default)]
     accessibility_information: Option<ExtAccessibilityInformation>,
+    #[serde(default)]
+    severity: i32,
+    #[serde(default)]
+    busy: bool,
 }
 
 #[derive(Deserialize)]
@@ -3819,6 +3827,8 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 background_color: raw.background_color,
                 name: raw.name,
                 accessibility_information: raw.accessibility_information,
+                severity: raw.severity.clamp(0, 2),
+                busy: raw.busy,
             }
         }
         "createTerminal" => {

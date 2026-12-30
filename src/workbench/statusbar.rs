@@ -317,6 +317,13 @@ pub(super) fn status_item_colors(item: &ExtStatusItem) -> (String, String) {
         }
         classes.push_str(class);
     };
+    if item.color.is_none() {
+        match item.severity {
+            1 => push_class("status-color-warning"),
+            2 => push_class("status-color-error"),
+            _ => {}
+        }
+    }
     if let Some(fg) = item.color.as_deref() {
         if let Some(hex) = safe_hex_color(fg) {
             style.push_str("color: ");
@@ -629,6 +636,9 @@ impl Workbench {
             el = el.title(tip);
         }
         let mut label = div().class("status-label");
+        if item.busy {
+            label = label.child(icons::icon_class(icons::SYNC, "codicon-modifier-spin"));
+        }
         for part in parts {
             match part {
                 StatusTextPart::Text(text) => {
@@ -875,6 +885,18 @@ mod tests {
         let (classes, style) = status_item_colors(&item);
         assert_eq!(style, "");
         assert!(classes.contains("status-bg-warning"));
+        assert!(!classes.contains("status-color"));
+
+        let mut warning = ExtStatusItem {
+            severity: 1,
+            ..Default::default()
+        };
+        assert!(status_item_colors(&warning).0.contains("status-color-warning"));
+        warning.severity = 2;
+        assert!(status_item_colors(&warning).0.contains("status-color-error"));
+        warning.color = Some("#abcdef".into());
+        let (classes, style) = status_item_colors(&warning);
+        assert!(style.contains("color: #abcdef;"));
         assert!(!classes.contains("status-color"));
     }
 }

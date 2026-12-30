@@ -2614,6 +2614,7 @@ bridge.dispatch = {
         visibleRanges: editor.visibleRanges,
       });
     }
+    refreshLanguageStatusItems();
   },
   selectionChanged(snapshot) {
     const editor = activeEditor();
@@ -3871,6 +3872,29 @@ const l10n = {
 };
 
 let languageStatusCounter = 0;
+const languageStatusItems = new Set();
+
+function languageStatusDocument() {
+  const snapshot = bridge.getActiveSnapshot ? bridge.getActiveSnapshot() : null;
+  if (!snapshot || !snapshot.path) return null;
+  const fileName = String(snapshot.path);
+  const scheme = fileName.startsWith('untitled:') ? 'untitled' : 'file';
+  return {
+    fileName,
+    languageId: String(snapshot.languageId || 'plaintext'),
+    uri: { scheme },
+  };
+}
+
+function refreshLanguageStatusItems() {
+  for (const entry of languageStatusItems) {
+    try {
+      entry.emit();
+    } catch (_err) {
+      // A failing extension item must not break active-editor updates.
+    }
+  }
+}
 
 function createLanguageStatusItem(id, selector) {
   const bridgeId = `langstatus.${++languageStatusCounter}`;
@@ -3884,6 +3908,13 @@ function createLanguageStatusItem(id, selector) {
   let visible = true;
   let disposed = false;
 
+  const selectorVisible = () => {
+    const document = languageStatusDocument();
+    if (!document) return false;
+    if (selector === undefined || selector === null) return true;
+    return selectorMatches(selector, document);
+  };
+
   const emit = () => {
     if (disposed) return;
     bridge.send({
@@ -3892,9 +3923,11 @@ function createLanguageStatusItem(id, selector) {
       text: String(text || name || ''),
       tooltip: tooltipToString(detail || name || ''),
       command: commandToString(command),
-      visible,
-      alignment: StatusBarAlignment.Left,
+      visible: visible && selectorVisible(),
+      alignment: StatusBarAlignment.Right,
       priority: 0,
+      severity: severity === 1 || severity === 2 ? severity : 0,
+      busy,
       name: String(name === undefined || name === null ? '' : name),
       accessibilityInformation: accessibilityInformationPayload(accessibilityInformation),
     });
@@ -3967,8 +4000,11 @@ function createLanguageStatusItem(id, selector) {
       visible = false;
       emit();
       disposed = true;
+      languageStatusItems.delete(entry);
     },
   };
+  const entry = { emit };
+  languageStatusItems.add(entry);
   emit();
   return item;
 }

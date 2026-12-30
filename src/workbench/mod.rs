@@ -2009,6 +2009,10 @@ pub struct ExtStatusItem {
     pub background_color: Option<String>,
     /// Accessible name (`StatusBarItem.name`).
     pub name: String,
+    /// Language status severity: 0 information, 1 warning, 2 error.
+    pub severity: i32,
+    /// Language status busy indicator.
+    pub busy: bool,
 }
 
 #[derive(Clone, Debug)]

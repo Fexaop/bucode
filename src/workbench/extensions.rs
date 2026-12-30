@@ -3377,6 +3377,8 @@ impl Workbench {
                 background_color,
                 name,
                 accessibility_information,
+                severity,
+                busy,
             } => {
                 if visible {
                     let text = super::statusbar::bound_status_item_text(&text);
@@ -3397,6 +3399,8 @@ impl Workbench {
                             color,
                             background_color,
                             name,
+                            severity,
+                            busy,
                         },
                     );
                 } else {
