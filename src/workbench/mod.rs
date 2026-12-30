@@ -2807,10 +2807,30 @@ impl Workbench {
     /// Internal fallible file load used by Go Back / Go Forward so a missing
     /// target can be pruned without leaving a dangling history stop.
     fn load_file_checked(&mut self, path: &Path) -> bool {
+        self.load_file_with_view_type(path, None)
+    }
+
+    /// Load a file with an optional explicit editor view type from
+    /// `vscode.openWith`. `None` uses the default editor association,
+    /// `"default"` forces the built-in text editor, and any other id opens
+    /// that contributed custom editor.
+    pub(super) fn load_file_with_view_type(
+        &mut self,
+        path: &Path,
+        view_type: Option<&str>,
+    ) -> bool {
         self.sync_navigation_location(navigation::NavReason::Normal);
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if self.open_custom_editor_for_path(&path) {
-            return true;
+        match view_type.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(requested) if requested.eq_ignore_ascii_case("default") => {}
+            Some(requested) => {
+                return self.open_custom_editor_for_view_type(&path, requested);
+            }
+            None => {
+                if self.open_custom_editor_for_path(&path) {
+                    return true;
+                }
+            }
         }
         if let Some(i) = self
             .docs

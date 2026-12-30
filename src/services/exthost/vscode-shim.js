@@ -3993,16 +3993,20 @@ const commands = {
     const pathArg = (value) => pathOfUriOrPath(value);
     if (id === 'vscode.open' || id === 'vscode.openWith' || id === 'vscode.openWith.default') {
       const target = pathArg(args[0]);
-      const options =
-        id === 'vscode.openWith'
-          ? args[2] && typeof args[2] === 'object'
-            ? args[2]
-            : {}
-          : args[1] && typeof args[1] === 'object'
-            ? args[1]
-            : {};
+      let viewType;
+      let options;
+      if (id === 'vscode.openWith') {
+        options = args[2] && typeof args[2] === 'object' ? args[2] : {};
+        if (typeof args[1] === 'string' && args[1].trim()) viewType = args[1].trim();
+      } else if (id === 'vscode.openWith.default') {
+        options = args[1] && typeof args[1] === 'object' ? args[1] : {};
+        viewType = 'default';
+      } else {
+        options = args[1] && typeof args[1] === 'object' ? args[1] : {};
+      }
       if (target && bridge.showDocument) {
-        return Promise.resolve(bridge.showDocument(target, options)).then(() => undefined);
+        const showOptions = viewType ? Object.assign({}, options, { viewType }) : options;
+        return Promise.resolve(bridge.showDocument(target, showOptions)).then(() => undefined);
       }
       return Promise.resolve();
     }

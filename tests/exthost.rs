@@ -1543,6 +1543,7 @@ exports.activate = function (context) {
       (vscode.workspace.textDocuments.length >= 1) + ':' + vscode.extensions.all.length
     );
     await vscode.commands.executeCommand('vscode.openWith', vscode.Uri.file(diskPath), 'default');
+    await vscode.commands.executeCommand('vscode.openWith', vscode.Uri.file(diskPath), 'acme.customEditor');
     await vscode.workspace.getConfiguration('sample').update('value', 'updated');
     await vscode.workspace.getConfiguration('sample').update(
       'workspaceSetting', 'ws', vscode.ConfigurationTarget.Workspace
@@ -1627,11 +1628,29 @@ exports.activate = function (context) {
             selection,
             preserve_focus,
             preview,
+            view_type,
         } => {
             assert_eq!(path, workspace.join("disk.txt"));
             assert_eq!(selection, None);
             assert!(!preserve_focus);
             assert!(!preview);
+            assert_eq!(view_type.as_deref(), Some("default"));
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let custom_open = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ShowDocument { .. }))
+        .expect("vscode.openWith custom viewType should emit ShowDocument");
+    match custom_open {
+        ExtHostEvent::ShowDocument {
+            request_id,
+            path,
+            view_type,
+            ..
+        } => {
+            assert_eq!(path, workspace.join("disk.txt"));
+            assert_eq!(view_type.as_deref(), Some("acme.customEditor"));
             assert!(h.host.ack_request(request_id, true, None));
         }
         other => unreachable!("unexpected: {other:?}"),
@@ -7578,6 +7597,7 @@ exports.activate = function (context) {
             selection,
             preserve_focus,
             preview,
+            view_type,
         } => {
             assert_eq!(path, hello_path);
             assert_eq!(
@@ -7586,6 +7606,7 @@ exports.activate = function (context) {
             );
             assert!(preserve_focus);
             assert!(!preview);
+            assert_eq!(view_type, None);
             assert!(h.host.set_active_editor(Some(
                 ActiveEditorSnapshot::new(&hello_path, "plaintext", "hello\nworld")
                     .with_version(1)

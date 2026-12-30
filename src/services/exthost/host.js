@@ -3005,6 +3005,10 @@ const bridge = {
     if (selection) event.selection = selection;
     if (opts.preserveFocus) event.preserveFocus = true;
     if (opts.preview !== undefined) event.preview = Boolean(opts.preview);
+    if (typeof opts.viewType === 'string') {
+      const viewType = opts.viewType.trim().slice(0, 256);
+      if (viewType) event.viewType = viewType;
+    }
     return requestWithAck(requestId, event, { ok: true }).then((msg) => msg.ok !== false);
   },
   saveDocument(pathValue) {

@@ -1371,6 +1371,10 @@ ShowDocument {
         selection: Option<ExtSelection>,
         preserve_focus: bool,
         preview: bool,
+        /// Requested editor view type from `vscode.openWith`; `None` uses the
+        /// default editor, `"default"` forces the built-in text editor, and
+        /// any other id opens that custom editor.
+        view_type: Option<String>,
     },
     /// `TextDocument.save()` request.
 SaveDocument { request_id: i64, path: PathBuf },
@@ -3250,6 +3254,8 @@ struct RawShowDocument {
     preserve_focus: bool,
     #[serde(default)]
     preview: bool,
+    #[serde(default)]
+    view_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3933,12 +3939,19 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
         "showDocument" => {
             let raw: RawShowDocument =
                 serde_json::from_value(value).map_err(|e| format!("bad showDocument event: {e}"))?;
+            let view_type = raw
+                .view_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && value.len() <= 256)
+                .map(str::to_string);
             ExtHostEvent::ShowDocument {
                 request_id: raw.request_id,
                 path: raw.path,
                 selection: raw.selection,
                 preserve_focus: raw.preserve_focus,
                 preview: raw.preview,
+                view_type,
             }
         }
         "saveDocument" => {

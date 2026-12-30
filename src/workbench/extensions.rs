@@ -3855,34 +3855,46 @@ impl Workbench {
                 selection,
                 preserve_focus,
                 preview: _,
+                view_type,
             } => {
                 let target = self.ext_resolved_path(&path);
                 let prior_focus = self.focus;
                 let mut error = None;
                 if target.is_file() {
-                    self.load_file(&target);
-                    if let Some(selection) = selection {
-                        if let Some(idx) = self.ext_doc_index(&target) {
-                            self.with_cursor_history(|this| {
-                                let doc = &this.docs[idx].doc;
-                                let anchor = Self::doc_position_from_ext(doc, selection.anchor);
-                                let active = Self::doc_position_from_ext(doc, selection.active);
-                                this.docs[idx].doc.set_selection(anchor, active);
-                            });
+                    if self.load_file_with_view_type(&target, view_type.as_deref()) {
+                        if selection.is_some() && self.active_webview.is_none() {
+                            if let Some(selection) = selection {
+                                if let Some(idx) = self.ext_doc_index(&target) {
+                                    self.with_cursor_history(|this| {
+                                        let doc = &this.docs[idx].doc;
+                                        let anchor =
+                                            Self::doc_position_from_ext(doc, selection.anchor);
+                                        let active =
+                                            Self::doc_position_from_ext(doc, selection.active);
+                                        this.docs[idx].doc.set_selection(anchor, active);
+                                    });
+                                }
+                            }
                         }
+                        if preserve_focus {
+                            self.focus = prior_focus;
+                        }
+                        self.ensure_cursor_visible();
+                        self.status_message = Some(format!(
+                            "Opened {}",
+                            target
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| target.display().to_string())
+                        ));
+                        self.sync_exthost_documents();
+                    } else {
+                        error = Some(
+                            self.status_message
+                                .clone()
+                                .unwrap_or_else(|| format!("cannot open {}", target.display())),
+                        );
                     }
-                    if preserve_focus {
-                        self.focus = prior_focus;
-                    }
-                    self.ensure_cursor_visible();
-                    self.status_message = Some(format!(
-                        "Opened {}",
-                        target
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| target.display().to_string())
-                    ));
-                    self.sync_exthost_documents();
                 } else {
                     error = Some(format!("file not found: {}", target.display()));
                     self.status_message =
@@ -7484,7 +7496,57 @@ impl Workbench {
         None
     }
 
+    pub(super) fn custom_editor_by_view_type(
+        &self,
+        view_type: &str,
+    ) -> Option<CustomEditorContribution> {
+        let requested = view_type.trim();
+        if requested.is_empty() {
+            return None;
+        }
+        self.extensions
+            .iter()
+            .filter(|ext| extension_is_available(ext))
+            .flat_map(|ext| ext.custom_editors.iter())
+            .find(|editor| editor.view_type.trim() == requested)
+            .cloned()
+    }
+
     pub(super) fn open_custom_editor_for_path(&mut self, path: &Path) -> bool {
+        let Some(editor) = self.custom_editor_for_path(path) else {
+            return false;
+        };
+        self.open_custom_editor_contribution(path, editor)
+    }
+
+    pub(super) fn open_custom_editor_for_view_type(
+        &mut self,
+        path: &Path,
+        view_type: &str,
+    ) -> bool {
+        let requested = view_type.trim();
+        let Some(editor) = self.custom_editor_by_view_type(requested) else {
+            self.status_message = Some(format!(
+                "Cannot open {}: custom editor \"{requested}\" is not available",
+                path.display()
+            ));
+            return false;
+        };
+        if self.open_custom_editor_contribution(path, editor) {
+            return true;
+        }
+        self.status_message = Some(format!(
+            "Cannot open {}: custom editor \"{requested}\" is not available",
+            path.display()
+        ));
+        false
+    }
+
+    fn open_custom_editor_contribution(
+        &mut self,
+        path: &Path,
+        editor: CustomEditorContribution,
+    ) -> bool {
         if !self.exthost_ready {
             return false;
         }
@@ -7494,9 +7556,6 @@ impl Workbench {
         if !path.is_file() {
             return false;
         }
-        let Some(editor) = self.custom_editor_for_path(path) else {
-            return false;
-        };
         let view_type = editor.view_type.trim().to_string();
         if view_type.is_empty() {
             return false;
@@ -9904,6 +9963,49 @@ mod tests {
             .unwrap();
         assert_eq!(when_off.label, "When Off");
         assert!(!when_off.enabled);
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn open_with_view_type_forces_text_editor_and_rejects_unknown_editor() {
+        let (mut wb, cfg) = test_workbench("view-type");
+        let file = cfg.join("sample.drawio");
+        std::fs::write(&file, "<mxfile/>").unwrap();
+        let mut ext = extension_fixture("acme.custom", Vec::new(), Vec::new());
+        ext.custom_editors = vec![CustomEditorContribution {
+            view_type: "acme.drawio".to_string(),
+            display_name: "Draw.io".to_string(),
+            selectors: vec![CustomEditorSelector {
+                filename_pattern: Some("*.drawio".to_string()),
+                ..Default::default()
+            }],
+            priority: Some("default".to_string()),
+            extension: Some("acme.custom".to_string()),
+        }];
+        wb.on_exthost_ready(vec![ext], Vec::new());
+        assert!(wb.custom_editor_for_path(&file).is_some());
+        assert!(wb.custom_editor_by_view_type(" acme.drawio ").is_some());
+        assert!(wb.custom_editor_by_view_type("acme.missing").is_none());
+
+        // `"default"` from vscode.openWith bypasses the default custom-editor
+        // association and opens the built-in text editor.
+        assert!(wb.load_file_with_view_type(&file, Some("default")));
+        assert!(wb.active.is_some());
+        assert_eq!(wb.active_webview, None);
+
+        // An explicit unknown custom editor must not silently fall back to the
+        // text editor and must leave the open document set unchanged.
+        let docs_before = wb.docs.len();
+        assert!(!wb.load_file_with_view_type(&file, Some("acme.missing")));
+        assert_eq!(wb.docs.len(), docs_before);
+        assert!(
+            wb.status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("is not available")
+        );
 
         drop(wb);
         let _ = std::fs::remove_dir_all(&cfg);
