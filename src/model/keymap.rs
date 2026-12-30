@@ -272,6 +272,10 @@ pub struct KeyContext {
     /// ID of the view currently focused (sidebar/panel view or contributed
     /// extension view). `None` when focus is outside any view.
     pub focused_view: Option<String>,
+    /// Editor pane id of the active editor (`activeEditor` context key).
+    pub active_editor: Option<&'static str>,
+    /// Opened workspace kind (`empty` or `folder`) for `workbenchState`.
+    pub workbench_state: &'static str,
     pub resource_language: String,
     pub resource_scheme: String,
     pub resource_filename: String,
@@ -948,6 +952,22 @@ impl KeyContext {
                 .as_deref()
                 .filter(|id| !id.is_empty())
                 .map(|id| WhenValue::Str(id.to_string())),
+            "activeEditor" => self
+                .active_editor
+                .filter(|id| !id.is_empty())
+                .map(|id| WhenValue::Str(id.to_string())),
+            "workbenchState" => string(if self.workbench_state.is_empty() {
+                "empty"
+            } else {
+                self.workbench_state
+            }),
+            "workspacePlatform" => string(if cfg!(target_os = "windows") {
+                "windows"
+            } else if cfg!(target_os = "macos") {
+                "mac"
+            } else {
+                "linux"
+            }),
             "shellExecutionSupported"
             | "processExecutionSupported"
             | "customExecutionSupported" => boolean(true),
@@ -1844,6 +1864,40 @@ mod tests {
             .insert("focusedView".into(), serde_json::json!("overridden"));
         assert!(ctx.eval("focusedView == overridden"));
         assert!(!ctx.eval("focusedView == gitlens.views.branches"));
+    }
+
+    #[test]
+    fn workspace_state_platform_and_active_editor_context_keys() {
+        let mut ctx = KeyContext::default();
+        assert!(ctx.eval("workbenchState == empty"));
+        assert!(!ctx.eval("workbenchState == folder"));
+        assert!(ctx.eval("!activeEditor"));
+        assert!(ctx.eval("activeEditor != workbench.editors.files.textFileEditor"));
+        let platform = if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "mac"
+        } else {
+            "linux"
+        };
+        assert!(ctx.eval(&format!("workspacePlatform == {platform}")));
+        assert!(ctx.eval("workspacePlatform != webworker"));
+        assert!(!ctx.eval("workspacePlatform == webworker"));
+
+        ctx.workbench_state = "folder";
+        assert!(ctx.eval("workbenchState == folder"));
+        ctx.active_editor = Some("workbench.editors.files.textFileEditor");
+        assert!(ctx.eval("activeEditor == workbench.editors.files.textFileEditor"));
+        ctx.active_editor = Some("WebviewEditor");
+        assert!(ctx.eval("activeEditor == WebviewEditor"));
+
+        // Extension setContext overrides the built-in keys.
+        ctx.extra
+            .insert("activeEditor".into(), serde_json::json!("custom.editor"));
+        ctx.extra
+            .insert("workbenchState".into(), serde_json::json!("workspace"));
+        assert!(ctx.eval("activeEditor == custom.editor"));
+        assert!(ctx.eval("workbenchState == workspace"));
     }
 
     #[test]

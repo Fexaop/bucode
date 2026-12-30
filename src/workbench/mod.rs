@@ -9480,6 +9480,22 @@ impl Workbench {
         let replace_input_focus = (focus == FocusArea::Find && self.find.focus_replace)
             || (focus == FocusArea::Search && self.search_field == SearchField::Replace);
         let debug_paused = in_debug_mode && self.debug.selected_is_paused();
+        let active_editor = if self.settings_open {
+            Some("workbench.editor.settings2")
+        } else if self.keybindings_open {
+            Some("workbench.editor.keybindings")
+        } else if self.active_webview.is_some() {
+            Some("WebviewEditor")
+        } else if self.active.is_some() {
+            Some("workbench.editors.files.textFileEditor")
+        } else {
+            None
+        };
+        let workbench_state = if self.workspace.root.is_some() {
+            "folder"
+        } else {
+            "empty"
+        };
         KeyContext {
             editor_text_focus: focus == FocusArea::Editor,
             editor_focus: matches!(focus, FocusArea::Editor | FocusArea::Find),
@@ -9547,6 +9563,8 @@ impl Workbench {
             diff_editor_focus: focus == FocusArea::Diff,
             merge_editor_focus: focus == FocusArea::Merge,
             focused_view: self.resolve_focused_view(),
+            active_editor,
+            workbench_state,
             resource_language: language,
             resource_scheme: scheme,
             resource_filename: filename,
@@ -9766,6 +9784,7 @@ impl Workbench {
             ctx.sidebar_focus = false;
             ctx.editor_focus = true;
             ctx.editor_text_focus = false;
+            ctx.active_editor = Some("WebviewEditor");
             ctx.extra.insert(
                 "activeCustomEditorId".to_string(),
                 serde_json::json!(panel.view_type),
@@ -9780,6 +9799,7 @@ impl Workbench {
         ctx.editor_focus = true;
         ctx.editor_text_focus = false;
         ctx.has_selection = false;
+        ctx.active_editor = Some("WebviewEditor");
         ctx.resource_scheme = "webview-panel".to_string();
         ctx.resource_filename.clear();
         ctx.resource_extname.clear();
@@ -11872,6 +11892,85 @@ mod tests {
         assert!(ctx.eval("debugState == inactive"));
         assert!(ctx.eval("!debugType"));
         assert!(ctx.eval("debugType != node"));
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn key_context_exposes_workspace_state_platform_and_active_editor() {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "bucode-wb-workspace-context-{}-{id}",
+            std::process::id()
+        ));
+        let root = base.join("ws");
+        let cfg = base.join("cfg");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        let file = root.join("main.txt");
+        std::fs::write(&file, "hello").unwrap();
+
+        let mut wb = Workbench::new_with_config(None, Some(cfg));
+        let ctx = wb.key_context();
+        assert!(ctx.eval("workbenchState == empty"));
+        assert!(ctx.eval("workspaceFolderCount == 0"));
+        assert!(ctx.eval("!activeEditor"));
+        let platform = if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "mac"
+        } else {
+            "linux"
+        };
+        assert!(ctx.eval(&format!("workspacePlatform == {platform}")));
+        assert!(ctx.eval("workspacePlatform != webworker"));
+
+        wb.workspace.open(root).unwrap();
+        let ctx = wb.key_context();
+        assert!(ctx.eval("workbenchState == folder"));
+        assert!(ctx.eval("workspaceFolderCount == 1"));
+
+        wb.load_file(&file);
+        assert!(wb.active.is_some());
+        let ctx = wb.key_context();
+        assert!(ctx.eval("activeEditor == workbench.editors.files.textFileEditor"));
+        assert!(ctx.extra.get("activeEditor").is_none());
+        assert!(ctx.extra.get("workbenchState").is_none());
+
+        // Settings replaces the active editor pane while keeping the
+        // workspace state.
+        wb.settings_open = true;
+        wb.active_webview = None;
+        assert!(wb
+            .key_context()
+            .eval("activeEditor == workbench.editor.settings2"));
+        wb.settings_open = false;
+        wb.keybindings_open = true;
+        assert!(wb
+            .key_context()
+            .eval("activeEditor == workbench.editor.keybindings"));
+        wb.keybindings_open = false;
+
+        // Webview panels and custom editors use the webview editor pane id.
+        let webview = ExtWebviewPanel {
+            id: "webview".into(),
+            view_type: "acme.webview".into(),
+            ..Default::default()
+        };
+        let panel_ctx = wb.key_context_for_webview_panel(&webview);
+        assert!(panel_ctx.eval("activeEditor == WebviewEditor"));
+        assert!(panel_ctx.eval("activeWebviewPanelId == acme.webview"));
+        let custom = ExtWebviewPanel {
+            id: "custom".into(),
+            view_type: "acme.drawio".into(),
+            resource_path: Some(file),
+            ..Default::default()
+        };
+        let panel_ctx = wb.key_context_for_webview_panel(&custom);
+        assert!(panel_ctx.eval("activeEditor == WebviewEditor"));
+        assert!(panel_ctx.eval("activeCustomEditorId == acme.drawio"));
 
         drop(wb);
         let _ = std::fs::remove_dir_all(&base);
