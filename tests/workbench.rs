@@ -1086,6 +1086,10 @@ fn tab_context_menu_targets_right_clicked_editor() {
             cx.element_bounds(w, "context-menu-file.reopen_closed_editor")
                 .is_some()
         );
+        assert!(
+            cx.element_bounds(w, "context-menu-file.reopen_with")
+                .is_some()
+        );
         assert!(cx.element_bounds(w, "context-menu-file.revert").is_some());
 
         // Choosing Close Other Editors runs against the right-clicked tab and
@@ -1114,6 +1118,35 @@ fn tab_context_menu_targets_right_clicked_editor() {
             assert_eq!(wb.active, Some(1));
             assert_eq!(wb.docs[1].doc.path.as_deref(), Some(b.as_path()));
         }
+    });
+}
+
+#[test]
+fn tab_context_menu_hides_reopen_with_for_untitled_buffers() {
+    let dir = temp_dir("tab-context-untitled");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "a\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.new", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 2);
+        let tab = cx.element_bounds(w, "tab-1").expect("untitled tab");
+        cx.simulate_button(
+            w,
+            tab.origin.x + 20.0,
+            tab.origin.y + 12.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "context-menu-file.close_editor").is_some());
+        assert!(
+            cx.element_bounds(w, "context-menu-file.reopen_with")
+                .is_none()
+        );
     });
 }
 
@@ -19080,6 +19113,11 @@ fn extension_editor_title_webview_and_remote_indicator_menus() {
         );
         cx.draw(w);
         assert!(cx.element_bounds(w, "context-menu").is_some());
+        assert!(
+            cx.element_bounds(w, "context-menu-file.reopen_with")
+                .is_none(),
+            "regular webview tabs have no backing file to reopen with"
+        );
         assert!(
             cx.element_bounds(w, "context-menu-ext-ext.webviewTabMatch")
                 .is_some(),

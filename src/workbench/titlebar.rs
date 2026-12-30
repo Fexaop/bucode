@@ -251,7 +251,10 @@ impl Workbench {
             }),
         );
         let mut dropdown = div().class("menu-dropdown").left(px(x));
-        for cmd in COMMANDS.iter().filter(|c| c.menu_group() == group) {
+        for cmd in COMMANDS
+            .iter()
+            .filter(|c| c.menu_group() == group && c.in_menu_bar())
+        {
             if cmd.id == "workbench.action.closeFolder" && self.workspace.root.is_none() {
                 continue;
             }

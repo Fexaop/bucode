@@ -103,6 +103,9 @@ impl Workbench {
         if mode != PaletteMode::QuickPick {
             self.cancel_ext_ui_prompts();
         }
+        if mode != PaletteMode::ReopenWith {
+            self.reopen_with_path = None;
+        }
         self.clear_theme_preview();
         let items = self.build_palette_items(mode, "");
         self.overlay = Overlay::Palette(PaletteState {
@@ -604,6 +607,57 @@ impl Workbench {
                     ));
                 }
                 for (label, detail, payload) in entries {
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
+            PaletteMode::ReopenWith => {
+                let Some(path) = self.reopen_with_path.clone() else {
+                    return Vec::new();
+                };
+                let (default_id, entries) = self.reopen_with_picker_entries(&path);
+                let active_id = self.active_editor_id_for_path(&path);
+                for entry in entries {
+                    let is_active = active_id.as_deref() == Some(entry.view_type.as_str());
+                    let is_default = entry.view_type == default_id;
+                    let status = match (is_active, is_default) {
+                        (true, true) => "Active and Default",
+                        (true, false) => "Active",
+                        (false, true) => "Default",
+                        (false, false) => "",
+                    };
+                    let detail = if status.is_empty() {
+                        entry.provider
+                    } else {
+                        format!("{status} · {}", entry.provider)
+                    };
+                    let label = entry.label;
+                    let payload = PalettePayload::ReopenWith {
+                        path: path.clone(),
+                        view_type: entry.view_type,
+                    };
                     if query.is_empty() {
                         scored.push((
                             0,
@@ -1211,6 +1265,10 @@ impl Workbench {
                     self.resolve_ext_quick_pick(Some(idx));
                     return;
                 }
+                PalettePayload::ReopenWith { path, view_type } => {
+                    self.reopen_with_path = None;
+                    self.load_file_with_view_type(&path, Some(&view_type));
+                }
             }
         }
         cx.notify();
@@ -1250,6 +1308,7 @@ impl Workbench {
                     self.debug_cancel_pending_launch();
                 }
                 self.overlay = Overlay::None;
+                self.reopen_with_path = None;
                 self.clear_theme_preview();
                 self.focus = FocusArea::Editor;
             }
@@ -1933,6 +1992,7 @@ impl Workbench {
                         this.cancel_ext_ui_prompts();
                         this.debug_cancel_pending_launch();
                         this.overlay = Overlay::None;
+                        this.reopen_with_path = None;
                         this.clear_theme_preview();
                         this.focus = FocusArea::Editor;
                         cx.notify();
@@ -2086,6 +2146,15 @@ impl Workbench {
                 .and_then(|pending| pending.queue.first())
                 .and_then(|input| input.description.clone())
                 .unwrap_or_else(|| "Select an option".to_string()),
+            PaletteMode::ReopenWith => {
+                let name = self
+                    .reopen_with_path
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                format!("Select editor for '{name}'")
+            }
             PaletteMode::QuickPick => self
                 .ext_quick_pick
                 .as_ref()
@@ -2396,6 +2465,96 @@ mod tests {
                 assert_eq!(wb.active, Some(0));
                 assert_eq!(wb.docs[0].doc.cursor(), before);
                 assert_eq!(wb.docs[0].doc.text(), "line0\nline1");
+            });
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_with_picker_accept_switches_custom_panel_to_text_editor() {
+        let dir = temp_dir("reopen-with");
+        let cfg = dir.join("cfg");
+        let file = dir.join("sample.foo");
+        std::fs::write(&file, "data").unwrap();
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(600.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(None, Some(cfg.clone())))
+                })
+                .unwrap();
+            h.update(cx, |wb, window, cx| {
+                let mut ext = crate::services::exthost::ExtensionInfo {
+                    id: "acme.foo".to_string(),
+                    name: "acme.foo".to_string(),
+                    display_name: "Acme Foo".to_string(),
+                    enabled: true,
+                    ..Default::default()
+                };
+                ext.custom_editors = vec![crate::services::exthost::CustomEditorContribution {
+                    view_type: "acme.foo".to_string(),
+                    display_name: "Foo Editor".to_string(),
+                    selectors: vec![crate::services::exthost::CustomEditorSelector {
+                        filename_pattern: Some("*.foo".to_string()),
+                        ..Default::default()
+                    }],
+                    priority: Some("default".to_string()),
+                    extension: Some("acme.foo".to_string()),
+                }];
+                wb.on_exthost_ready(vec![ext], Vec::new());
+                wb.load_file(&file);
+                let doc_path = wb.docs[0].doc.path.clone().unwrap();
+
+                let panel_id = "custom-editor".to_string();
+                wb.ext_webviews.insert(
+                    panel_id.clone(),
+                    crate::workbench::ExtWebviewPanel {
+                        id: panel_id.clone(),
+                        view_type: "acme.foo".to_string(),
+                        title: "sample.foo".to_string(),
+                        resource_path: Some(doc_path.clone()),
+                        ..Default::default()
+                    },
+                );
+                wb.active_webview = Some(panel_id.clone());
+                assert!(wb.open_reopen_with_picker());
+                {
+                    let Overlay::Palette(state) = &wb.overlay else {
+                        panic!("expected palette");
+                    };
+                    assert_eq!(state.mode, PaletteMode::ReopenWith);
+                    assert_eq!(state.items.len(), 2);
+                    assert_eq!(state.items[0].label, "Text Editor");
+                }
+                // Picking Text Editor closes the custom panel and activates
+                // the text document.
+                wb.accept_palette_item(0, window, cx);
+                assert!(matches!(wb.overlay, Overlay::None));
+                assert!(wb.reopen_with_path.is_none());
+                assert_eq!(wb.active_webview, None);
+                assert_eq!(
+                    wb.active_doc().unwrap().doc.path.as_deref(),
+                    Some(doc_path.as_path())
+                );
+                assert_eq!(wb.focus, FocusArea::Editor);
+
+                // Picking a custom editor without a live host reports the
+                // editor as unavailable instead of silently falling back.
+                wb.active_webview = Some(panel_id);
+                assert!(wb.open_reopen_with_picker());
+                wb.accept_palette_item(1, window, cx);
+                assert!(matches!(wb.overlay, Overlay::None));
+                assert!(wb
+                    .status_message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("is not available"));
             });
         });
         let _ = std::fs::remove_dir_all(&dir);

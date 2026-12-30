@@ -274,6 +274,10 @@ pub struct KeyContext {
     pub focused_view: Option<String>,
     /// Editor pane id of the active editor (`activeEditor` context key).
     pub active_editor: Option<&'static str>,
+    /// Comma-separated editor view types usable for the active file
+    /// (`activeEditorAvailableEditorIds` context key). Empty when no file is
+    /// active or the active editor cannot switch view types.
+    pub active_editor_available_editor_ids: String,
     /// Opened workspace kind (`empty` or `folder`) for `workbenchState`.
     pub workbench_state: &'static str,
     pub resource_language: String,
@@ -956,6 +960,9 @@ impl KeyContext {
                 .active_editor
                 .filter(|id| !id.is_empty())
                 .map(|id| WhenValue::Str(id.to_string())),
+            "activeEditorAvailableEditorIds" => {
+                string(&self.active_editor_available_editor_ids)
+            }
             "workbenchState" => string(if self.workbench_state.is_empty() {
                 "empty"
             } else {
@@ -1898,6 +1905,24 @@ mod tests {
             .insert("workbenchState".into(), serde_json::json!("workspace"));
         assert!(ctx.eval("activeEditor == custom.editor"));
         assert!(ctx.eval("workbenchState == workspace"));
+    }
+
+    #[test]
+    fn active_editor_available_editor_ids_context_key() {
+        let mut ctx = KeyContext::default();
+        assert!(!ctx.eval("activeEditorAvailableEditorIds"));
+        ctx.active_editor_available_editor_ids = "default".into();
+        assert!(ctx.eval("activeEditorAvailableEditorIds"));
+        assert!(ctx.eval("activeEditorAvailableEditorIds == default"));
+        ctx.active_editor_available_editor_ids = "acme.drawio,default".into();
+        assert!(ctx.eval("activeEditorAvailableEditorIds =~ /acme\\.drawio,default/"));
+
+        // Extension setContext overrides the built-in key.
+        ctx.extra.insert(
+            "activeEditorAvailableEditorIds".into(),
+            serde_json::json!("custom.editor"),
+        );
+        assert!(ctx.eval("activeEditorAvailableEditorIds == custom.editor"));
     }
 
     #[test]

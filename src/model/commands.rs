@@ -68,6 +68,13 @@ impl Command {
             _ => self.title,
         }
     }
+
+    /// Whether this command is listed in the menu bar. Palette-only commands
+    /// such as Reopen Editor With are excluded, matching VS Code's menu
+    /// registrations.
+    pub fn in_menu_bar(&self) -> bool {
+        !matches!(self.id, "file.reopen_with")
+    }
 }
 
 pub const COMMANDS: &[Command] = &[
@@ -160,6 +167,12 @@ pub const COMMANDS: &[Command] = &[
         title: "Reopen Closed Editor",
         group: CommandGroup::File,
         keybinding: Some("Ctrl+Shift+T"),
+    },
+    Command {
+        id: "file.reopen_with",
+        title: "Reopen Editor With...",
+        group: CommandGroup::View,
+        keybinding: None,
     },
     Command {
         id: "workbench.action.toggleAutoSave",
@@ -1541,6 +1554,7 @@ pub fn canonical_command_id(id: &str) -> &str {
         "workbench.action.closeEditorsInOtherGroups" => "file.close_others",
         "workbench.action.closeEditorsToTheRight" => "file.close_to_right",
         "workbench.action.reopenClosedEditor" => "file.reopen_closed_editor",
+        "workbench.action.reopenWithEditor" => "file.reopen_with",
 
         // Explorer
         "explorer.newFile" => "explorer.new_file",
@@ -1782,6 +1796,15 @@ mod tests {
     }
 
     #[test]
+    fn reopen_with_is_palette_only_and_maps_vs_code_alias() {
+        let c = find("file.reopen_with").unwrap();
+        assert_eq!(c.palette_label(), "View: Reopen Editor With...");
+        assert!(!c.in_menu_bar());
+        assert_eq!(canonical_command_id("workbench.action.reopenWithEditor"), "file.reopen_with");
+        assert!(find("file.save").unwrap().in_menu_bar());
+    }
+
+    #[test]
     fn close_folder_uses_workspaces_palette_label_and_file_menu() {
         let c = find("workbench.action.closeFolder").unwrap();
         assert_eq!(c.palette_label(), "Workspaces: Close Workspace");
@@ -1798,6 +1821,7 @@ mod tests {
             ("workbench.files.action.duplicateActiveFile", "file.duplicate"),
             ("workbench.files.action.renameActiveFile", "file.rename"),
             ("workbench.action.closeActiveEditor", "file.close_editor"),
+            ("workbench.action.reopenWithEditor", "file.reopen_with"),
             ("explorer.newFile", "explorer.new_file"),
             ("explorer.openToSide", "explorer.open_to_side"),
             ("revealFileInOS", "explorer.reveal_in_os"),

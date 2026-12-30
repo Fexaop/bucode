@@ -2396,6 +2396,7 @@ impl Workbench {
             );
         }
         self.extensions.clear();
+        self.extensions_revision = self.extensions_revision.wrapping_add(1);
         self.ext_commands.clear();
         self.ext_status_items.clear();
         self.ext_views.clear();
@@ -3039,13 +3040,14 @@ impl Workbench {
         }
     }
 
-    fn on_exthost_ready(
+    pub(super) fn on_exthost_ready(
         &mut self,
         extensions: Vec<ExtensionInfo>,
         commands: Vec<CommandContribution>,
     ) {
         let extensions = dedupe_extensions_by_id(extensions);
         self.extensions = extensions;
+        self.extensions_revision = self.extensions_revision.wrapping_add(1);
         if self.chat_participant.is_some()
             || self.extensions.iter().any(|ext| {
                 ext.enabled
@@ -7682,46 +7684,208 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn custom_editor_for_path(&self, path: &Path) -> Option<CustomEditorContribution> {
+    /// Custom editor contributions matching `path`, in extension registration
+    /// order, with VS Code priority rank and provider display name resolved.
+    fn matching_custom_editors(&self, path: &Path) -> Vec<MatchedCustomEditor> {
         let file_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         if file_name.is_empty() {
-            return None;
+            return Vec::new();
         }
         let language = Language::from_path(path)
             .lsp_id()
             .unwrap_or("plaintext")
             .to_string();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut matches = Vec::new();
         for ext in self
             .extensions
             .iter()
             .filter(|ext| extension_is_available(ext))
         {
+            let provider = extension_provider_name(ext);
             for editor in &ext.custom_editors {
-                if editor.view_type.trim().is_empty() {
+                let view_type = editor.view_type.trim();
+                if view_type.is_empty() {
                     continue;
                 }
-                let priority = editor
-                    .priority
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or("default");
-                if !priority.eq_ignore_ascii_case("default") {
+                // VS Code's ContributedCustomEditors map keeps the first
+                // registration for each viewType even when that contribution's
+                // selector does not match the resource.
+                if !seen.insert(view_type.to_string()) {
                     continue;
                 }
-                if editor
+                let specificity = editor
                     .selectors
                     .iter()
-                    .any(|selector| custom_selector_matches(selector, path, &file_name, &language))
-                {
-                    return Some(editor.clone());
+                    .filter_map(|selector| {
+                        custom_selector_match_specificity(selector, path, &file_name, &language)
+                    })
+                    .max();
+                if let Some(specificity) = specificity {
+                    matches.push(MatchedCustomEditor {
+                        rank: custom_editor_priority_rank(editor.priority.as_deref()),
+                        specificity,
+                        provider: provider.clone(),
+                        editor: editor.clone(),
+                    });
                 }
             }
         }
-        None
+        matches
+    }
+
+    pub(super) fn custom_editor_for_path(&self, path: &Path) -> Option<CustomEditorContribution> {
+        let mut best: Option<MatchedCustomEditor> = None;
+        for matched in self.matching_custom_editors(path) {
+            if matched.rank < 3 {
+                continue;
+            }
+            // VS Code sorts equal-priority registrations by longest matching
+            // glob pattern first, then preserves registration order.
+            if best.as_ref().is_none_or(|current| {
+                (matched.rank, matched.specificity)
+                    > (current.rank, current.specificity)
+            }) {
+                best = Some(matched);
+            }
+        }
+        best.map(|matched| matched.editor)
+    }
+
+    /// View type of the editor chosen for `path` when no explicit editor is
+    /// requested: the highest-rank matching default custom editor, otherwise
+    /// the built-in text editor id `"default"`.
+    fn default_editor_id_from_matches(matches: &[MatchedCustomEditor]) -> String {
+        let mut best: Option<&MatchedCustomEditor> = None;
+        for matched in matches {
+            if matched.rank < 3 {
+                continue;
+            }
+            if best.is_none_or(|current| {
+                (matched.rank, matched.specificity)
+                    > (current.rank, current.specificity)
+            }) {
+                best = Some(matched);
+            }
+        }
+        best.map(|matched| matched.editor.view_type.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| TEXT_EDITOR_VIEW_TYPE.to_string())
+    }
+
+    /// Comma-separated editor view types available for `path`, ordered by
+    /// VS Code priority rank (default custom editors, text editor, option,
+    /// explicit) with stable registration order ties.
+    pub(super) fn available_editor_ids_for_path(&self, path: &Path) -> String {
+        let mut entries: Vec<(u8, usize, String)> = self
+            .matching_custom_editors(path)
+            .into_iter()
+            .filter_map(|matched| {
+                let id = matched.editor.view_type.trim().to_string();
+                (!id.is_empty() && id != TEXT_EDITOR_VIEW_TYPE)
+                    .then_some((matched.rank, matched.specificity, id))
+            })
+            .collect();
+        entries.push((3, 1, TEXT_EDITOR_VIEW_TYPE.to_string()));
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let mut ids: Vec<String> = Vec::new();
+        for (_, _, id) in entries {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids.join(",")
+    }
+
+    pub(super) fn cached_available_editor_ids_for_path(&self, path: &Path) -> String {
+        {
+            let cache = self.active_editor_ids_cache.borrow();
+            if let Some((revision, cached_path, ids)) = cache.as_ref() {
+                if *revision == self.extensions_revision && cached_path == path {
+                    return ids.clone();
+                }
+            }
+        }
+        let ids = self.available_editor_ids_for_path(path);
+        *self.active_editor_ids_cache.borrow_mut() = Some((
+            self.extensions_revision,
+            path.to_path_buf(),
+            ids.clone(),
+        ));
+        ids
+    }
+
+    /// Default editor id and picker rows for Reopen Editor With, computed
+    /// from a single selector scan.
+    pub(super) fn reopen_with_picker_entries(
+        &self,
+        path: &Path,
+    ) -> (String, Vec<EditorPickerEntry>) {
+        let matches = self.matching_custom_editors(path);
+        let default_id = Self::default_editor_id_from_matches(&matches);
+        let mut entries = vec![EditorPickerEntry {
+            view_type: TEXT_EDITOR_VIEW_TYPE.to_string(),
+            label: "Text Editor".to_string(),
+            provider: "Built-in".to_string(),
+        }];
+        let mut seen: HashSet<String> = HashSet::from([TEXT_EDITOR_VIEW_TYPE.to_string()]);
+        let mut matches = matches;
+        matches.sort_by(|a, b| {
+            b.rank
+                .cmp(&a.rank)
+                .then_with(|| b.specificity.cmp(&a.specificity))
+        });
+        for matched in matches {
+            let view_type = matched.editor.view_type.trim().to_string();
+            if view_type.is_empty() || !seen.insert(view_type.clone()) {
+                continue;
+            }
+            let display = matched.editor.display_name.trim();
+            let label = if display.is_empty() {
+                view_type.clone()
+            } else {
+                display.to_string()
+            };
+            entries.push(EditorPickerEntry {
+                view_type,
+                label,
+                provider: matched.provider,
+            });
+        }
+        (default_id, entries)
+    }
+
+    /// Path and active editor view type of the editor currently shown.
+    /// Returns `None` for untitled buffers, settings/keybindings tabs,
+    /// regular webviews, and missing panels.
+    pub(super) fn active_editor_target(&self) -> Option<(PathBuf, String)> {
+        if self.settings_open || self.keybindings_open {
+            return None;
+        }
+        if let Some(panel_id) = self.active_webview.as_deref() {
+            let panel = self.ext_webviews.get(panel_id)?;
+            let path = panel.resource_path.clone()?;
+            return Some((path, panel.view_type.clone()));
+        }
+        let path = self.active_doc()?.doc.path.clone()?;
+        Some((path, TEXT_EDITOR_VIEW_TYPE.to_string()))
+    }
+
+    pub(super) fn active_editor_id_for_path(&self, path: &Path) -> Option<String> {
+        let (active_path, view_type) = self.active_editor_target()?;
+        (active_path == path).then_some(view_type)
+    }
+
+    pub(super) fn open_reopen_with_picker(&mut self) -> bool {
+        let Some((path, _)) = self.active_editor_target() else {
+            return false;
+        };
+        self.reopen_with_path = Some(path);
+        self.open_palette(PaletteMode::ReopenWith);
+        true
     }
 
     pub(super) fn custom_editor_by_view_type(
@@ -7943,13 +8107,58 @@ fn parse_welcome_line(line: &str) -> Vec<WelcomeSegment> {
     out
 }
 
-fn custom_selector_matches(
+const TEXT_EDITOR_VIEW_TYPE: &str = "default";
+
+/// A matching custom editor contribution with its resolved priority rank and
+/// provider display name.
+struct MatchedCustomEditor {
+    editor: CustomEditorContribution,
+    rank: u8,
+    /// Longest matching selector glob length, matching VS Code's
+    /// `findMatchingEditors` tie-break among equal-priority editors.
+    specificity: usize,
+    provider: String,
+}
+
+/// One row of the Reopen Editor With picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EditorPickerEntry {
+    pub view_type: String,
+    pub label: String,
+    pub provider: String,
+}
+
+/// VS Code's `priorityToRank` for custom editor priorities. Contribution
+/// parsing rejects unknown priorities (falling back to `default`) and maps
+/// `builtin` to `default` for non-builtin extensions, so both resolve to rank 4.
+fn custom_editor_priority_rank(priority: Option<&str>) -> u8 {
+    match priority.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if value.eq_ignore_ascii_case("option") => 1,
+        Some(value) if value.eq_ignore_ascii_case("explicit") => 0,
+        _ => 4,
+    }
+}
+
+fn extension_provider_name(ext: &ExtensionInfo) -> String {
+    let display = ext.display_name.trim();
+    if !display.is_empty() {
+        display.to_string()
+    } else if !ext.id.trim().is_empty() {
+        ext.id.trim().to_string()
+    } else {
+        ext.name.trim().to_string()
+    }
+}
+
+/// Returns `Some(longest_matching_glob_len)` when `selector` matches `path`.
+fn custom_selector_match_specificity(
     selector: &CustomEditorSelector,
     path: &Path,
     file_name: &str,
     language: &str,
-) -> bool {
+) -> Option<usize> {
     let mut had_criteria = false;
+    let mut specificity = 0usize;
     if let Some(scheme) = selector
         .scheme
         .as_deref()
@@ -7958,7 +8167,7 @@ fn custom_selector_matches(
     {
         had_criteria = true;
         if !scheme.eq_ignore_ascii_case("file") {
-            return false;
+            return None;
         }
     }
     if let Some(language_filter) = selector
@@ -7969,7 +8178,7 @@ fn custom_selector_matches(
     {
         had_criteria = true;
         if !language_filter.eq_ignore_ascii_case(language) {
-            return false;
+            return None;
         }
     }
     let full = path.to_string_lossy();
@@ -7981,8 +8190,9 @@ fn custom_selector_matches(
     {
         had_criteria = true;
         if !glob_pattern_matches(pattern, file_name) && !glob_pattern_matches(pattern, &full) {
-            return false;
+            return None;
         }
+        specificity = specificity.max(pattern.len());
     }
     if let Some(pattern) = selector
         .glob
@@ -7992,10 +8202,11 @@ fn custom_selector_matches(
     {
         had_criteria = true;
         if !glob_pattern_matches(pattern, &full) && !glob_pattern_matches(pattern, file_name) {
-            return false;
+            return None;
         }
+        specificity = specificity.max(pattern.len());
     }
-    had_criteria
+    had_criteria.then_some(specificity)
 }
 
 /// Match a custom-editor selector glob against a path or file name using
@@ -8828,6 +9039,9 @@ impl Workbench {
         if command == "workbench.action.closeFolder" && self.workspace.root.is_none() {
             return false;
         }
+        if command == "file.reopen_with" && !ctx.eval("activeEditorAvailableEditorIds") {
+            return false;
+        }
         if meta.is_some_and(|meta| !Self::command_contribution_enabled(meta, ctx)) {
             return false;
         }
@@ -9269,6 +9483,7 @@ impl Workbench {
                     ("view.split_editor", "1_layout@10"),
                     ("view.split_editor_down", "1_layout@20"),
                     ("view.close_editor_group", "1_layout@30"),
+                    ("file.reopen_with", "1_open@10"),
                     ("file.reopen_closed_editor", "2_reopen@10"),
                     ("file.revert", "2_reopen@20"),
                     ("explorer.reveal_in_os", "2_files@10"),
@@ -9311,6 +9526,7 @@ impl Workbench {
                 "explorer.paste" => {
                     !ctx.eval("fileCopied") || !ctx.eval("explorerResourceIsFolder")
                 }
+                "file.reopen_with" => !ctx.eval("activeEditorAvailableEditorIds"),
                 _ => false,
             };
             if suppressed {
@@ -10954,6 +11170,379 @@ mod tests {
                 .unwrap_or("")
                 .contains("is not available")
         );
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    fn custom_editor_fixture(
+        view_type: &str,
+        display_name: &str,
+        pattern: &str,
+        priority: Option<&str>,
+    ) -> CustomEditorContribution {
+        CustomEditorContribution {
+            view_type: view_type.to_string(),
+            display_name: display_name.to_string(),
+            selectors: vec![CustomEditorSelector {
+                filename_pattern: Some(pattern.to_string()),
+                ..Default::default()
+            }],
+            priority: priority.map(str::to_string),
+            extension: None,
+        }
+    }
+
+    #[test]
+    fn custom_editor_priority_picker_order_and_metadata() {
+        let (mut wb, cfg) = test_workbench("editor-priority");
+        let file = cfg.join("archive.tar.gz");
+        std::fs::write(&file, "data").unwrap();
+
+        let mut generic = extension_fixture("acme.generic", Vec::new(), Vec::new());
+        generic.display_name = "Generic Provider".to_string();
+        generic.custom_editors = vec![custom_editor_fixture(
+            "acme.generic",
+            "Generic",
+            "*.gz",
+            Some("default"),
+        )];
+        let mut specific = extension_fixture("acme.specific", Vec::new(), Vec::new());
+        specific.display_name = String::new();
+        specific.custom_editors = vec![custom_editor_fixture(
+            "acme.specific",
+            "",
+            "*.tar.gz",
+            Some("builtin"),
+        )];
+        let mut unknown = extension_fixture("acme.unknown", Vec::new(), Vec::new());
+        unknown.display_name = "Unknown Provider".to_string();
+        unknown.custom_editors = vec![custom_editor_fixture(
+            "acme.unknown",
+            "Unknown",
+            "*.gz",
+            Some("bogus"),
+        )];
+        let mut option = extension_fixture("acme.option", Vec::new(), Vec::new());
+        option.display_name = "Option Provider".to_string();
+        option.custom_editors = vec![custom_editor_fixture(
+            "acme.option",
+            "Option",
+            "*.gz",
+            Some("option"),
+        )];
+        let mut explicit = extension_fixture("acme.explicit", Vec::new(), Vec::new());
+        explicit.display_name = "Explicit Provider".to_string();
+        explicit.custom_editors = vec![custom_editor_fixture(
+            "acme.explicit",
+            "Explicit",
+            "*.gz",
+            Some("explicit"),
+        )];
+        wb.on_exthost_ready(
+            vec![generic, specific, unknown, option, explicit],
+            Vec::new(),
+        );
+
+        // Longer matching glob wins among equal-priority default editors, and
+        // unknown/`builtin` priorities resolve to the default rank.
+        assert_eq!(
+            wb.custom_editor_for_path(&file).unwrap().view_type,
+            "acme.specific"
+        );
+        assert_eq!(
+            wb.available_editor_ids_for_path(&file),
+            "acme.specific,acme.generic,acme.unknown,default,acme.option,acme.explicit"
+        );
+        let (default_id, entries) = wb.reopen_with_picker_entries(&file);
+        assert_eq!(default_id, "acme.specific");
+        let rows: Vec<(&str, &str, &str)> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.view_type.as_str(),
+                    entry.label.as_str(),
+                    entry.provider.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("default", "Text Editor", "Built-in"),
+                ("acme.specific", "acme.specific", "acme.specific"),
+                ("acme.generic", "Generic", "Generic Provider"),
+                ("acme.unknown", "Unknown", "Unknown Provider"),
+                ("acme.option", "Option", "Option Provider"),
+                ("acme.explicit", "Explicit", "Explicit Provider"),
+            ]
+        );
+
+        // Equal priority and glob length preserve registration order.
+        let gz = cfg.join("other.gz");
+        std::fs::write(&gz, "data").unwrap();
+        assert_eq!(
+            wb.custom_editor_for_path(&gz).unwrap().view_type,
+            "acme.generic"
+        );
+
+        // Option/explicit editors are picker-only and never the default.
+        let mut opt_only = extension_fixture("acme.opt", Vec::new(), Vec::new());
+        opt_only.custom_editors = vec![custom_editor_fixture(
+            "acme.opt",
+            "Opt Only",
+            "*.opt",
+            Some("option"),
+        )];
+        wb.on_exthost_ready(vec![opt_only], Vec::new());
+        let opt_file = cfg.join("note.opt");
+        std::fs::write(&opt_file, "data").unwrap();
+        assert!(wb.custom_editor_for_path(&opt_file).is_none());
+        assert_eq!(wb.available_editor_ids_for_path(&opt_file), "default,acme.opt");
+        let (default_id, entries) = wb.reopen_with_picker_entries(&opt_file);
+        assert_eq!(default_id, "default");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].view_type, "default");
+        assert_eq!(entries[1].view_type, "acme.opt");
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn custom_editor_dedupe_and_extension_availability() {
+        let (mut wb, cfg) = test_workbench("editor-dedupe");
+        let foo = cfg.join("sample.foo");
+        let bar = cfg.join("sample.bar");
+        std::fs::write(&foo, "foo").unwrap();
+        std::fs::write(&bar, "bar").unwrap();
+
+        // Disabled extensions do not claim a viewType.
+        let mut disabled = extension_fixture("acme.disabled", Vec::new(), Vec::new());
+        disabled.enabled = false;
+        disabled.custom_editors = vec![custom_editor_fixture(
+            "acme.dup",
+            "Disabled",
+            "*.foo",
+            Some("default"),
+        )];
+        let mut enabled = extension_fixture("acme.enabled", Vec::new(), Vec::new());
+        enabled.custom_editors = vec![custom_editor_fixture(
+            "acme.dup",
+            "Enabled",
+            "*.foo",
+            Some("option"),
+        )];
+        wb.on_exthost_ready(vec![disabled, enabled], Vec::new());
+        assert!(wb.custom_editor_for_path(&foo).is_none());
+        assert_eq!(wb.available_editor_ids_for_path(&foo), "default,acme.dup");
+        let (default_id, entries) = wb.reopen_with_picker_entries(&foo);
+        assert_eq!(default_id, "default");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].label, "Enabled");
+        assert_eq!(entries[1].provider, "Display acme.enabled");
+
+        // First registration wins the viewType even when its selector does
+        // not match the resource, so the later contribution is ignored.
+        let mut first = extension_fixture("acme.first", Vec::new(), Vec::new());
+        first.custom_editors = vec![custom_editor_fixture(
+            "acme.shared",
+            "First",
+            "*.bar",
+            Some("default"),
+        )];
+        let mut second = extension_fixture("acme.second", Vec::new(), Vec::new());
+        second.custom_editors = vec![custom_editor_fixture(
+            "acme.shared",
+            "Second",
+            "*.foo",
+            Some("default"),
+        )];
+        wb.on_exthost_ready(vec![first, second], Vec::new());
+        assert!(wb.custom_editor_for_path(&foo).is_none());
+        assert_eq!(wb.available_editor_ids_for_path(&foo), "default");
+        assert_eq!(
+            wb.custom_editor_for_path(&bar).unwrap().view_type,
+            "acme.shared"
+        );
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn reopen_with_context_key_cache_and_palette_gating() {
+        let (mut wb, cfg) = test_workbench("reopen-with");
+        let file = cfg.join("sample.foo");
+        std::fs::write(&file, "data").unwrap();
+        let mut ext = extension_fixture("acme.foo", Vec::new(), Vec::new());
+        ext.custom_editors = vec![custom_editor_fixture(
+            "acme.foo",
+            "Foo Editor",
+            "*.foo",
+            Some("default"),
+        )];
+        wb.on_exthost_ready(vec![ext.clone()], Vec::new());
+
+        // No active file: the key is empty, so the command is hidden.
+        let ctx = wb.key_context();
+        assert_eq!(ctx.active_editor_available_editor_ids, "");
+        assert!(!ctx.eval("activeEditorAvailableEditorIds"));
+        assert!(!wb.command_palette_visible_for("file.reopen_with", None, &ctx));
+        assert!(!wb.open_reopen_with_picker());
+
+        // An active text file always exposes the built-in text editor id.
+        wb.load_file(&file);
+        assert!(wb.active.is_some());
+        let ctx = wb.key_context();
+        assert_eq!(ctx.active_editor_available_editor_ids, "acme.foo,default");
+        assert!(ctx.eval("activeEditorAvailableEditorIds"));
+        assert!(wb.command_palette_visible_for("file.reopen_with", None, &ctx));
+        assert_eq!(
+            wb.cached_available_editor_ids_for_path(&file),
+            "acme.foo,default"
+        );
+
+        // Extension readiness invalidates the cached availability.
+        let mut more = extension_fixture("acme.more", Vec::new(), Vec::new());
+        more.display_name = "More Provider".to_string();
+        more.custom_editors = vec![custom_editor_fixture(
+            "acme.option",
+            "Option",
+            "*.foo",
+            Some("option"),
+        )];
+        wb.on_exthost_ready(vec![ext, more], Vec::new());
+        assert_eq!(
+            wb.cached_available_editor_ids_for_path(&file),
+            "acme.foo,default,acme.option"
+        );
+
+        // Untitled buffers cannot switch view types.
+        wb.new_untitled();
+        let ctx = wb.key_context();
+        assert_eq!(ctx.active_editor_available_editor_ids, "");
+        assert!(!wb.command_palette_visible_for("file.reopen_with", None, &ctx));
+
+        // Settings and keybindings panes also hide the command.
+        wb.load_file(&file);
+        wb.settings_open = true;
+        assert_eq!(wb.key_context().active_editor_available_editor_ids, "");
+        assert!(!wb.command_palette_visible_for(
+            "file.reopen_with",
+            None,
+            &wb.key_context()
+        ));
+        wb.settings_open = false;
+        wb.keybindings_open = true;
+        assert_eq!(wb.key_context().active_editor_available_editor_ids, "");
+        wb.keybindings_open = false;
+
+        // Regular webviews have no backing resource.
+        let regular_panel = crate::workbench::ExtWebviewPanel {
+            id: "webview-regular".to_string(),
+            view_type: "acme.regular".to_string(),
+            title: "Regular".to_string(),
+            ..Default::default()
+        };
+        wb.ext_webviews
+            .insert("webview-regular".to_string(), regular_panel.clone());
+        wb.active_webview = Some("webview-regular".to_string());
+        assert_eq!(wb.key_context().active_editor_available_editor_ids, "");
+        assert_eq!(
+            wb.key_context_for_webview_panel(&regular_panel)
+                .active_editor_available_editor_ids,
+            ""
+        );
+        assert!(wb.active_editor_target().is_none());
+        assert!(!wb.open_reopen_with_picker());
+
+        // Custom editor panels expose their backing file and mark the active
+        // editor in the Reopen With picker.
+        let custom_panel = crate::workbench::ExtWebviewPanel {
+            id: "custom".to_string(),
+            view_type: "acme.foo".to_string(),
+            title: "sample.foo".to_string(),
+            resource_path: Some(file.clone()),
+            ..Default::default()
+        };
+        wb.ext_webviews
+            .insert("custom".to_string(), custom_panel.clone());
+        wb.active_webview = Some("custom".to_string());
+        assert_eq!(
+            wb.key_context().active_editor_available_editor_ids,
+            "acme.foo,default,acme.option"
+        );
+        assert_eq!(
+            wb.key_context_for_webview_panel(&custom_panel)
+                .active_editor_available_editor_ids,
+            "acme.foo,default,acme.option"
+        );
+        assert_eq!(
+            wb.active_editor_target(),
+            Some((file.clone(), "acme.foo".to_string()))
+        );
+        assert!(wb.open_reopen_with_picker());
+        {
+            let Overlay::Palette(state) = &wb.overlay else {
+                panic!("expected palette");
+            };
+            assert_eq!(state.mode, PaletteMode::ReopenWith);
+            assert_eq!(state.items.len(), 3);
+            assert_eq!(state.items[0].label, "Text Editor");
+            assert_eq!(state.items[0].detail, "Built-in");
+            assert_eq!(state.items[1].label, "Foo Editor");
+            assert_eq!(
+                state.items[1].detail,
+                "Active and Default · Display acme.foo"
+            );
+            match &state.items[1].payload {
+                crate::workbench::PalettePayload::ReopenWith { path, view_type } => {
+                    assert_eq!(path, &file);
+                    assert_eq!(view_type, "acme.foo");
+                }
+                other => panic!("unexpected payload {other:?}"),
+            }
+            assert_eq!(state.items[2].label, "Option");
+            assert_eq!(state.items[2].detail, "More Provider");
+        }
+        let filtered = wb.build_palette_items(PaletteMode::ReopenWith, "foo");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].label, "Foo Editor");
+        assert!(matches!(
+            &filtered[0].payload,
+            crate::workbench::PalettePayload::ReopenWith { view_type, .. }
+                if view_type == "acme.foo"
+        ));
+
+        // Text editor active: statuses switch to Active/Default.
+        wb.active_webview = None;
+        assert!(wb.open_reopen_with_picker());
+        {
+            let Overlay::Palette(state) = &wb.overlay else {
+                panic!("expected palette");
+            };
+            assert_eq!(state.items[0].detail, "Active · Built-in");
+            assert_eq!(
+                state.items[1].detail,
+                "Default · Display acme.foo"
+            );
+        }
+        // Opening another palette mode clears the Reopen With target.
+        wb.open_palette(PaletteMode::Command);
+        assert!(wb.reopen_with_path.is_none());
+        assert!(wb
+            .build_palette_items(PaletteMode::Command, "reopen")
+            .iter()
+            .any(|item| matches!(
+                &item.payload,
+                crate::workbench::PalettePayload::Command("file.reopen_with")
+            )));
+
+        // Teardown invalidates the cache; the text editor remains available.
+        wb.teardown_extension_runtime();
+        assert!(wb.extensions.is_empty());
+        assert_eq!(wb.cached_available_editor_ids_for_path(&file), "default");
 
         drop(wb);
         let _ = std::fs::remove_dir_all(&cfg);

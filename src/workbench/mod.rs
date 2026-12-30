@@ -1246,6 +1246,7 @@ pub enum PaletteMode {
     TypeHierarchy,
     DebugConfigs,
     DebugInputPick,
+    ReopenWith,
     QuickPick,
 }
 
@@ -1367,6 +1368,10 @@ pub enum PalettePayload {
     },
     Hierarchy(usize),
     ExtQuickPick(usize),
+    ReopenWith {
+        path: PathBuf,
+        view_type: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2684,6 +2689,8 @@ pub struct Workbench {
     last_active_tab: Option<(usize, usize)>,
     pub focus: FocusArea,
     pub overlay: Overlay,
+    /// Target file for the active Reopen Editor With picker.
+    pub(super) reopen_with_path: Option<PathBuf>,
     pub menu: Option<CommandGroup>,
     /// Editor group tab "..." menu: (group, x, y).
     pub editor_tab_menu: Option<(usize, f32, f32)>,
@@ -2920,6 +2927,13 @@ pub struct Workbench {
     pub ext_webviews: BTreeMap<String, ExtWebviewPanel>,
     pub ext_webview_views: BTreeMap<String, ExtWebviewViewState>,
     pub active_webview: Option<String>,
+    /// Bumped whenever `extensions` is replaced or cleared so cached
+    /// custom-editor availability is invalidated.
+    extensions_revision: u64,
+    /// One-entry cache for `activeEditorAvailableEditorIds` keyed by
+    /// `(extensions_revision, active_path)` to avoid compiling selector globs
+    /// on every key event.
+    active_editor_ids_cache: std::cell::RefCell<Option<(u64, PathBuf, String)>>,
     ext_open_docs: HashMap<PathBuf, u64>,
     ext_active: Option<PathBuf>,
     ext_active_selection: Option<crate::services::exthost::ExtSelection>,
@@ -3064,6 +3078,7 @@ impl Workbench {
             last_active_tab: None,
             focus: FocusArea::Editor,
             overlay: Overlay::None,
+            reopen_with_path: None,
             menu: None,
             editor_tab_menu: None,
             editor_tab_menu_submenus: Vec::new(),
@@ -3244,6 +3259,8 @@ impl Workbench {
             ext_webviews: BTreeMap::new(),
             ext_webview_views: BTreeMap::new(),
             active_webview: None,
+            extensions_revision: 0,
+            active_editor_ids_cache: std::cell::RefCell::new(None),
             ext_open_docs: HashMap::new(),
             ext_active: None,
             ext_active_selection: None,
@@ -6940,6 +6957,9 @@ impl Workbench {
             "file.close_others" => self.request_close_others(),
             "file.close_to_right" => self.request_close_to_right(),
             "file.reopen_closed_editor" => self.reopen_closed_editor(),
+            "file.reopen_with" => {
+                self.open_reopen_with_picker();
+            }
             "explorer.new_file" => self.prompt_explorer_new(false),
             "explorer.new_folder" => self.prompt_explorer_new(true),
             "explorer.rename" => self.prompt_explorer_rename(),
@@ -9500,6 +9520,10 @@ impl Workbench {
         } else {
             "empty"
         };
+        let active_editor_available_editor_ids = match self.active_editor_target() {
+            Some((path, _)) => self.cached_available_editor_ids_for_path(&path),
+            None => String::new(),
+        };
         KeyContext {
             editor_text_focus: focus == FocusArea::Editor,
             editor_focus: matches!(focus, FocusArea::Editor | FocusArea::Find),
@@ -9568,6 +9592,7 @@ impl Workbench {
             merge_editor_focus: focus == FocusArea::Merge,
             focused_view: self.resolve_focused_view(),
             active_editor,
+            active_editor_available_editor_ids,
             workbench_state,
             resource_language: language,
             resource_scheme: scheme,
@@ -9774,6 +9799,12 @@ impl Workbench {
             .lsp_id()
             .unwrap_or("plaintext")
             .to_string();
+        ctx.active_editor_available_editor_ids = open
+            .doc
+            .path
+            .as_deref()
+            .map(|path| self.available_editor_ids_for_path(path))
+            .unwrap_or_default();
         ctx
     }
 
@@ -9797,6 +9828,8 @@ impl Workbench {
                 "resource".to_string(),
                 serde_json::json!(format!("file://{}", path.display())),
             );
+            ctx.active_editor_available_editor_ids =
+                self.available_editor_ids_for_path(path);
             return ctx;
         }
         let mut ctx = self.key_context();
@@ -9804,6 +9837,7 @@ impl Workbench {
         ctx.editor_text_focus = false;
         ctx.has_selection = false;
         ctx.active_editor = Some("WebviewEditor");
+        ctx.active_editor_available_editor_ids.clear();
         ctx.resource_scheme = "webview-panel".to_string();
         ctx.resource_filename.clear();
         ctx.resource_extname.clear();
