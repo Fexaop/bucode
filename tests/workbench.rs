@@ -11534,6 +11534,67 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
 }
 
 #[test]
+fn folding_navigation_goto_parent_previous_and_next() {
+    let dir = temp_dir("fold-nav");
+    let file = dir.join("main.rs");
+    std::fs::write(
+        &file,
+        "fn a() {\n    if x {\n        1;\n    }\n}\nfn b() {\n    if z {\n        2;\n    }\n}\ntail\n",
+    )
+    .unwrap();
+    let cfg = temp_config("fold-nav");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let cursor = |cx: &App| wb(&h, cx).docs[0].doc.cursor();
+        let set_cursor = |cx: &mut App, line: usize| {
+            h.update(cx, |wb, _, _| {
+                wb.active_doc_mut()
+                    .unwrap()
+                    .doc
+                    .set_cursor(Position::new(line, 3), false);
+            });
+        };
+        let run = |cx: &mut App, command: &str| {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command(command, window, cx);
+            });
+        };
+
+        // Go to Parent Fold jumps from inside a range to its start, then from
+        // a range start to the enclosing parent start; top-level starts stay.
+        set_cursor(cx, 2);
+        run(cx, "editor.gotoParentFold");
+        assert_eq!(cursor(cx), Position::new(1, 0));
+        run(cx, "editor.gotoParentFold");
+        assert_eq!(cursor(cx), Position::new(0, 0));
+        run(cx, "editor.gotoParentFold");
+        assert_eq!(cursor(cx), Position::new(0, 0));
+
+        // Next/previous fold moves between same-level siblings, wrapping from
+        // inside a range to the next/previous range start.
+        set_cursor(cx, 0);
+        run(cx, "editor.gotoNextFold");
+        assert_eq!(cursor(cx), Position::new(5, 0));
+        run(cx, "editor.gotoPreviousFold");
+        assert_eq!(cursor(cx), Position::new(0, 0));
+        set_cursor(cx, 1);
+        run(cx, "editor.gotoNextFold");
+        assert_eq!(cursor(cx), Position::new(1, 3), "no next sibling leaves cursor");
+        run(cx, "editor.gotoPreviousFold");
+        assert_eq!(cursor(cx), Position::new(1, 3), "no previous sibling leaves cursor");
+        set_cursor(cx, 2);
+        run(cx, "editor.gotoNextFold");
+        assert_eq!(cursor(cx), Position::new(5, 0));
+        run(cx, "editor.gotoPreviousFold");
+        assert_eq!(cursor(cx), Position::new(0, 0));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn folding_commands_fold_unfold_levels_recursive_and_all_except() {
     let dir = temp_dir("fold-cmds");
     let file = dir.join("main.rs");

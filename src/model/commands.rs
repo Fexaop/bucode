@@ -550,6 +550,24 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+K Ctrl+7"),
     },
     Command {
+        id: "editor.goto_parent_fold",
+        title: "Go to Parent Fold",
+        group: CommandGroup::Go,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.goto_previous_fold",
+        title: "Go to Previous Folding Range",
+        group: CommandGroup::Go,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.goto_next_fold",
+        title: "Go to Next Folding Range",
+        group: CommandGroup::Go,
+        keybinding: None,
+    },
+    Command {
         id: "editor.action.insertCursorAbove",
         title: "Add Cursor Above",
         group: CommandGroup::Selection,
@@ -1526,6 +1544,9 @@ pub fn canonical_command_id(id: &str) -> &str {
         "editor.foldLevel5" => "editor.fold_level_5",
         "editor.foldLevel6" => "editor.fold_level_6",
         "editor.foldLevel7" => "editor.fold_level_7",
+        "editor.gotoParentFold" => "editor.goto_parent_fold",
+        "editor.gotoPreviousFold" => "editor.goto_previous_fold",
+        "editor.gotoNextFold" => "editor.goto_next_fold",
 
         // Find and replace
         "actions.find" => "edit.find",

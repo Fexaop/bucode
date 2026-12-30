@@ -972,34 +972,100 @@ pub(super) fn merge_fold_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, 
     merged
 }
 
-/// One fold range with its 1-based nesting depth.
+/// One fold range with its 1-based nesting depth and parent index.
 #[derive(Clone, Copy, Debug)]
 struct FoldRegion {
     start: usize,
     end: usize,
     level: usize,
+    parent: Option<usize>,
 }
 
-/// Annotate sorted fold ranges with nesting levels. Ranges are expected to be
-/// nested or disjoint; crossing provider ranges are treated as siblings.
+/// Annotate sorted fold ranges with nesting levels and parent indices. Ranges
+/// are expected to be nested or disjoint; crossing provider ranges are treated
+/// as siblings.
 fn fold_regions(ranges: &[(usize, usize)]) -> Vec<FoldRegion> {
-    let mut out = Vec::with_capacity(ranges.len());
+    let mut out: Vec<FoldRegion> = Vec::with_capacity(ranges.len());
     let mut stack: Vec<usize> = Vec::new();
     for &(start, end) in ranges {
         if end <= start {
             continue;
         }
-        while stack.last().is_some_and(|&top_end| top_end < end) {
+        while let Some(&top) = stack.last() {
+            if out[top].end >= end {
+                break;
+            }
             stack.pop();
         }
+        let parent = stack.last().copied();
+        let index = out.len();
         out.push(FoldRegion {
             start,
             end,
             level: stack.len() + 1,
+            parent,
         });
-        stack.push(end);
+        stack.push(index);
     }
     out
+}
+
+/// Line to go to for Go to Parent Fold: from inside a range jump to its start;
+/// from a range start jump to the enclosing parent start.
+fn parent_fold_line(regions: &[FoldRegion], line: usize) -> Option<usize> {
+    let region = innermost_fold_at(regions, line)?;
+    if line == region.start {
+        region.parent.map(|p| regions[p].start)
+    } else {
+        Some(region.start)
+    }
+}
+
+/// Previous fold start at the same nesting level as `line`, matching VS Code's
+/// `getPreviousFoldLine` behavior.
+fn previous_fold_line(regions: &[FoldRegion], line: usize) -> Option<usize> {
+    if let Some(region) = innermost_fold_at(regions, line) {
+        if region.start == line {
+            let expected_parent = region.parent;
+            let parent_start = expected_parent.map(|p| regions[p].start);
+            let index = regions.iter().rposition(|r| r.start == region.start)?;
+            for r in regions[..index].iter().rev() {
+                if parent_start.is_some_and(|min_line| r.start <= min_line) {
+                    return None;
+                }
+                if r.parent == expected_parent {
+                    return Some(r.start);
+                }
+            }
+            return None;
+        }
+    }
+    regions.iter().rev().find(|r| r.start < line).map(|r| r.start)
+}
+
+/// Next fold start at the same nesting level as `line`, matching VS Code's
+/// `getNextFoldLine` behavior.
+fn next_fold_line(regions: &[FoldRegion], line: usize) -> Option<usize> {
+    if let Some(region) = innermost_fold_at(regions, line) {
+        if region.start == line {
+            let expected_parent = region.parent;
+            let max_line = match expected_parent {
+                Some(p) => regions[p].end,
+                None => regions.last().map(|r| r.end).unwrap_or(0),
+            };
+            let index = regions.iter().rposition(|r| r.start == region.start)?;
+            for r in regions[index + 1..].iter() {
+                if r.start >= max_line {
+                    return None;
+                }
+                if r.parent == expected_parent {
+                    return Some(r.start);
+                }
+            }
+            return None;
+        }
+    }
+    regions.iter().find(|r| r.start > line).map(|r| r.start)
 }
 
 /// Innermost fold range containing `line` (including its start/end lines).
@@ -7278,6 +7344,9 @@ impl Workbench {
             "editor.fold_level_5" => self.fold_level(5),
             "editor.fold_level_6" => self.fold_level(6),
             "editor.fold_level_7" => self.fold_level(7),
+            "editor.goto_parent_fold" => self.goto_parent_fold(),
+            "editor.goto_previous_fold" => self.goto_previous_fold(),
+            "editor.goto_next_fold" => self.goto_next_fold(),
             "expandLineSelection" => self.expand_line_selection(),
             "editor.expand_selection_range" => self.expand_selection_range(cx),
             "editor.shrink_selection_range" => self.shrink_selection_range(cx),
@@ -8212,6 +8281,47 @@ impl Workbench {
             }
         }
         self.finish_fold_change(idx);
+    }
+
+    fn fold_primary_line(&self) -> Option<usize> {
+        let open = self.active_doc()?;
+        Some(
+            open.doc
+                .selected_range()
+                .map(|(start, _)| start.line)
+                .unwrap_or_else(|| open.doc.cursor().line),
+        )
+    }
+
+    fn goto_fold_target(&mut self, target: Option<usize>) {
+        let Some(line) = target else { return };
+        if let Some(open) = self.active_doc_mut() {
+            open.clear_multi_cursors();
+            open.doc.set_cursor(Position::new(line, 0), false);
+        }
+        self.ensure_cursor_visible();
+        self.clamp_scroll();
+    }
+
+    pub fn goto_parent_fold(&mut self) {
+        let line = self.fold_primary_line();
+        let Some((_, regions)) = self.active_fold_regions() else { return };
+        let target = line.and_then(|line| parent_fold_line(&regions, line));
+        self.goto_fold_target(target);
+    }
+
+    pub fn goto_previous_fold(&mut self) {
+        let line = self.fold_primary_line();
+        let Some((_, regions)) = self.active_fold_regions() else { return };
+        let target = line.and_then(|line| previous_fold_line(&regions, line));
+        self.goto_fold_target(target);
+    }
+
+    pub fn goto_next_fold(&mut self) {
+        let line = self.fold_primary_line();
+        let Some((_, regions)) = self.active_fold_regions() else { return };
+        let target = line.and_then(|line| next_fold_line(&regions, line));
+        self.goto_fold_target(target);
     }
 
     /// Fold the innermost range at each cursor, or its nearest expanded parent
