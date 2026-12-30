@@ -5995,7 +5995,7 @@ async function resolveChatParticipant(participantId) {
   return state.chatParticipants.get(participantId);
 }
 
-async function runChatRequest(requestId, participantId, command, prompt) {
+async function runChatRequest(requestId, participantId, command, prompt, location, editorContext) {
   let source = null;
   try {
     if (vscode && typeof vscode.CancellationTokenSource === 'function') {
@@ -6054,6 +6054,31 @@ async function runChatRequest(requestId, participantId, command, prompt) {
   const history = chatHistoryFor(participantId).slice();
   const model = await resolveChatModel();
   if (reqState.done) return;
+  const isEditor = location === 4;
+  if (isEditor && !vscode) {
+    try {
+      ensureVscode();
+    } catch (_err) {
+      // Leave the shim unavailable; the request still runs with raw values.
+    }
+  }
+  let location2;
+  if (isEditor && editorContext) {
+    try {
+      const shim = vscode || ensureVscode();
+      const data =
+        shim && typeof shim.__chatRequestEditorData === 'function'
+          ? shim.__chatRequestEditorData(editorContext)
+          : undefined;
+      if (data && typeof data === 'object') {
+        location2 = data;
+      } else {
+        log(`chat request editor context could not be resolved for participant '${participantId}'`);
+      }
+    } catch (err) {
+      log(`chat request editor context failed: ${err && err.stack ? err.stack : err}`);
+    }
+  }
   const request = {
     prompt,
     command,
@@ -6061,8 +6086,14 @@ async function runChatRequest(requestId, participantId, command, prompt) {
     toolReferences: [],
     toolInvocationToken: undefined,
     model,
-    location: vscode && vscode.ChatLocation ? vscode.ChatLocation.Panel : 1,
-    location2: undefined,
+    location: isEditor
+      ? vscode && vscode.ChatLocation
+        ? vscode.ChatLocation.Editor
+        : 4
+      : vscode && vscode.ChatLocation
+        ? vscode.ChatLocation.Panel
+        : 1,
+    location2,
     attempt: 0,
     enableCommandDetection: false,
     isParticipantDetected: false,
@@ -6202,7 +6233,13 @@ function handleChatRequest(msg) {
       ? undefined
       : String(msg.command);
   const prompt = String(msg.prompt === undefined || msg.prompt === null ? '' : msg.prompt);
-  runChatRequest(requestId, participant, command, prompt).catch((err) => {
+  const rawLocation = Number(msg.location);
+  const location = Number.isFinite(rawLocation) && rawLocation === 4 ? 4 : 1;
+  const editorContext =
+    msg.editorContext && typeof msg.editorContext === 'object' && !Array.isArray(msg.editorContext)
+      ? msg.editorContext
+      : undefined;
+  runChatRequest(requestId, participant, command, prompt, location, editorContext).catch((err) => {
     const reqState = state.chatRequests.get(requestId);
     if (reqState) {
       finishChatRequest(requestId, reqState, {

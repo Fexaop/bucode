@@ -10161,6 +10161,83 @@ function defineLazyApiExport(name, loadShim) {
 for (const name of lazyDebugApiExports) defineLazyApiExport(name, loadDebugShim);
 for (const name of lazyLmApiExports) defineLazyApiExport(name, loadLmShim);
 
+function isValidPositionLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  const line = Number(value.line);
+  const character = Number(value.character);
+  return Number.isFinite(line) && Number.isFinite(character) && line >= 0 && character >= 0;
+}
+
+function chatRequestEditorData(editorContext) {
+  if (!editorContext || typeof editorContext !== 'object' || Array.isArray(editorContext)) {
+    return undefined;
+  }
+  if (typeof editorContext.path !== 'string' || !editorContext.path) return undefined;
+  try {
+    const version = Number(editorContext.version);
+    const snapshot = {
+      path: editorContext.path,
+      languageId:
+        typeof editorContext.languageId === 'string' && editorContext.languageId
+          ? editorContext.languageId
+          : 'plaintext',
+      version: Number.isFinite(version) ? version : 1,
+      text: typeof editorContext.text === 'string' ? editorContext.text : '',
+    };
+    const doc = documentFromSnapshot(snapshot);
+    if (!doc) return undefined;
+
+    let selection;
+    try {
+      selection = selectionFromSnapshot(editorContext.selection);
+    } catch (_err) {
+      selection = undefined;
+    }
+    if (
+      !selection ||
+      !Number.isFinite(selection.anchor.line) ||
+      !Number.isFinite(selection.anchor.character) ||
+      !Number.isFinite(selection.active.line) ||
+      !Number.isFinite(selection.active.character)
+    ) {
+      selection = new Selection(0, 0, 0, 0);
+    }
+
+    let wholeRange;
+    const rawWholeRange = editorContext.wholeRange;
+    if (
+      rawWholeRange &&
+      typeof rawWholeRange === 'object' &&
+      !Array.isArray(rawWholeRange) &&
+      isValidPositionLike(rawWholeRange.start) &&
+      isValidPositionLike(rawWholeRange.end)
+    ) {
+      try {
+        wholeRange = asRange(rawWholeRange);
+      } catch (_err) {
+        wholeRange = undefined;
+      }
+    }
+    if (!wholeRange) {
+      let lastLine = 0;
+      let lastCharacter = 0;
+      try {
+        lastLine = Math.max(0, doc.lineCount - 1);
+        lastCharacter = doc.lineAt(lastLine).text.length;
+      } catch (_err) {
+        lastLine = 0;
+        lastCharacter = 0;
+      }
+      wholeRange = new Range(0, 0, lastLine, lastCharacter);
+    }
+
+    const ChatRequestEditorData = loadLmShim().ChatRequestEditorData;
+    return new ChatRequestEditorData(doc, selection, wholeRange);
+  } catch (_err) {
+    return undefined;
+  }
+}
+
 Object.defineProperty(api, '__fireFileSystemWatcherEvent', {
   value: fireFileSystemWatcherEvent,
   enumerable: false,
@@ -10173,6 +10250,11 @@ Object.defineProperty(api, '__createWebviewView', {
 
 Object.defineProperty(api, '__disposeWebviewView', {
   value: disposeWebviewViewApi,
+  enumerable: false,
+});
+
+Object.defineProperty(api, '__chatRequestEditorData', {
+  value: chatRequestEditorData,
   enumerable: false,
 });
 
