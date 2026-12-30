@@ -879,6 +879,32 @@ pub fn value_has_setting(value: &Value, key: &str) -> bool {
     value_setting(value, key).is_some()
 }
 
+/// Look up a language-override setting (`"[lang]": { key: value }`) inside a
+/// raw settings object, matching combined selectors case-insensitively.
+pub fn value_language_setting<'a>(
+    value: &'a Value,
+    language_id: &str,
+    key: &str,
+) -> Option<&'a Value> {
+    let obj = value.as_object()?;
+    let lang = language_id.trim().to_ascii_lowercase();
+    if lang.is_empty() {
+        return None;
+    }
+    let mut found = None;
+    for (selector, child) in obj {
+        let Some(languages) = parse_language_selector(selector) else {
+            continue;
+        };
+        if languages.iter().any(|l| l == &lang) {
+            if let Some(v) = value_setting(child, key) {
+                found = Some(v);
+            }
+        }
+    }
+    found
+}
+
 /// Parse one settings file for UI inspection. Missing, malformed, or
 /// non-object files yield an empty object rather than an error so the
 /// Settings page can still render.
@@ -901,22 +927,7 @@ pub fn settings_file_has_key(path: &Path, key: &str) -> bool {
 /// or empty), keeping all other keys. Malformed or non-object existing JSON is
 /// an error and is left untouched rather than overwritten.
 pub fn write_setting_file(path: &Path, key: &str, value: Value) -> Result<(), String> {
-    ensure_regular_or_missing(path)?;
-    let mut root = match read_settings_text(path) {
-        Ok(text) => {
-            let parsed = parse_jsonc(&text)
-                .map_err(|e| format!("{}: malformed settings JSON: {e}", path.display()))?;
-            if !parsed.is_object() {
-                return Err(format!(
-                    "{}: settings root must be a JSON object",
-                    path.display()
-                ));
-            }
-            parsed
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
+    let mut root = load_editable_settings(path)?;
     if let Some(obj) = root.as_object_mut() {
         // Drop stale alias spellings so the file does not keep two conflicting
         // values (the first alias in SETTING_KEYS would otherwise win on load).
@@ -931,11 +942,167 @@ pub fn write_setting_file(path: &Path, key: &str, value: Value) -> Result<(), St
         }
         obj.insert(key.to_string(), value);
     }
-    let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    save_editable_settings(path, &root)
+}
+
+fn load_editable_settings(path: &Path) -> Result<Value, String> {
+    ensure_regular_or_missing(path)?;
+    match read_settings_text(path) {
+        Ok(text) => {
+            let parsed = parse_jsonc(&text)
+                .map_err(|e| format!("{}: malformed settings JSON: {e}", path.display()))?;
+            if !parsed.is_object() {
+                return Err(format!(
+                    "{}: settings root must be a JSON object",
+                    path.display()
+                ));
+            }
+            Ok(parsed)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Object(Map::new())),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn save_editable_settings(path: &Path, root: &Value) -> Result<(), String> {
+    let pretty = serde_json::to_string_pretty(root).map_err(|e| e.to_string())?;
     // Reuse the existing atomic writer (temp file + rename) so a crash or
     // concurrent reader never observes a truncated settings file.
     crate::services::persist::write_atomic(path, &format!("{pretty}\n"))
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn normalize_language_id(language_id: &str) -> String {
+    language_id.trim().to_ascii_lowercase()
+}
+
+/// Find a selector block in `obj` covering `language_id`; prefer a
+/// single-language block over a combined selector.
+fn find_language_selector(
+    obj: &Map<String, Value>,
+    language_id: &str,
+) -> Option<String> {
+    let lang = normalize_language_id(language_id);
+    let mut combined: Option<&String> = None;
+    for selector in obj.keys() {
+        let Some(languages) = parse_language_selector(selector) else {
+            continue;
+        };
+        if !languages.iter().any(|l| l == &lang) {
+            continue;
+        }
+        if languages.len() == 1 {
+            return Some(selector.clone());
+        }
+        if combined.is_none() {
+            combined = Some(selector);
+        }
+    }
+    combined.cloned()
+}
+
+fn remove_setting_aliases(obj: &mut Map<String, Value>, key: &str, keep: Option<&str>) {
+    for alias in setting_key_group(key) {
+        if Some(alias) == keep {
+            continue;
+        }
+        obj.remove(alias);
+        if alias.contains('.') {
+            let parts: Vec<&str> = alias.split('.').collect();
+            remove_nested_key(obj, &parts);
+        }
+    }
+}
+
+/// Write a language-specific override (`"[lang]": { key: value }`) into a
+/// settings file, creating or reusing the matching selector block.
+pub fn write_setting_file_language(
+    path: &Path,
+    language_id: &str,
+    key: &str,
+    value: Value,
+) -> Result<(), String> {
+    let lang = normalize_language_id(language_id);
+    if lang.is_empty() {
+        return Err("language id cannot be empty".to_string());
+    }
+    let mut root = load_editable_settings(path)?;
+    if let Some(obj) = root.as_object_mut() {
+        let selector = match find_language_selector(obj, &lang) {
+            Some(selector) => selector,
+            None => format!("[{lang}]"),
+        };
+        let block = obj
+            .entry(selector)
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !block.is_object() {
+            *block = Value::Object(Map::new());
+        }
+        if let Some(overrides) = block.as_object_mut() {
+            remove_setting_aliases(overrides, key, Some(key));
+            overrides.insert(key.to_string(), value);
+        }
+    }
+    save_editable_settings(path, &root)
+}
+
+/// Remove a language-specific override from every matching selector block,
+/// dropping selector blocks that become empty. Missing keys are a no-op.
+pub fn delete_setting_file_language(
+    path: &Path,
+    language_id: &str,
+    key: &str,
+) -> Result<(), String> {
+    let lang = normalize_language_id(language_id);
+    if lang.is_empty() {
+        return Ok(());
+    }
+    ensure_regular_or_missing(path)?;
+    let text = match read_settings_text(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut root = parse_jsonc(&text)
+        .map_err(|e| format!("{}: malformed settings JSON: {e}", path.display()))?;
+    if !root.is_object() {
+        return Err(format!(
+            "{}: settings root must be a JSON object",
+            path.display()
+        ));
+    }
+    let mut removed_any = false;
+    let mut empty_selectors: Vec<String> = Vec::new();
+    if let Some(obj) = root.as_object_mut() {
+        for (selector, block) in obj.iter_mut() {
+            let Some(languages) = parse_language_selector(selector) else {
+                continue;
+            };
+            if !languages.iter().any(|l| l == &lang) {
+                continue;
+            }
+            let Some(overrides) = block.as_object_mut() else {
+                continue;
+            };
+            for candidate in setting_key_group(key) {
+                removed_any |= overrides.remove(candidate).is_some();
+                if candidate.contains('.') {
+                    let parts: Vec<&str> = candidate.split('.').collect();
+                    removed_any |= remove_nested_key(overrides, &parts);
+                }
+            }
+            if overrides.is_empty() {
+                empty_selectors.push(selector.clone());
+            }
+        }
+        for selector in empty_selectors {
+            obj.remove(&selector);
+        }
+    }
+    if !removed_any {
+        return Ok(());
+    }
+    save_editable_settings(path, &root)
 }
 
 /// Merge one setting into the user's `settings.json`.
@@ -947,6 +1114,27 @@ pub fn write_user_setting(config: &Path, key: &str, value: Value) -> Result<(), 
 pub fn write_workspace_setting(root: &Path, key: &str, value: Value) -> Result<(), String> {
     ensure_workspace_settings_dir(root)?;
     write_setting_file(&workspace_settings_path(root), key, value)
+}
+
+/// Merge a language-specific setting into the user's `settings.json`.
+pub fn write_user_setting_language(
+    config: &Path,
+    language_id: &str,
+    key: &str,
+    value: Value,
+) -> Result<(), String> {
+    write_setting_file_language(&user_settings_path(config), language_id, key, value)
+}
+
+/// Merge a language-specific setting into the workspace's `.bucode/settings.json`.
+pub fn write_workspace_setting_language(
+    root: &Path,
+    language_id: &str,
+    key: &str,
+    value: Value,
+) -> Result<(), String> {
+    ensure_workspace_settings_dir(root)?;
+    write_setting_file_language(&workspace_settings_path(root), language_id, key, value)
 }
 
 /// Remove one setting from a settings.json file. Missing files/keys are a
@@ -1016,6 +1204,25 @@ pub fn delete_user_setting(config: &Path, key: &str) -> Result<(), String> {
 pub fn delete_workspace_setting(root: &Path, key: &str) -> Result<(), String> {
     ensure_workspace_settings_dir(root)?;
     delete_setting_file(&workspace_settings_path(root), key)
+}
+
+/// Remove a language-specific setting from the user's `settings.json`.
+pub fn delete_user_setting_language(
+    config: &Path,
+    language_id: &str,
+    key: &str,
+) -> Result<(), String> {
+    delete_setting_file_language(&user_settings_path(config), language_id, key)
+}
+
+/// Remove a language-specific setting from the workspace's `.bucode/settings.json`.
+pub fn delete_workspace_setting_language(
+    root: &Path,
+    language_id: &str,
+    key: &str,
+) -> Result<(), String> {
+    ensure_workspace_settings_dir(root)?;
+    delete_setting_file_language(&workspace_settings_path(root), language_id, key)
 }
 
 #[cfg(test)]
@@ -1358,6 +1565,93 @@ mod tests {
         assert_eq!(ids, vec!["javascript", "rust", "typescript"]);
         let _ = std::fs::remove_dir_all(&cfg);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn language_override_values_write_and_delete_in_settings_file() {
+        let dir = temp_dir("lang-write");
+        std::fs::create_dir_all(dir.join("User")).unwrap();
+        let path = user_settings_path(&dir);
+        write_setting_file_language(&path, "Rust", "editor.wordWrap", Value::String("off".into()))
+            .unwrap();
+        write_setting_file_language(
+            &path,
+            "rust",
+            "editor.minimap.enabled",
+            Value::Bool(false),
+        )
+        .unwrap();
+        // Combined selectors are matched and reused for a language they cover.
+        write_setting_file(
+            &path,
+            "[javascript][typescript]",
+            serde_json::json!({ "editor.lineNumbers": "off" }),
+        )
+        .unwrap();
+        write_setting_file_language(
+            &path,
+            "typescript",
+            "editor.formatOnSave",
+            Value::Bool(true),
+        )
+        .unwrap();
+        let root = parse_jsonc(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["[rust]"]["editor.wordWrap"], "off");
+        assert_eq!(root["[rust]"]["editor.minimap.enabled"], false);
+        assert_eq!(
+            root["[javascript][typescript]"]["editor.lineNumbers"],
+            "off"
+        );
+        assert_eq!(
+            root["[javascript][typescript]"]["editor.formatOnSave"],
+            true
+        );
+        assert_eq!(
+            value_language_setting(&root, "rust", "editor.wordWrap"),
+            Some(&Value::String("off".into()))
+        );
+        assert_eq!(
+            value_language_setting(&root, "javascript", "editor.lineNumbers"),
+            Some(&Value::String("off".into()))
+        );
+        let (s, warnings) = Settings::load(&dir, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(s.language_bool("rust", "editor.wordWrap"), Some(false));
+        assert_eq!(
+            s.language_bool("typescript", "editor.formatOnSave"),
+            Some(true)
+        );
+
+        // Deleting removes alias spellings, drops empty blocks, and is a no-op
+        // when the override is absent.
+        write_setting_file_language(&path, "rust", "editor.wordWrap", Value::String("on".into()))
+            .unwrap();
+        delete_setting_file_language(&path, "rust", "editor.wordWrap").unwrap();
+        assert_eq!(
+            value_language_setting(
+                &parse_jsonc(&std::fs::read_to_string(&path).unwrap()).unwrap(),
+                "rust",
+                "editor.wordWrap"
+            ),
+            None
+        );
+        let root = parse_jsonc(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["[rust]"]["editor.minimap.enabled"], false);
+        delete_setting_file_language(&path, "rust", "editor.minimap.enabled").unwrap();
+        let root = parse_jsonc(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(root.get("[rust]").is_none());
+        let before = std::fs::read_to_string(&path).unwrap();
+        delete_setting_file_language(&path, "rust", "editor.wordWrap").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // Alias spellings are dropped when writing the canonical key.
+        write_setting_file(&path, "[python]", serde_json::json!({ "wordWrap": "on" })).unwrap();
+        write_setting_file_language(&path, "python", "editor.wordWrap", Value::String("off".into()))
+            .unwrap();
+        let root = parse_jsonc(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(root["[python]"].get("wordWrap").is_none());
+        assert_eq!(root["[python]"]["editor.wordWrap"], "off");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

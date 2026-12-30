@@ -45,31 +45,90 @@ pub(super) fn open_settings_query_arg(args: &[Value]) -> Option<String> {
     (!query.is_empty()).then_some(query)
 }
 
-/// `query` must already be trimmed and lowercased once per frame.
-///
-/// VS Code search filters (`@lang:go`, `@modified`, ...) are ignored because
-/// bucode does not index language-override metadata yet; `@id:` narrows the
-/// match to the setting key. Every remaining term must match one field.
-fn setting_matches(query: &str, label: &str, desc: &str, key: &str) -> bool {
+/// Settings that accept `"[lang]"` override blocks and therefore remain
+/// visible while a `@lang:<id>` filter is active.
+const LANGUAGE_OVERRIDABLE_KEYS: &[&str] = &[
+    "editor.wordWrap",
+    "editor.minimap.enabled",
+    "editor.lineNumbers",
+    "breadcrumbs.enabled",
+    "editor.formatOnSave",
+    "files.trimTrailingWhitespace",
+    "files.trimTrailingWhitespaceInRegexAndStrings",
+    "files.trimFinalNewlines",
+    "files.insertFinalNewline",
+];
+
+/// Parsed VS Code-style Settings search query. `query` passed in must already
+/// be trimmed and lowercased once per frame.
+#[derive(Debug, Default)]
+struct SettingsQuery {
+    id: Option<String>,
+    modified_only: bool,
+    language: Option<String>,
+    terms: Vec<String>,
+}
+
+fn parse_settings_query(query: &str) -> SettingsQuery {
+    let mut out = SettingsQuery::default();
     for token in query.split_whitespace() {
-        let term = if let Some(id) = token.strip_prefix("@id:") {
-            id
+        if let Some(id) = token.strip_prefix("@id:") {
+            if !id.is_empty() {
+                out.id = Some(id.to_string());
+            }
+        } else if token == "@modified" {
+            out.modified_only = true;
+        } else if let Some(lang) = token.strip_prefix("@lang:") {
+            if !lang.is_empty() {
+                out.language = Some(lang.to_string());
+            }
         } else if token.starts_with('@') {
-            continue;
+            // Unknown filter tokens are ignored, matching VS Code's
+            // forward-compatible search behavior.
         } else {
-            token
-        };
-        if term.is_empty() {
-            continue;
-        }
-        if !(contains_ignore_case(label, term)
-            || contains_ignore_case(desc, term)
-            || contains_ignore_case(key, term))
-        {
-            return false;
+            out.terms.push(token.to_string());
         }
     }
-    true
+    out
+}
+
+impl SettingsQuery {
+    fn matches(&self, label: &str, desc: &str, key: &str, modified: bool) -> bool {
+        if self.modified_only && !modified {
+            return false;
+        }
+        if self.language.is_some() && !LANGUAGE_OVERRIDABLE_KEYS.contains(&key) {
+            return false;
+        }
+        if let Some(id) = &self.id {
+            if !contains_ignore_case(key, id) {
+                return false;
+            }
+        }
+        self.terms.iter().all(|term| {
+            contains_ignore_case(label, term)
+                || contains_ignore_case(desc, term)
+                || contains_ignore_case(key, term)
+        })
+    }
+}
+
+/// Drop `@lang:...` tokens from a search query (used by the language chip's
+/// clear affordance).
+fn clear_language_filters(query: &str) -> String {
+    query
+        .split_whitespace()
+        .filter(|token| !token.to_ascii_lowercase().starts_with("@lang:"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Convenience wrapper for tests without modified metadata. Treats the row
+/// as modified so `@modified` does not filter it out; UI rendering uses
+/// [`SettingsQuery::matches`] with real scope state.
+#[cfg(test)]
+fn setting_matches(query: &str, label: &str, desc: &str, key: &str) -> bool {
+    parse_settings_query(query).matches(label, desc, key, true)
 }
 
 impl Workbench {
@@ -127,27 +186,57 @@ impl Workbench {
         value: Value,
         cx: &mut Context<Self>,
     ) {
-        let result = match scope {
-            SettingsScope::User => {
+        self.write_setting_target(scope, None, key, value, cx);
+    }
+
+    /// Write a setting to the selected scope, optionally under a `"[lang]"`
+    /// override block.
+    pub(super) fn write_setting_target(
+        &mut self,
+        scope: SettingsScope,
+        language: Option<&str>,
+        key: &str,
+        value: Value,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::model::settings::{
+            write_user_setting_language, write_workspace_setting_language,
+        };
+        let result = match (scope, language) {
+            (SettingsScope::User, Some(lang)) => {
+                write_user_setting_language(&self.config_dir, lang, key, value)
+            }
+            (SettingsScope::User, None) => {
                 write_user_setting(&self.config_dir, key, value)
             }
-            SettingsScope::Workspace => {
-                match self.workspace.root.as_deref() {
-                    Some(root) => write_workspace_setting(root, key, value),
-                    None => Err("Open a folder to edit workspace settings".to_string()),
-                }
-            }
+            (SettingsScope::Workspace, Some(lang)) => match self.workspace.root.as_deref() {
+                Some(root) => write_workspace_setting_language(root, lang, key, value),
+                None => Err("Open a folder to edit workspace settings".to_string()),
+            },
+            (SettingsScope::Workspace, None) => match self.workspace.root.as_deref() {
+                Some(root) => write_workspace_setting(root, key, value),
+                None => Err("Open a folder to edit workspace settings".to_string()),
+            },
         };
         match result {
             Ok(()) => {
                 self.reload_config();
-                self.status_message = Some(format!(
-                    "Updated {} setting: {key}",
-                    match scope {
-                        SettingsScope::User => "user",
-                        SettingsScope::Workspace => "workspace",
-                    }
-                ));
+                self.status_message = Some(match language {
+                    Some(lang) => format!(
+                        "Updated {} [{lang}] setting: {key}",
+                        match scope {
+                            SettingsScope::User => "user",
+                            SettingsScope::Workspace => "workspace",
+                        }
+                    ),
+                    None => format!(
+                        "Updated {} setting: {key}",
+                        match scope {
+                            SettingsScope::User => "user",
+                            SettingsScope::Workspace => "workspace",
+                        }
+                    ),
+                });
             }
             Err(err) => {
                 self.status_message = Some(format!("Setting update failed: {err}"));
@@ -156,17 +245,30 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn reset_setting_in_scope(
+    /// Reset a setting in the selected scope, or remove its `"[lang]"`
+    /// override when a language target is active.
+    pub(super) fn reset_setting_target(
         &mut self,
         scope: SettingsScope,
+        language: Option<&str>,
         key: &str,
         cx: &mut Context<Self>,
     ) {
-        let result = match scope {
-            SettingsScope::User => {
+        use crate::model::settings::{
+            delete_user_setting_language, delete_workspace_setting_language,
+        };
+        let result = match (scope, language) {
+            (SettingsScope::User, Some(lang)) => {
+                delete_user_setting_language(&self.config_dir, lang, key)
+            }
+            (SettingsScope::User, None) => {
                 crate::model::settings::delete_user_setting(&self.config_dir, key)
             }
-            SettingsScope::Workspace => match self.workspace.root.as_deref() {
+            (SettingsScope::Workspace, Some(lang)) => match self.workspace.root.as_deref() {
+                Some(root) => delete_workspace_setting_language(root, lang, key),
+                None => Err("Open a folder to edit workspace settings".to_string()),
+            },
+            (SettingsScope::Workspace, None) => match self.workspace.root.as_deref() {
                 Some(root) => crate::model::settings::delete_workspace_setting(root, key),
                 None => Err("Open a folder to edit workspace settings".to_string()),
             },
@@ -174,7 +276,10 @@ impl Workbench {
         match result {
             Ok(()) => {
                 self.reload_config();
-                self.status_message = Some(format!("Reset setting: {key}"));
+                self.status_message = Some(match language {
+                    Some(lang) => format!("Reset [{lang}] setting: {key}"),
+                    None => format!("Reset setting: {key}"),
+                });
             }
             Err(err) => {
                 self.status_message = Some(format!("Setting reset failed: {err}"));
@@ -186,6 +291,7 @@ impl Workbench {
     fn setting_control(
         &self,
         scope: SettingsScope,
+        language: Option<&str>,
         key: &'static str,
         modified: bool,
         control: Div,
@@ -193,6 +299,7 @@ impl Workbench {
     ) -> Div {
         let mut out = div().class("setting-control").child(control);
         if modified {
+            let reset_language = language.map(str::to_string);
             out = out.child(
                 div()
                     .id(format!("settings-reset-{key}"))
@@ -200,7 +307,7 @@ impl Workbench {
                     .title("Reset setting")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.reset_setting_in_scope(scope, key, cx);
+                        this.reset_setting_target(scope, reset_language.as_deref(), key, cx);
                     }))
                     .child(icons::icon(icons::DISCARD)),
             );
@@ -228,6 +335,8 @@ impl Workbench {
     pub(crate) fn render_settings_view(&mut self, cx: &mut Context<Self>) -> Div {
         let scope = self.settings_scope;
         let query = self.settings_query.trim().to_lowercase();
+        let parsed_query = parse_settings_query(&query);
+        let language = parsed_query.language.clone();
         let s = &self.settings;
         let has_workspace = self.workspace.root.is_some();
 
@@ -278,9 +387,20 @@ impl Workbench {
             },
         };
         // Read the selected scope once per frame; rows only need presence
-        // checks for modified indicators and reset affordances.
+        // checks for modified indicators and reset affordances. When a
+        // `@lang:` filter is active the modified state reflects the
+        // `"[lang]"` override block in the selected scope.
         let scope_values = crate::model::settings::settings_file_values(&scope_path);
-        let is_modified = |key: &str| crate::model::settings::value_has_setting(&scope_values, key);
+        let modified_for = |key: &str| {
+            if let Some(lang) = language.as_deref() {
+                crate::model::settings::value_language_setting(&scope_values, lang, key).is_some()
+            } else {
+                crate::model::settings::value_has_setting(&scope_values, key)
+            }
+        };
+        let row_matches = |label: &str, desc: &str, key: &str| {
+            parsed_query.matches(label, desc, key, modified_for(key))
+        };
 
         let mut page = div().id("settings-page").class("settings-page");
         page = page.child(
@@ -297,48 +417,79 @@ impl Workbench {
                         .child("Open Settings (JSON)"),
                 ),
         );
-        page = page.child(
+        let mut search_row = div()
+            .class("settings-search-row")
+            .child(search_box);
+        if let Some(lang) = language.as_deref() {
+            search_row = search_row.child(
+                div()
+                    .id("settings-language-chip")
+                    .class("settings-language-chip")
+                    .child(format!("[{lang}]"))
+                    .child(
+                        div()
+                            .id("settings-language-clear")
+                            .class("setting-reset")
+                            .title("Clear language filter")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.settings_query =
+                                    clear_language_filters(&this.settings_query);
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            );
+        }
+        search_row = search_row.child(
             div()
-                .class("settings-search-row")
-                .child(search_box)
-                .child(
-                    div()
-                        .class("settings-scope-tabs")
-                        .child(scope_button(
-                            "settings-scope-user",
-                            "User",
-                            SettingsScope::User,
-                            scope == SettingsScope::User,
-                            cx,
-                        ))
-                        .child(scope_button(
-                            "settings-scope-workspace",
-                            "Workspace",
-                            SettingsScope::Workspace,
-                            scope == SettingsScope::Workspace,
-                            cx,
-                        )),
-                ),
+                .class("settings-scope-tabs")
+                .child(scope_button(
+                    "settings-scope-user",
+                    "User",
+                    SettingsScope::User,
+                    scope == SettingsScope::User,
+                    cx,
+                ))
+                .child(scope_button(
+                    "settings-scope-workspace",
+                    "Workspace",
+                    SettingsScope::Workspace,
+                    scope == SettingsScope::Workspace,
+                    cx,
+                )),
         );
+        page = page.child(search_row);
+        let scope_hint = match language.as_deref() {
+            Some(lang) => format!(
+                "{} — {} · Language override [{lang}]",
+                match scope {
+                    SettingsScope::User => "User settings",
+                    SettingsScope::Workspace => "Workspace settings",
+                },
+                scope_path.display()
+            ),
+            None => format!(
+                "{} — {}",
+                match scope {
+                    SettingsScope::User => "User settings",
+                    SettingsScope::Workspace => "Workspace settings",
+                },
+                scope_path.display()
+            ),
+        };
         page = page.child(
             div()
                 .class("settings-scope-hint")
-                .child(format!(
-                    "{} — {}",
-                    match scope {
-                        SettingsScope::User => "User settings",
-                        SettingsScope::Workspace => "Workspace settings",
-                    },
-                    scope_path.display()
-                )),
+                .child(scope_hint),
         );
 
         let mut content = div().id("settings-content").class("settings-content");
 
         // ---- Appearance ---------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
-        if setting_matches(&query, "Color Theme", "Sets the color theme of the workbench.", "workbench.colorTheme") {
-            let modified = is_modified("workbench.colorTheme");
+        if row_matches("Color Theme", "Sets the color theme of the workbench.", "workbench.colorTheme") {
+            let modified = modified_for("workbench.colorTheme");
             let row = div()
                 .id("settings-row-color-theme")
                 .class(Self::setting_row_class(modified))
@@ -358,6 +509,7 @@ impl Workbench {
                 );
             rows.push(row.child(self.setting_control(
                 scope,
+                language.as_deref(),
                 "workbench.colorTheme",
                 modified,
                 div()
@@ -367,8 +519,8 @@ impl Workbench {
                 cx,
             )));
         }
-        if setting_matches(&query, "File Icon Theme", "Specifies the file icon theme used in the workbench.", "workbench.iconTheme") {
-            let modified = is_modified("workbench.iconTheme");
+        if row_matches("File Icon Theme", "Specifies the file icon theme used in the workbench.", "workbench.iconTheme") {
+            let modified = modified_for("workbench.iconTheme");
             let row = div()
                 .id("settings-row-icon-theme")
                 .class(Self::setting_row_class(modified))
@@ -388,6 +540,7 @@ impl Workbench {
                 );
             rows.push(row.child(self.setting_control(
                 scope,
+                language.as_deref(),
                 "workbench.iconTheme",
                 modified,
                 div()
@@ -397,55 +550,52 @@ impl Workbench {
                 cx,
             )));
         }
-        if setting_matches(
-            &query,
-            "Menu Bar Visibility",
+        if row_matches("Menu Bar Visibility",
             "Controls the visibility of the menu bar.",
             "window.menuBarVisibility",
         ) {
             rows.push(self.bool_setting_row(
                 scope,
+                language.as_deref(),
                 "settings-row-menu-bar",
                 "Menu Bar Visibility",
                 "Controls the visibility of the menu bar.",
                 "window.menuBarVisibility",
-                is_modified("window.menuBarVisibility"),
+                modified_for("window.menuBarVisibility"),
                 s.menu_bar_visible(),
                 false,
                 cx,
             ));
         }
-        if setting_matches(
-            &query,
-            "Activity Bar Visibility",
+        if row_matches("Activity Bar Visibility",
             "Controls whether the activity bar is visible.",
             "workbench.activityBar.visible",
         ) {
             rows.push(self.bool_setting_row(
                 scope,
+                language.as_deref(),
                 "settings-row-activity-bar",
                 "Activity Bar Visibility",
                 "Controls whether the activity bar is visible.",
                 "workbench.activityBar.visible",
-                is_modified("workbench.activityBar.visible"),
+                modified_for("workbench.activityBar.visible"),
                 s.activity_bar_visible,
                 false,
                 cx,
             ));
         }
-        if setting_matches(
-            &query,
-            "Status Bar Visibility",
+        if row_matches("Status Bar Visibility",
             "Controls whether the status bar is visible.",
             "workbench.statusBar.visible",
         ) {
             rows.push(self.bool_setting_row(
                 scope,
+                language.as_deref(),
                 "settings-row-status-bar",
                 "Status Bar Visibility",
                 "Controls whether the status bar is visible.",
                 "workbench.statusBar.visible",
-                is_modified("workbench.statusBar.visible"),
+                modified_for("workbench.statusBar.visible"),
                 s.status_bar_visible,
                 false,
                 cx,
@@ -497,14 +647,15 @@ impl Workbench {
                 false,
             ),
         ] {
-            if setting_matches(&query, label, desc, key) {
+            if row_matches(label, desc, key) {
                 rows.push(self.bool_setting_row(
                     scope,
+                    language.as_deref(),
                     id,
                     label,
                     desc,
                     key,
-                    is_modified(key),
+                    modified_for(key),
                     value,
                     string_value,
                     cx,
@@ -523,8 +674,8 @@ impl Workbench {
 
         // ---- Files --------------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
-        if setting_matches(&query, "Auto Save", "Controls auto save of editors that have unsaved changes.", "files.autoSave") {
-            let modified = is_modified("files.autoSave");
+        if row_matches("Auto Save", "Controls auto save of editors that have unsaved changes.", "files.autoSave") {
+            let modified = modified_for("files.autoSave");
             let row = div()
                 .id("settings-row-auto-save")
                 .class(Self::setting_row_class(modified))
@@ -548,6 +699,7 @@ impl Workbench {
                 );
             rows.push(row.child(self.setting_control(
                 scope,
+                language.as_deref(),
                 "files.autoSave",
                 modified,
                 div()
@@ -557,9 +709,9 @@ impl Workbench {
                 cx,
             )));
         }
-        if setting_matches(&query, "Auto Save Delay", "Controls the delay in milliseconds after which an editor with unsaved changes is saved.", "files.autoSaveDelay") {
+        if row_matches("Auto Save Delay", "Controls the delay in milliseconds after which an editor with unsaved changes is saved.", "files.autoSaveDelay") {
             let value = s.auto_save_delay_ms;
-            let modified = is_modified("files.autoSaveDelay");
+            let modified = modified_for("files.autoSaveDelay");
             let row = div()
                 .id("settings-row-auto-save-delay")
                 .class(Self::setting_row_class(modified))
@@ -582,6 +734,7 @@ impl Workbench {
                 );
             rows.push(row.child(self.setting_control(
                 scope,
+                language.as_deref(),
                 "files.autoSaveDelay",
                 modified,
                 div()
@@ -591,66 +744,71 @@ impl Workbench {
                 cx,
             )));
         }
-        if setting_matches(&query, "Format On Save", "Formats a file on save using the active language server.", "editor.formatOnSave") {
+        if row_matches("Format On Save", "Formats a file on save using the active language server.", "editor.formatOnSave") {
             rows.push(self.bool_setting_row(
                 scope,
+                language.as_deref(),
                 "settings-row-format-on-save",
                 "Format On Save",
                 "Formats a file on save using the active language server.",
                 "editor.formatOnSave",
-                is_modified("editor.formatOnSave"),
+                modified_for("editor.formatOnSave"),
                 s.format_on_save,
                 false,
                 cx,
             ));
         }
-        if setting_matches(&query, "Trim Trailing Whitespace", "Trims trailing whitespace when saving a file.", "files.trimTrailingWhitespace") {
+        if row_matches("Trim Trailing Whitespace", "Trims trailing whitespace when saving a file.", "files.trimTrailingWhitespace") {
             rows.push(self.bool_setting_row(
                 scope,
+                language.as_deref(),
                 "settings-row-trim-trailing-whitespace",
                 "Trim Trailing Whitespace",
                 "Trims trailing whitespace when saving a file.",
                 "files.trimTrailingWhitespace",
-                is_modified("files.trimTrailingWhitespace"),
+                modified_for("files.trimTrailingWhitespace"),
                 s.trim_trailing_whitespace,
                 false,
                 cx,
             ));
         }
-        if setting_matches(&query, "Trim Trailing Whitespace In Regex And Strings", "Removes trailing whitespace from multiline strings and regexes on save or when running Trim Trailing Whitespace.", "files.trimTrailingWhitespaceInRegexAndStrings") {
+        if row_matches("Trim Trailing Whitespace In Regex And Strings", "Removes trailing whitespace from multiline strings and regexes on save or when running Trim Trailing Whitespace.", "files.trimTrailingWhitespaceInRegexAndStrings") {
             rows.push(self.bool_setting_row(
                 scope,
+                language.as_deref(),
                 "settings-row-trim-trailing-whitespace-regex-strings",
                 "Trim Trailing Whitespace In Regex And Strings",
                 "Removes trailing whitespace from multiline strings and regexes on save or when running Trim Trailing Whitespace.",
                 "files.trimTrailingWhitespaceInRegexAndStrings",
-                is_modified("files.trimTrailingWhitespaceInRegexAndStrings"),
+                modified_for("files.trimTrailingWhitespaceInRegexAndStrings"),
                 s.trim_trailing_whitespace_in_regex_and_strings,
                 false,
                 cx,
             ));
         }
-        if setting_matches(&query, "Trim Final Newlines", "Trims all new lines after the final content in a file when saving.", "files.trimFinalNewlines") {
+        if row_matches("Trim Final Newlines", "Trims all new lines after the final content in a file when saving.", "files.trimFinalNewlines") {
             rows.push(self.bool_setting_row(
                 scope,
+                language.as_deref(),
                 "settings-row-trim-final-newlines",
                 "Trim Final Newlines",
                 "Trims all new lines after the final content in a file when saving.",
                 "files.trimFinalNewlines",
-                is_modified("files.trimFinalNewlines"),
+                modified_for("files.trimFinalNewlines"),
                 s.trim_final_newlines,
                 false,
                 cx,
             ));
         }
-        if setting_matches(&query, "Insert Final Newline", "Ensures a file ends in a newline when saving.", "files.insertFinalNewline") {
+        if row_matches("Insert Final Newline", "Ensures a file ends in a newline when saving.", "files.insertFinalNewline") {
             rows.push(self.bool_setting_row(
                 scope,
+                language.as_deref(),
                 "settings-row-insert-final-newline",
                 "Insert Final Newline",
                 "Ensures a file ends in a newline when saving.",
                 "files.insertFinalNewline",
-                is_modified("files.insertFinalNewline"),
+                modified_for("files.insertFinalNewline"),
                 s.insert_final_newline,
                 false,
                 cx,
@@ -668,9 +826,9 @@ impl Workbench {
 
         // ---- Terminal -----------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
-        if setting_matches(&query, "Terminal Shell", "The shell used by the integrated terminal.", "bucode.terminalShell") {
+        if row_matches("Terminal Shell", "The shell used by the integrated terminal.", "bucode.terminalShell") {
             let shell = s.terminal_shell.as_deref().unwrap_or("$SHELL").to_string();
-            let modified = is_modified("bucode.terminalShell");
+            let modified = modified_for("bucode.terminalShell");
             let row = div()
                 .id("settings-row-terminal-shell")
                 .class(Self::setting_row_class(modified))
@@ -706,6 +864,7 @@ impl Workbench {
                 );
             rows.push(row.child(self.setting_control(
                 scope,
+                language.as_deref(),
                 "bucode.terminalShell",
                 modified,
                 div().class("setting-input").child(shell),
@@ -723,7 +882,7 @@ impl Workbench {
         }
 
         // ---- Workspace files ---------------------------------------------
-        if setting_matches(&query, "Workspace Settings .bucode settings.json", "Open the workspace settings file in the editor.", "workspace settings") {
+        if row_matches("Workspace Settings .bucode settings.json", "Open the workspace settings file in the editor.", "workspace settings") {
             let mut cat = div().class("settings-category").child(
                 div().class("settings-category-title").child("Workspace"),
             );
@@ -779,6 +938,7 @@ impl Workbench {
     fn bool_setting_row(
         &self,
         scope: SettingsScope,
+        language: Option<&str>,
         id: &'static str,
         label: &'static str,
         desc: &'static str,
@@ -788,6 +948,7 @@ impl Workbench {
         string_value: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let click_language = language.map(str::to_string);
         let row = div()
             .id(id)
             .class(Self::setting_row_class(modified))
@@ -811,6 +972,10 @@ impl Workbench {
                     "files.insertFinalNewline" => this.settings.insert_final_newline,
                     _ => value,
                 };
+                let current = click_language
+                    .as_deref()
+                    .and_then(|lang| this.settings.language_bool(lang, key))
+                    .unwrap_or(current);
                 let next = if key == "window.menuBarVisibility" {
                     json!(if current { "compact" } else { "classic" })
                 } else if string_value {
@@ -818,7 +983,7 @@ impl Workbench {
                 } else {
                     json!(!current)
                 };
-                this.write_setting_in_scope(scope, key, next, cx);
+                this.write_setting_target(scope, click_language.as_deref(), key, next, cx);
             }))
             .child(
                 div()
@@ -828,6 +993,7 @@ impl Workbench {
             );
         row.child(self.setting_control(
             scope,
+            language,
             key,
             modified,
             div()
@@ -922,6 +1088,35 @@ mod tests {
         ));
         // A query with only filters falls back to showing every setting.
         assert!(setting_matches("@modified", "Word Wrap", "", "editor.wordWrap"));
+    }
+
+    #[test]
+    fn settings_query_parses_modified_lang_and_id_filters() {
+        let parsed = parse_settings_query("@lang:go @modified onsave @id:format");
+        assert_eq!(parsed.language.as_deref(), Some("go"));
+        assert!(parsed.modified_only);
+        assert_eq!(parsed.id.as_deref(), Some("format"));
+        assert_eq!(parsed.terms, vec!["onsave"]);
+
+        // @modified hides rows that are not modified in the selected scope.
+        let modified = parse_settings_query("@modified");
+        assert!(modified.matches("Word Wrap", "", "editor.wordWrap", true));
+        assert!(!modified.matches("Word Wrap", "", "editor.wordWrap", false));
+
+        // @lang: restricts rows to language-overridable settings.
+        let lang = parse_settings_query("@lang:typescript");
+        assert!(lang.matches("Word Wrap", "", "editor.wordWrap", false));
+        assert!(!lang.matches(
+            "Color Theme",
+            "Sets the color theme.",
+            "workbench.colorTheme",
+            false
+        ));
+
+        assert_eq!(
+            clear_language_filters("@lang:go onSave @lang:rust"),
+            "onSave"
+        );
     }
 
     #[test]

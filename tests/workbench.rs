@@ -12786,6 +12786,123 @@ fn settings_view_marks_modified_rows_and_resets_scope_values() {
 }
 
 #[test]
+fn settings_view_filters_and_edits_language_overrides() {
+    let dir = temp_dir("settings-lang");
+    std::fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
+    let file = dir.join("a.rs");
+    let cfg = temp_config("settings-lang");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{
+            "editor.minimap.enabled": false,
+            "[rust]": { "editor.wordWrap": "off" }
+        }"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command_with_args(
+                "workbench.action.openSettings",
+                &[serde_json::json!("@lang:rust")],
+                window,
+                cx,
+            );
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.settings_open);
+            assert_eq!(wb.settings_query, "@lang:rust");
+            assert_eq!(
+                wb.settings.language_bool("rust", "editor.wordWrap"),
+                Some(false)
+            );
+        }
+        assert!(cx.element_bounds(w, "settings-language-chip").is_some());
+        assert!(cx.element_bounds(w, "settings-row-word-wrap").is_some());
+        assert!(cx.element_bounds(w, "settings-row-minimap").is_some());
+        assert!(cx.element_bounds(w, "settings-row-color-theme").is_none());
+        assert!(
+            cx.element_bounds(w, "settings-reset-editor.wordWrap")
+                .is_some(),
+            "language override should mark row modified"
+        );
+        assert!(
+            cx.element_bounds(w, "settings-reset-editor.minimap.enabled")
+                .is_none(),
+            "global-only setting is not a language override"
+        );
+
+        // Toggling in language mode writes into the `[rust]` block and
+        // overrides the global setting only for that language.
+        let row = cx.element_bounds(w, "settings-row-minimap").unwrap();
+        cx.simulate_click(w, row.origin.x + 80.0, row.origin.y + 16.0);
+        cx.draw(w);
+        let user_text = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(
+            user_text.contains("\"[rust]\"") && user_text.contains("\"editor.minimap.enabled\": true"),
+            "{user_text}"
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.settings.language_bool("rust", "editor.minimap.enabled"),
+                Some(true)
+            );
+        }
+        assert!(cx
+            .element_bounds(w, "settings-reset-editor.minimap.enabled")
+            .is_some());
+
+        // Reset removes only the language override from the selector block.
+        let reset = cx
+            .element_bounds(w, "settings-reset-editor.wordWrap")
+            .unwrap();
+        cx.simulate_click(w, reset.origin.x + 8.0, reset.origin.y + 8.0);
+        cx.draw(w);
+        let user_text = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(!user_text.contains("editor.wordWrap"), "{user_text}");
+        assert!(user_text.contains("editor.minimap.enabled"), "{user_text}");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.settings.language_bool("rust", "editor.wordWrap"), None);
+            assert_eq!(
+                wb.settings.language_bool("rust", "editor.minimap.enabled"),
+                Some(true)
+            );
+        }
+        assert!(cx
+            .element_bounds(w, "settings-reset-editor.wordWrap")
+            .is_none());
+
+        // Clearing the language chip strips @lang: and restores all rows.
+        let clear = cx.element_bounds(w, "settings-language-clear").unwrap();
+        cx.simulate_click(w, clear.origin.x + 5.0, clear.origin.y + 5.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.settings_query, "");
+        }
+        assert!(cx.element_bounds(w, "settings-language-chip").is_none());
+        assert!(cx.element_bounds(w, "settings-row-color-theme").is_some());
+
+        // @modified shows only rows modified in the selected scope.
+        h.update(cx, |wb, _, cx| {
+            wb.settings_query = "@modified".to_string();
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx
+            .element_bounds(w, "settings-reset-editor.minimap.enabled")
+            .is_some());
+        assert!(cx.element_bounds(w, "settings-row-color-theme").is_none());
+    });
+}
+
+#[test]
 fn keybindings_view_records_searches_conflicts_resets_and_closes() {
     let dir = temp_dir("keybindings-ui");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
