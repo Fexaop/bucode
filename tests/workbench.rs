@@ -2461,6 +2461,227 @@ fn lsp_diagnostics_completion_hover_definition_and_formatting() {
 }
 
 #[test]
+fn lsp_completion_parity_resolve_defaults_snippets_commit_and_context() {
+    let dir = temp_dir("lsp-completion-parity");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "RESOLVE x\nkeep\n").unwrap();
+    let cfg = temp_config("lsp-completion-parity");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let py = bucode::model::syntax::Language::Python;
+        // Save once to demand and initialize the mock language server.
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| wb.lsp_clients.contains_key(&py)),
+            "lsp client did not start; status: {:?}",
+            wb(&h, cx).status_message
+        );
+
+        let reset = |h: &WindowHandle<Workbench>, cx: &mut App, text: &str| {
+            h.update(cx, |wb, _, _| {
+                let doc = &mut wb.docs[0].doc;
+                let end_line = doc.line_count() - 1;
+                let end_col = doc.line_len(end_line);
+                doc.apply_edit(Position::new(0, 0), Position::new(end_line, end_col), text);
+            })
+            .unwrap();
+            cx.draw(w);
+        };
+
+        // Lazy completionItem/resolve enriches the selected item, and accepting
+        // it applies resolved additionalTextEdits before the main edit and
+        // dispatches the resolved command.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 9), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, " ", "space", true, false);
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| wb.completion.is_some()),
+            "completion did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.completion.as_ref().is_some_and(|state| {
+                state
+                    .items
+                    .first()
+                    .is_some_and(|item| item.resolved && item.documentation == "Resolved docs")
+            })
+        }));
+        {
+            let wb = wb(&h, cx);
+            let item = &wb.completion.as_ref().unwrap().items[0];
+            assert_eq!(item.label, "resolve_me");
+            assert_eq!(item.label_detail, "()");
+            assert_eq!(item.label_description, "fn");
+            assert_eq!(item.detail, "resolved detail");
+            assert_eq!(item.additional_text_edits.len(), 1);
+            assert_eq!(
+                item.command.as_ref().map(|c| c.command.as_str()),
+                Some("mock.run")
+            );
+            assert!(wb
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("completion-ctx:1:None:0:9")));
+            assert!(wb
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("resolve:resolve_me:")));
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].doc.text() == "RESOLVE resolve_me\nReep\n"
+                    && wb
+                        .lsp_output
+                        .iter()
+                        .any(|line| line.contains("command:mock.run"))
+            }),
+            "resolved completion did not apply; text={:?}, output={:?}",
+            wb(&h, cx).docs[0].doc.text(),
+            wb(&h, cx).lsp_output
+        );
+
+        // itemDefaults materialize snippet/commit/data and insert/replace
+        // ranges. With a selection, the replace range wins.
+        reset(&h, cx, "DEFAULTS q TAIL\nkeep\n");
+        h.update(cx, |wb, _, _| {
+            wb.docs[0]
+                .doc
+                .set_selection(Position::new(0, 0), Position::new(0, 15));
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, " ", "space", true, false);
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.completion.as_ref().is_some_and(|state| {
+                    state.items.first().is_some_and(|item| {
+                        item.resolved && item.label == "default_snip"
+                    })
+                })
+            }),
+            "defaults completion did not resolve; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let item = &wb.completion.as_ref().unwrap().items[0];
+            assert_eq!(item.insert_text_format, 2);
+            assert_eq!(item.commit_characters, vec![";"]);
+            assert_eq!(item.data, Some(serde_json::json!({"default": true})));
+            assert_eq!(item.label_detail, "(${1:x})");
+            assert!(item.text_edit.as_ref().unwrap().replace_range.is_some());
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "default_snip(x)");
+            assert_eq!(wb.docs[0].doc.selected_text(), "x");
+            assert_eq!(wb.docs[0].doc.line(1), "Reep");
+        }
+
+        // Commit characters accept the item and insert the typed character.
+        reset(&h, cx, "COMMIT \n");
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 7), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, " ", "space", true, false);
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.completion.as_ref().is_some_and(|state| {
+                state
+                    .items
+                    .first()
+                    .is_some_and(|item| item.label == "commit_me")
+            })
+        }));
+        cx.simulate_key_with(w, ";", "semicolon", false, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "COMMIT commit_me;");
+            assert!(wb.completion.is_none());
+        }
+
+        // additionalTextEdits with a main textEdit apply bottom-up and shift
+        // the main edit offsets correctly.
+        reset(&h, cx, "ADDEDIT q\nkeep\n");
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 9), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, " ", "space", true, false);
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.completion.as_ref().is_some_and(|state| {
+                state
+                    .items
+                    .first()
+                    .is_some_and(|item| item.label == "add_edit")
+            })
+        }));
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.text(), "add_edit\nXeep\n");
+        }
+
+        // Typing a server trigger character sends triggerKind=2 with the
+        // trigger character and opens the auto popup.
+        reset(&h, cx, "obj");
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 3), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, ".", "period", false, false);
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.lsp_output
+                    .iter()
+                    .any(|line| line.contains("completion-ctx:2:.:0:4"))
+                    && wb.completion.as_ref().is_some_and(|state| state.auto)
+            }),
+            "auto trigger completion failed; output={:?}, status={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn lsp_rename_references_and_code_actions() {
     let dir = temp_dir("lsp-symbols");
     let file = dir.join("sample.py");

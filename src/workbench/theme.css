@@ -2262,6 +2262,21 @@ html, body {
   font-size: 12px;
 }
 
+.completion-label-detail {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+.completion-row.active .completion-label-detail {
+  color: var(--active-fg);
+}
+
+.completion-row.deprecated .completion-label {
+  text-decoration: line-through;
+  opacity: 0.7;
+}
+
 .completion-detail {
   margin-left: auto;
   padding-left: 12px;

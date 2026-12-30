@@ -1016,7 +1016,7 @@ impl Workbench {
         self.ensure_cursor_visible();
     }
 
-    fn multi_insert_text(&mut self, text: &str) {
+    pub(super) fn multi_insert_text(&mut self, text: &str) {
         self.multi_replace_text(text, true);
     }
 

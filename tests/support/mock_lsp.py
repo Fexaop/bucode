@@ -507,7 +507,11 @@ def handle(msg):
                 "result": {
                     "capabilities": {
                         "textDocumentSync": {"openClose": True, "change": 2, "save": {"includeText": False}},
-                        "completionProvider": {"triggerCharacters": ["."]},
+                        "completionProvider": {
+                            "triggerCharacters": ["."],
+                            "allCommitCharacters": [".", ";"],
+                            "resolveProvider": True,
+                        },
                         "hoverProvider": True,
                         "definitionProvider": True,
                         "documentFormattingProvider": True,
@@ -595,7 +599,20 @@ def handle(msg):
     if method == "textDocument/completion":
         uri = params["textDocument"]["uri"]
         doc = DOCS.get(uri, {"text": ""})
-        line_no = params["position"]["line"]
+        pos = params["position"]
+        line_no = pos["line"]
+        character = pos["character"]
+        context = params.get("context") or {}
+        log(
+            "completion-ctx:"
+            + str(context.get("triggerKind"))
+            + ":"
+            + str(context.get("triggerCharacter"))
+            + ":"
+            + str(line_no)
+            + ":"
+            + str(character)
+        )
         lines = split_lines(doc["text"])
         line = lines[line_no] if line_no < len(lines) else ""
         items = [
@@ -618,7 +635,113 @@ def handle(msg):
                     },
                 },
             )
+        if "RESOLVE" in line:
+            items = [
+                {
+                    "label": "resolve_me",
+                    "kind": 3,
+                    "insertText": "resolve_me",
+                    "labelDetails": {"detail": "()", "description": "fn"},
+                    "data": {"token": 42},
+                }
+            ]
+        if "DEFAULTS" in line:
+            start = {
+                "start": {"line": line_no, "character": 0},
+                "end": {"line": line_no, "character": character},
+            }
+            replace = {
+                "start": {"line": line_no, "character": 0},
+                "end": {"line": line_no, "character": col_utf16(line, len(line))},
+            }
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {
+                        "isIncomplete": False,
+                        "itemDefaults": {
+                            "commitCharacters": [";"],
+                            "insertTextFormat": 2,
+                            "data": {"default": True},
+                            "editRange": {"insert": start, "replace": replace},
+                        },
+                        "items": [
+                            {
+                                "label": "default_snip",
+                                "kind": 3,
+                                "labelDetails": {"detail": "(${1:x})", "description": "snippet"},
+                                "textEditText": "default_snip(${1:x})$0",
+                            },
+                            {
+                                "label": "plain_override",
+                                "kind": 3,
+                                "insertTextFormat": 1,
+                                "textEditText": "plain_override",
+                                "deprecated": True,
+                            },
+                        ],
+                    },
+                }
+            )
+            return
+        if "COMMIT" in line:
+            items = [
+                {
+                    "label": "commit_me",
+                    "kind": 3,
+                    "insertText": "commit_me",
+                    "commitCharacters": [";"],
+                    "data": {"commit": True},
+                }
+            ]
+        if "ADDEDIT" in line:
+            items = [
+                {
+                    "label": "add_edit",
+                    "kind": 3,
+                    "textEdit": {
+                        "range": {
+                            "start": {"line": line_no, "character": 0},
+                            "end": {"line": line_no, "character": character},
+                        },
+                        "newText": "add_edit",
+                    },
+                    "additionalTextEdits": [
+                        {
+                            "range": {
+                                "start": {"line": 1, "character": 0},
+                                "end": {"line": 1, "character": 1},
+                            },
+                            "newText": "X",
+                        }
+                    ],
+                }
+            ]
         send({"jsonrpc": "2.0", "id": mid, "result": {"isIncomplete": False, "items": items}})
+        return
+
+    if method == "completionItem/resolve":
+        item = params
+        log("resolve:" + str(item.get("label")) + ":" + json.dumps(item.get("data")))
+        resolved = dict(item)
+        resolved["detail"] = "resolved detail"
+        resolved["documentation"] = {"kind": "markdown", "value": "Resolved docs"}
+        resolved["additionalTextEdits"] = [
+            {
+                "range": {
+                    "start": {"line": 1, "character": 0},
+                    "end": {"line": 1, "character": 1},
+                },
+                "newText": "R",
+            }
+        ]
+        resolved["command"] = {
+            "title": "Resolved Command",
+            "command": "mock.run",
+            "arguments": ["resolved"],
+        }
+        send({"jsonrpc": "2.0", "id": mid, "result": resolved})
         return
 
     if method == "textDocument/hover":

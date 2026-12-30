@@ -2774,9 +2774,6 @@ impl TextDocument {
     /// single edit, and activate its tab stops. Returns false only when the
     /// snippet has no valid stops to install.
     pub fn insert_snippet(&mut self, snippet_text: &str, file_path: Option<&Path>) -> bool {
-        let snippet = parse_snippet(snippet_text, file_path);
-        self.snippet = None;
-        self.linked_edit = None;
         let (start, end) = match self.selected_range() {
             Some(range) => range,
             None => {
@@ -2784,6 +2781,23 @@ impl TextDocument {
                 (cursor, cursor)
             }
         };
+        self.insert_snippet_in_range(start, end, snippet_text, file_path)
+    }
+
+    /// Expand a VS Code snippet replacing `[start, end)` as one undoable edit
+    /// and activate its tab stops. Used by completion items that carry an
+    /// explicit range and `insertTextFormat = 2`.
+    pub fn insert_snippet_in_range(
+        &mut self,
+        start: Position,
+        end: Position,
+        snippet_text: &str,
+        file_path: Option<&Path>,
+    ) -> bool {
+        let snippet = parse_snippet(snippet_text, file_path);
+        self.snippet = None;
+        self.linked_edit = None;
+        let (start, end) = self.clamp_range(start, end);
         let base = self.offset_of(start);
         if snippet.text.is_empty() {
             if start != end {

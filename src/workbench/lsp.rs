@@ -24,10 +24,11 @@ use crate::model::viewmap::WrapLayout;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspLocation, LspPosition,
     LspRange, LspRefreshKind, LspRequestTag, MAX_COMPLETION_ITEMS, ResourceOperationKind, ServerSpec,
-    SignatureHelpData, TextEdit, WorkspaceEdit, command_available, parse_code_action,
-    parse_code_actions,
+    SignatureHelpData, TextEdit, WorkspaceEdit, command_available, completion_item_to_resolve_value,
+    parse_code_action, parse_code_actions,
     parse_call_hierarchy_incoming, parse_call_hierarchy_items, parse_call_hierarchy_outgoing,
-    parse_color_informations, parse_color_presentations, parse_completion_list,
+    parse_color_informations, parse_color_presentations, parse_completion_item,
+    parse_completion_list,
     parse_document_highlights, parse_document_links, parse_folding_ranges,
     parse_hover, parse_linked_editing_ranges, parse_locations, parse_selection_ranges,
     parse_signature_help, parse_symbols,
@@ -297,6 +298,35 @@ fn completion_prefix_query(line: &str, prefix_start: usize, cursor: usize) -> Op
 
 fn auto_completion_trigger_char(c: char) -> bool {
     is_word_char(c) || c == '.'
+}
+
+/// Char count after newline normalization matching `TextDocument::apply_edit`.
+fn normalized_char_len(text: &str) -> usize {
+    let mut count = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            chars.next();
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Half-open range overlap used to drop conflicting completion
+/// `additionalTextEdits`. Point ranges only conflict with another point at
+/// the same offset or when strictly inside the other range.
+fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    if a_start == a_end && b_start == b_end {
+        return a_start == b_start;
+    }
+    if a_start == a_end {
+        return a_start > b_start && a_start < b_end;
+    }
+    if b_start == b_end {
+        return b_start > a_start && b_start < a_end;
+    }
+    a_start < b_end && b_start < a_end
 }
 
 fn completion_response_is_stale(
@@ -1116,10 +1146,28 @@ impl Workbench {
         }
         self.demand_lsp_lang(lang);
         self.ensure_lsp_services(cx);
-        let sent = self.send_completion_request(idx, path, lang, pos, version, true);
+        let trigger_character = self.auto_completion_trigger_char.take();
+        let trigger_kind = if refresh_pending {
+            3
+        } else if trigger_character.is_some() {
+            2
+        } else {
+            1
+        };
+        let sent = self.send_completion_request(
+            idx,
+            path,
+            lang,
+            pos,
+            version,
+            true,
+            trigger_kind,
+            trigger_character,
+        );
         if !sent && self.lsp_spawning.contains(&lang) {
             self.auto_completion_pending |= auto_pending;
             self.completion_refresh_pending |= refresh_pending;
+            self.auto_completion_trigger_char = trigger_character;
         }
     }
 
@@ -1135,6 +1183,7 @@ impl Workbench {
         self.diagnostic_counts_cache.set(None);
         self.completion = None;
         self.auto_completion_pending = false;
+        self.auto_completion_trigger_char = None;
         self.completion_refresh_pending = false;
         self.hover = None;
         self.hover_pending = None;
@@ -1738,6 +1787,7 @@ impl Workbench {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_completion_request(
         &mut self,
         idx: usize,
@@ -1746,7 +1796,13 @@ impl Workbench {
         pos: Position,
         version: u64,
         auto: bool,
+        trigger_kind: u32,
+        trigger_character: Option<char>,
     ) -> bool {
+        // Requests can be issued from key handlers before the next render's
+        // sync pass. Flush pending didChange notifications first so the server
+        // never answers completion from a stale document version.
+        self.lsp_sync_changes();
         let Some(open) = self.docs.get(idx) else {
             return false;
         };
@@ -1755,12 +1811,18 @@ impl Workbench {
         }
         let line_text = open.doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
+        let trigger_text = trigger_character.map(|c| c.to_string());
         let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            let mut context = json!({ "triggerKind": trigger_kind });
+            if let Some(ch) = &trigger_text {
+                context["triggerCharacter"] = json!(ch);
+            }
             client.request(
                 "textDocument/completion",
                 json!({
                     "textDocument": { "uri": uri_from_path(&path) },
                     "position": { "line": pos.line, "character": character },
+                    "context": context,
                 }),
                 LspRequestTag::Completion {
                     path: path.clone(),
@@ -1773,10 +1835,22 @@ impl Workbench {
         } else {
             false
         };
-        let sent_ext = self.request_ext_language(
+        // Extension providers use VS Code's CompletionTriggerKind enum:
+        // Invoke = 0, TriggerCharacter = 1, TriggerForIncompleteCompletions = 2.
+        let ext_trigger_kind = match trigger_kind {
+            2 => 1,
+            3 => 2,
+            _ => 0,
+        };
+        let mut ext_context = json!({ "triggerKind": ext_trigger_kind });
+        if let Some(ch) = &trigger_text {
+            ext_context["triggerCharacter"] = json!(ch);
+        }
+        let sent_ext = self.request_ext_language_with_context(
             "completion",
             &path,
             Some(pos),
+            ext_context,
             ExtLanguagePending::Completion {
                 path: path.clone(),
                 pos,
@@ -1795,7 +1869,7 @@ impl Workbench {
         let version = self.docs[idx].doc.version;
         self.dismiss_auto_completion();
         self.completion = None;
-        let sent = self.send_completion_request(idx, path, lang, pos, version, false);
+        let sent = self.send_completion_request(idx, path, lang, pos, version, false, 1, None);
         if !sent {
             self.status_message = Some(format!("No language server for {}", lang.name()));
         }
@@ -2024,7 +2098,33 @@ impl Workbench {
             self.completion = None;
         }
         self.auto_completion_pending = false;
+        self.auto_completion_trigger_char = None;
         self.completion_refresh_pending = false;
+    }
+
+    /// Whether typing `c` in `lang` should queue auto completion. Word
+    /// characters always trigger; other characters use the direct LSP
+    /// server's advertised trigger list, falling back to `.` when the server
+    /// is not connected or has no trigger list (extension providers).
+    fn lang_triggers_completion_char(&self, lang: Language, c: char) -> bool {
+        if is_word_char(c) {
+            return true;
+        }
+        let trigger = c.to_string();
+        if let Some(client) = self.lsp_clients.get(&lang) {
+            let (enabled, trigger_characters) = client.with_completion_capability(|capability| {
+                (capability.enabled, capability.trigger_characters.clone())
+            });
+            if !enabled {
+                return false;
+            }
+            if !trigger_characters.is_empty() {
+                return trigger_characters
+                    .iter()
+                    .any(|candidate| candidate == &trigger || candidate.ends_with(&trigger));
+            }
+        }
+        auto_completion_trigger_char(c)
     }
 
     pub(super) fn lsp_after_editor_edit(
@@ -2064,16 +2164,17 @@ impl Workbench {
             self.demand_lsp_lang(lang);
             self.ensure_lsp_services(cx);
         }
-        if typed == Some('.') {
-            self.dismiss_auto_completion();
-            if no_extra {
-                self.auto_completion_pending = true;
-            }
-            return;
-        }
         if let Some(c) = typed {
-            if !auto_completion_trigger_char(c) {
+            if !self.lang_triggers_completion_char(lang, c) {
                 self.dismiss_auto_completion();
+                return;
+            }
+            if !is_word_char(c) {
+                self.dismiss_auto_completion();
+                if no_extra {
+                    self.auto_completion_trigger_char = Some(c);
+                    self.auto_completion_pending = true;
+                }
                 return;
             }
         }
@@ -2092,7 +2193,7 @@ impl Workbench {
             let query = completion_prefix_query(&line_text, prefix_start, cursor.col);
             let Some(query) = query else {
                 self.dismiss_auto_completion();
-                if no_extra && matches!(typed, Some(c) if auto_completion_trigger_char(c)) {
+                if no_extra && matches!(typed, Some(c) if is_word_char(c)) {
                     self.auto_completion_pending = true;
                 }
                 return;
@@ -2108,11 +2209,12 @@ impl Workbench {
                 refresh = state.is_incomplete || stale;
             }
             self.auto_completion_pending = false;
+            self.auto_completion_trigger_char = None;
             self.completion_refresh_pending = refresh;
             return;
         }
         self.dismiss_auto_completion();
-        if no_extra && matches!(typed, Some(c) if auto_completion_trigger_char(c)) {
+        if no_extra && matches!(typed, Some(c) if is_word_char(c)) {
             self.auto_completion_pending = true;
         }
     }
@@ -3801,6 +3903,8 @@ impl Workbench {
             }
             return;
         }
+        self.completion_generation = self.completion_generation.wrapping_add(1);
+        let popup_id = self.completion_generation;
         let same_popup = self.completion.as_ref().is_some_and(|c| {
             c.auto == auto && Self::diag_key(&c.path) == key && c.pos == pos
         });
@@ -3825,6 +3929,10 @@ impl Workbench {
                         state.items.push(item);
                     }
                 }
+                state.id = popup_id;
+                for item in &mut state.items {
+                    item.resolve_pending = false;
+                }
                 state.version = version;
                 state.is_incomplete = is_incomplete;
                 if state.auto {
@@ -3834,12 +3942,7 @@ impl Workbench {
                         state.query = query;
                     }
                 }
-                if state.query.is_empty() {
-                    state.filtered = (0..state.items.len()).collect();
-                    state.selected = 0;
-                } else {
-                    Self::refilter_completion(state);
-                }
+                Self::refilter_completion(state);
             }
             if auto {
                 self.auto_completion_pending = false;
@@ -3866,6 +3969,7 @@ impl Workbench {
             .map(|item| item.filter_text.to_lowercase())
             .collect();
         let mut state = CompletionState {
+            id: popup_id,
             items: deduped,
             filter_text_lower,
             filtered: Vec::new(),
@@ -4409,6 +4513,62 @@ impl Workbench {
                     }
                 };
                 self.apply_completion_response(path, pos, version, auto, is_incomplete, items);
+            }
+            LspRequestTag::CompletionResolve {
+                path,
+                version,
+                state_id,
+                item_index,
+                label,
+            } => {
+                let current = self
+                    .completion
+                    .as_ref()
+                    .is_some_and(|state| {
+                        state.id == state_id
+                            && Self::same_path(&state.path, &path)
+                            && state.version == version
+                    })
+                    && self.active_doc_version_matches(&path, version);
+                if !current {
+                    return;
+                }
+                let Some(state) = self.completion.as_mut() else {
+                    return;
+                };
+                let Some(item) = state.items.get_mut(item_index) else {
+                    return;
+                };
+                if item.label != label {
+                    return;
+                }
+                item.resolve_pending = false;
+                let Ok(value) = result else {
+                    return;
+                };
+                let Some(resolved) = parse_completion_item(&value) else {
+                    return;
+                };
+                if !resolved.documentation.is_empty() {
+                    item.documentation = resolved.documentation;
+                }
+                if !resolved.detail.is_empty() {
+                    item.detail = resolved.detail;
+                }
+                if !resolved.label_detail.is_empty() {
+                    item.label_detail = resolved.label_detail;
+                }
+                if !resolved.label_description.is_empty() {
+                    item.label_description = resolved.label_description;
+                }
+                if !resolved.additional_text_edits.is_empty() {
+                    item.additional_text_edits = resolved.additional_text_edits;
+                }
+                if resolved.command.is_some() {
+                    item.command = resolved.command;
+                }
+                item.resolved = true;
+                cx.notify();
             }
             LspRequestTag::Hover {
                 path,
@@ -5203,7 +5363,16 @@ impl Workbench {
             })
             .map(|(i, _)| i)
             .collect();
-        state.selected = 0;
+        state.selected = state
+            .filtered
+            .iter()
+            .position(|&item_idx| {
+                state
+                    .items
+                    .get(item_idx)
+                    .is_some_and(|item| item.preselected)
+            })
+            .unwrap_or(0);
     }
 
     pub(super) fn accept_completion_at(&mut self, item_idx: usize, cx: &mut Context<Self>) {
@@ -5228,33 +5397,155 @@ impl Workbench {
             self.completion = None;
             return;
         }
-        let (start, end, text) = if let Some((range, new_text)) = &item.text_edit {
-            let line_count = self.docs[active].doc.line_count();
-            let sl = (range.start.line as usize).min(line_count.saturating_sub(1));
-            let el = (range.end.line as usize).min(line_count.saturating_sub(1));
-            let start_line = self.docs[active].doc.line(sl).into_owned();
-            let end_line = self.docs[active].doc.line(el).into_owned();
-            let sc = char_col_from_utf16(&start_line, range.start.character);
-            let ec = char_col_from_utf16(&end_line, range.end.character);
-            (
-                Position::new(sl, sc),
-                Position::new(el, ec),
-                new_text.clone(),
-            )
+        let has_selection = self.docs[active]
+            .doc
+            .selected_range()
+            .is_some_and(|(start, end)| start != end);
+        let (main_start, main_end, main_text) = if let Some(edit) = &item.text_edit {
+            let range = if has_selection {
+                edit.replace_range.as_ref().unwrap_or(&edit.insert_range)
+            } else {
+                &edit.insert_range
+            };
+            let Some((start, end)) = lsp_range_to_doc_range(&self.docs[active].doc, range) else {
+                self.completion = None;
+                return;
+            };
+            (start, end, edit.new_text.clone())
         } else {
+            let doc = &self.docs[active].doc;
             (
-                self.docs[active].doc.clamp_pos(state.prefix_start),
-                self.docs[active].doc.clamp_pos(state.pos),
+                doc.clamp_pos(state.prefix_start),
+                doc.clamp_pos(state.pos),
                 item.insert_text.clone(),
             )
         };
-        self.docs[active].doc.apply_edit(start, end, &text);
+        let (main_start, main_end) = if main_start <= main_end {
+            (main_start, main_end)
+        } else {
+            (main_end, main_start)
+        };
+        let path_for_snippet = self.docs[active].doc.path.clone();
+        let mut additional: Vec<(Position, Position, String)> = Vec::new();
+        {
+            let doc = &self.docs[active].doc;
+            let main_start_offset = doc.offset_of(main_start);
+            let main_end_offset = doc.offset_of(main_end);
+            for edit in &item.additional_text_edits {
+                let Some((start, end)) = lsp_range_to_doc_range(doc, &edit.range) else {
+                    continue;
+                };
+                let (start, end) = if start <= end { (start, end) } else { (end, start) };
+                let start_offset = doc.offset_of(start);
+                let end_offset = doc.offset_of(end);
+                if ranges_overlap(
+                    start_offset,
+                    end_offset,
+                    main_start_offset,
+                    main_end_offset,
+                ) {
+                    continue;
+                }
+                if additional.iter().any(|(existing_start, existing_end, _)| {
+                    ranges_overlap(
+                        start_offset,
+                        end_offset,
+                        doc.offset_of(*existing_start),
+                        doc.offset_of(*existing_end),
+                    )
+                }) {
+                    continue;
+                }
+                additional.push((start, end, edit.new_text.clone()));
+            }
+        }
+        additional.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let main_start_offset = self.docs[active].doc.offset_of(main_start);
+        let main_end_offset = self.docs[active].doc.offset_of(main_end);
+        let mut delta = 0isize;
+        {
+            let doc = &self.docs[active].doc;
+            for (start, end, text) in &additional {
+                let start_offset = doc.offset_of(*start);
+                let end_offset = doc.offset_of(*end);
+                if end_offset <= main_start_offset {
+                    delta += normalized_char_len(text) as isize
+                        - (end_offset.saturating_sub(start_offset)) as isize;
+                }
+            }
+        }
+        for (start, end, text) in &additional {
+            self.docs[active].doc.apply_edit(*start, *end, text);
+        }
+        let new_start_offset = (main_start_offset as isize + delta).max(0) as usize;
+        let new_end_offset = (main_end_offset as isize + delta).max(0) as usize;
+        let new_start = self.docs[active].doc.position_of_offset(new_start_offset);
+        let new_end = self.docs[active].doc.position_of_offset(new_end_offset);
+        if item.insert_text_format == 2 {
+            self.docs[active].doc.insert_snippet_in_range(
+                new_start,
+                new_end,
+                &main_text,
+                path_for_snippet.as_deref(),
+            );
+        } else {
+            self.docs[active].doc.apply_edit(new_start, new_end, &main_text);
+        }
         self.docs[active].clear_cursor_history();
         self.docs[active].refresh_max_line_cols();
         self.completion = None;
         self.auto_completion_pending = false;
+        self.auto_completion_trigger_char = None;
         self.completion_refresh_pending = false;
         self.ensure_cursor_visible();
+        self.lsp_sync_changes();
+        self.sync_exthost_documents();
+        if let Some(command) = item.command {
+            let _ = self.dispatch_code_action_command(command.command, command.arguments, cx);
+        }
+        cx.notify();
+    }
+
+    /// If the key event is a single printable character listed as a commit
+    /// character for the selected completion item (item list wins over server
+    /// `allCommitCharacters`), return its index and character.
+    fn completion_commit_char(&self, key_char: Option<&str>) -> Option<(usize, char)> {
+        let text = key_char?;
+        let mut chars = text.chars();
+        let ch = chars.next()?;
+        if chars.next().is_some() || ch.is_control() {
+            return None;
+        }
+        let state = self.completion.as_ref()?;
+        let item_idx = *state.filtered.get(state.selected)?;
+        let item = state.items.get(item_idx)?;
+        let matched = if !item.commit_characters.is_empty() {
+            item.commit_characters.iter().any(|candidate| candidate == text)
+        } else {
+            let open = self.active_doc()?;
+            let client = self.lsp_clients.get(&open.doc.language)?;
+            client.with_completion_capability(|capability| {
+                capability
+                    .all_commit_characters
+                    .iter()
+                    .any(|candidate| candidate == text)
+            })
+        };
+        matched.then_some((item_idx, ch))
+    }
+
+    fn accept_completion_with_commit_char(
+        &mut self,
+        item_idx: usize,
+        ch: char,
+        cx: &mut Context<Self>,
+    ) {
+        self.accept_completion_at(item_idx, cx);
+        let text = ch.to_string();
+        self.multi_insert_text(&text);
+        self.ensure_cursor_visible();
+        self.maybe_trigger_signature_help(&text, cx);
+        self.lsp_after_editor_edit(Some(ch), cx);
         cx.notify();
     }
 
@@ -5284,6 +5575,14 @@ impl Workbench {
         let key = e.keystroke.key.as_str();
         let mods = &e.keystroke.modifiers;
         let plain = !mods.control && !mods.alt && !mods.shift;
+        if !mods.control && !mods.alt {
+            if let Some((item_idx, ch)) =
+                self.completion_commit_char(e.keystroke.key_char.as_deref())
+            {
+                self.accept_completion_with_commit_char(item_idx, ch, cx);
+                return true;
+            }
+        }
         match key {
             "Escape" => {
                 self.dismiss_auto_completion();
@@ -5347,6 +5646,14 @@ impl Workbench {
         }
         let key = e.keystroke.key.as_str();
         let mods = e.keystroke.modifiers.clone();
+        if !mods.control && !mods.alt {
+            if let Some((item_idx, ch)) =
+                self.completion_commit_char(e.keystroke.key_char.as_deref())
+            {
+                self.accept_completion_with_commit_char(item_idx, ch, cx);
+                return true;
+            }
+        }
         match key {
             "Escape" => {
                 self.completion = None;
@@ -5428,7 +5735,72 @@ impl Workbench {
         }
     }
 
+    fn request_completion_resolve_if_needed(&mut self, item_idx: usize) {
+        let Some(state) = self.completion.as_ref() else {
+            return;
+        };
+        let Some(item) = state.items.get(item_idx) else {
+            return;
+        };
+        if item.resolved || item.resolve_pending || item.data.is_none() {
+            return;
+        }
+        let Some(lang) = self
+            .docs
+            .iter()
+            .find(|open| {
+                open.doc
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| Self::same_path(p, &state.path))
+            })
+            .map(|open| open.doc.language)
+        else {
+            return;
+        };
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            return;
+        };
+        if !client.with_completion_capability(|capability| capability.resolve) {
+            return;
+        }
+        let path = state.path.clone();
+        let version = state.version;
+        let state_id = state.id;
+        let label = item.label.clone();
+        let payload = completion_item_to_resolve_value(item);
+        if let Some(item) = self
+            .completion
+            .as_mut()
+            .and_then(|state| state.items.get_mut(item_idx))
+        {
+            item.resolve_pending = true;
+        }
+        client.request(
+            "completionItem/resolve",
+            payload,
+            LspRequestTag::CompletionResolve {
+                path,
+                version,
+                state_id,
+                item_index: item_idx,
+                label,
+            },
+        );
+    }
+
     pub(super) fn render_completion_popup(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let selected_item = self.completion.as_ref().and_then(|state| {
+            (!state.filtered.is_empty())
+                .then(|| {
+                    let selected = state.selected.min(state.filtered.len() - 1);
+                    state.filtered.get(selected).copied()
+                })
+                .flatten()
+        });
+        if let Some(item_idx) = selected_item {
+            self.request_completion_resolve_if_needed(item_idx);
+        }
         let state = self.completion.as_ref()?;
         let idx = self.active?;
         let open = &self.docs[idx];
@@ -5470,10 +5842,11 @@ impl Workbench {
                 let item_idx = state.filtered[pos_in_list];
                 let item: &CompletionItem = &state.items[item_idx];
                 let active_row = pos_in_list == selected;
-                let class = if active_row {
-                    "completion-row active"
-                } else {
-                    "completion-row"
+                let class = match (active_row, item.deprecated) {
+                    (true, true) => "completion-row active deprecated",
+                    (true, false) => "completion-row active",
+                    (false, true) => "completion-row deprecated",
+                    (false, false) => "completion-row",
                 };
                 let kind = crate::services::lsp::completion_kind_label(item.kind);
                 let mut row = div()
@@ -5489,9 +5862,20 @@ impl Workbench {
                 if !kind.is_empty() {
                     row = row.child(span().class("completion-kind").child(kind.to_string()));
                 }
-                row = row.child(span().class("completion-label").child(item.label.clone()));
-                if !item.detail.is_empty() {
-                    row = row.child(span().class("completion-detail").child(item.detail.clone()));
+                let mut label = span().class("completion-label").child(item.label.clone());
+                if !item.label_detail.is_empty() {
+                    label = label.child(span().class("completion-label-detail").child(item.label_detail.clone()));
+                }
+                row = row.child(label);
+                let mut detail = item.detail.clone();
+                if !item.label_description.is_empty() {
+                    if !detail.is_empty() {
+                        detail.push(' ');
+                    }
+                    detail.push_str(&item.label_description);
+                }
+                if !detail.is_empty() {
+                    row = row.child(span().class("completion-detail").child(detail));
                 }
                 list = list.child(row);
             }
@@ -6941,16 +7325,13 @@ mod tests {
     fn completion_filter_uses_precomputed_lowercase_text() {
         let item = |label: &str, filter_text: &str| CompletionItem {
             label: label.to_string(),
-            detail: String::new(),
-            insert_text: label.to_string(),
             filter_text: filter_text.to_string(),
-            kind: None,
-            documentation: String::new(),
-            text_edit: None,
-            additional_text_edits: Vec::new(),
-            command: None,
+            insert_text: label.to_string(),
+            insert_text_format: 1,
+            ..CompletionItem::default()
         };
         let mut state = CompletionState {
+            id: 1,
             items: vec![
                 item("Alpha", "Älpha"),
                 item("Beta", "beta"),
@@ -6976,6 +7357,43 @@ mod tests {
         state.query.clear();
         Workbench::refilter_completion(&mut state);
         assert_eq!(state.filtered, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn completion_refilter_preselects_flagged_item() {
+        let item = |label: &str, preselected: bool| CompletionItem {
+            label: label.to_string(),
+            filter_text: label.to_string(),
+            insert_text: label.to_string(),
+            insert_text_format: 1,
+            preselected,
+            ..CompletionItem::default()
+        };
+        let mut state = CompletionState {
+            id: 1,
+            items: vec![
+                item("alpha", false),
+                item("beta", true),
+                item("gamma", false),
+            ],
+            filter_text_lower: vec!["alpha".into(), "beta".into(), "gamma".into()],
+            filtered: Vec::new(),
+            selected: 0,
+            query: String::new(),
+            prefix_start: Position::new(0, 0),
+            pos: Position::new(0, 0),
+            path: PathBuf::from("/tmp/a.rs"),
+            auto: false,
+            version: 1,
+            is_incomplete: false,
+        };
+        Workbench::refilter_completion(&mut state);
+        assert_eq!(state.filtered, vec![0, 1, 2]);
+        assert_eq!(state.selected, 1);
+        state.query = "gamma".into();
+        Workbench::refilter_completion(&mut state);
+        assert_eq!(state.filtered, vec![2]);
+        assert_eq!(state.selected, 0);
     }
 
     #[test]

@@ -264,7 +264,7 @@ UI, folder/remote scopes, schema metadata/validation, profile sync, and
 | Capability | Status | Notes |
 | --- | --- | --- |
 | LSP initialize/document sync/diagnostics | implemented | Push and pull diagnostics, version guards, Problems integration. |
-| Completion/hover/signature help/code actions | implemented | Core flows including deferred codeAction/resolve covered by mock LSP integration tests. |
+| Completion/hover/signature help/code actions | implemented | Completion supports request `context` trigger kinds/characters, `completionItem/resolve` lazy details/edits/commands, `itemDefaults` materialization, snippet/plain edits, insert/replace selection ranges, commit characters, additional edits, preselect/deprecated/label details, and extension context mapping; hover, signature help, and deferred codeAction/resolve covered by mock LSP integration tests. |
 | Rename/references/definition/symbols | implemented | Workspace edits and symbol palettes wired. |
 | Formatting (document/selection/on save) | implemented | Runs through active language server. |
 | Folding | partial | Heuristic plus LSP/extension range and server refresh request support; gutter chevrons and fold-level commands are partial. |

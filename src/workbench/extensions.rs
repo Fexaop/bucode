@@ -2019,6 +2019,7 @@ impl Workbench {
         use crate::services::lsp::LspRequestTag as Tag;
         Some(match tag {
             Tag::Completion { path, .. }
+            | Tag::CompletionResolve { path, .. }
             | Tag::Hover { path, .. }
             | Tag::Definition { path, .. }
             | Tag::Formatting { path, .. }

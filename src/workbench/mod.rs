@@ -2092,6 +2092,8 @@ pub struct TaskTerminal {
 
 #[derive(Clone, Debug)]
 pub struct CompletionState {
+    /// Monotonic popup generation used to discard stale resolve responses.
+    pub id: u64,
     pub items: Vec<CompletionItem>,
     /// Lowercased `filter_text` for each item, computed once when the list is
     /// built/merged so per-keystroke filtering does not allocate.
@@ -2486,6 +2488,10 @@ pub struct Workbench {
     hover_requested: Option<(PathBuf, Position)>,
     /// Set after typing to request completion once document sync has run.
     auto_completion_pending: bool,
+    /// Non-word trigger character that queued the pending auto completion.
+    auto_completion_trigger_char: Option<char>,
+    /// Monotonic completion popup id; stale resolve responses are discarded.
+    completion_generation: u64,
     /// Set when an incomplete completion list should be refreshed after the
     /// next document sync.
     completion_refresh_pending: bool,
@@ -2818,6 +2824,8 @@ impl Workbench {
             hover_pending: None,
             hover_requested: None,
             auto_completion_pending: false,
+            auto_completion_trigger_char: None,
+            completion_generation: 0,
             completion_refresh_pending: false,
             workspace_symbol_generation: 0,
             workspace_symbol_pending: 0,
