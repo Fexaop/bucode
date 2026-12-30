@@ -13784,11 +13784,16 @@ fn supports_more_than_two_editor_groups_with_focus_resize_close_and_remap() {
         assert!(cx.element_bounds(w, "editor-split-resizer-2").is_some());
 
         // Closing a middle group keeps shared documents and remaps the groups
-        // and tabs to their right.
-        let tab = cx
-            .element_bounds(w, "tab-2-2")
-            .expect("third group tab for c.py");
-        cx.simulate_click(w, tab.origin.x + 12.0, tab.origin.y + 12.0);
+        // and tabs to their right. Focus the narrow middle group through its
+        // editor area: its active tab lives in a horizontally scrolled strip.
+        let group = cx
+            .element_bounds(w, "editor-group-2")
+            .expect("third editor group");
+        cx.simulate_click(
+            w,
+            group.origin.x + group.size.width * 0.75,
+            group.origin.y + 100.0,
+        );
         cx.draw(w);
         assert_eq!(wb(&h, cx).split.as_ref().unwrap().active_group, 2);
         assert_eq!(wb(&h, cx).active, Some(2));
