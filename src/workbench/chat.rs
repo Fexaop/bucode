@@ -2,6 +2,7 @@
 //! responses, follow-up suggestions, and the input row.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blenderui::prelude::*;
@@ -9,8 +10,13 @@ use pulldown_cmark::{
     Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
 
-use crate::services::exthost::{ExtChatFollowup, ExtChatPart, ExtChatPreviousRequest};
+use crate::services::exthost::{
+    ExtChatFollowup, ExtChatPart, ExtChatPreviousRequest, ExtFileOperation, ExtPosition,
+    ExtWorkspaceTextEdit, MAX_CHAT_PART_EDITS, MAX_CHAT_PART_EDIT_TEXT_BYTES,
+    MAX_CHAT_PART_EDIT_URI_BYTES, MAX_CHAT_PART_FILE_OPS, MAX_CHAT_PART_PATH_BYTES,
+};
 
+use super::extensions::canonical_path_key;
 use super::icons;
 use super::{FocusArea, InlineChatState, Workbench, delete_word_backward, delete_word_forward};
 
@@ -693,6 +699,42 @@ pub enum ChatRole {
     Assistant,
 }
 
+/// Lifecycle of a typed `textEdit` / `workspaceEdit` chat part. Only
+/// `Pending` cards can be applied or rejected; a chat-level cancel or error
+/// moves still-pending parts to `Cancelled` / `Failed` without overwriting a
+/// decision the user already made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatEditStatus {
+    #[default]
+    Pending,
+    Applied,
+    Rejected,
+    Failed,
+    Cancelled,
+}
+
+impl ChatEditStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatEditStatus::Pending => "Pending",
+            ChatEditStatus::Applied => "Applied",
+            ChatEditStatus::Rejected => "Rejected",
+            ChatEditStatus::Failed => "Failed",
+            ChatEditStatus::Cancelled => "Cancelled",
+        }
+    }
+
+    fn css_class(self) -> &'static str {
+        match self {
+            ChatEditStatus::Pending => "pending",
+            ChatEditStatus::Applied => "applied",
+            ChatEditStatus::Rejected => "rejected",
+            ChatEditStatus::Failed => "failed",
+            ChatEditStatus::Cancelled => "cancelled",
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ChatPart {
     pub kind: String,
@@ -701,6 +743,17 @@ pub struct ChatPart {
     pub language: Option<String>,
     pub command: Option<String>,
     pub args: Vec<serde_json::Value>,
+    pub is_done: bool,
+    pub edits: Vec<ExtWorkspaceTextEdit>,
+    pub file_operations: Vec<ExtFileOperation>,
+    pub edit_status: ChatEditStatus,
+    pub edit_error: Option<String>,
+    /// Open-document versions captured when an edit part is received, so a
+    /// later Apply can detect stale edits before mutating anything.
+    pub base_versions: Vec<(PathBuf, u64)>,
+    /// Workbench-scoped id used to find this part across active/non-active
+    /// sessions and inline chat without depending on a request id.
+    pub(super) edit_id: Option<u64>,
     markdown: Option<Arc<MarkdownDoc>>,
 }
 
@@ -713,6 +766,13 @@ impl std::fmt::Debug for ChatPart {
             .field("language", &self.language)
             .field("command", &self.command)
             .field("args", &self.args)
+            .field("is_done", &self.is_done)
+            .field("edits", &self.edits)
+            .field("file_operations", &self.file_operations)
+            .field("edit_status", &self.edit_status)
+            .field("edit_error", &self.edit_error)
+            .field("base_versions", &self.base_versions)
+            .field("edit_id", &self.edit_id)
             .field("markdown_cached", &self.markdown.is_some())
             .finish()
     }
@@ -761,7 +821,139 @@ impl From<ExtChatPart> for ChatPart {
             language: bound_chat_field_opt(part.language),
             command: bound_chat_field_opt(part.command),
             args: bound_chat_args(part.args),
+            is_done: part.is_done,
+            edits: part.edits,
+            file_operations: part.file_operations,
+            edit_status: ChatEditStatus::Pending,
+            edit_error: None,
+            base_versions: Vec::new(),
+            edit_id: None,
             markdown: None,
+        }
+    }
+}
+
+pub(super) fn is_chat_edit_kind(kind: &str) -> bool {
+    matches!(kind, "textEdit" | "workspaceEdit")
+}
+
+/// Mirrors the wire parser's file-target policy so a part delivered directly
+/// to the workbench cannot smuggle a virtual/remote/relative textEdit URI.
+fn chat_edit_uri_within_bounds(uri: &str) -> bool {
+    if uri.is_empty() || uri.len() > MAX_CHAT_PART_EDIT_URI_BYTES || uri.contains('\0') {
+        return false;
+    }
+    if let Some(colon) = uri.find(':') {
+        let scheme = &uri[..colon];
+        let looks_like_scheme = !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if looks_like_scheme {
+            if !scheme.eq_ignore_ascii_case("file") {
+                return false;
+            }
+            let rest = &uri[colon + 1..];
+            return (rest.starts_with("//") || rest.starts_with('/'))
+                && !rest.trim_start_matches('/').is_empty();
+        }
+    }
+    Path::new(uri).is_absolute()
+}
+
+fn chat_edit_path_within_bounds(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    !text.is_empty()
+        && text.len() <= MAX_CHAT_PART_PATH_BYTES
+        && !text.contains('\0')
+        && path.is_absolute()
+}
+
+fn chat_edit_range_within_bounds(start: ExtPosition, end: ExtPosition) -> bool {
+    (start.line, start.character) <= (end.line, end.character)
+}
+
+/// Workbench-side boundary validation for received chat parts. Oversized,
+/// malformed, or payload-carrying non-edit parts are dropped whole; edits are
+/// never truncated. Valid edit parts with no payload (including `isDone`
+/// markers) are skipped so they cannot produce an empty edit card.
+pub(super) fn validated_chat_part(part: ExtChatPart) -> Option<ChatPart> {
+    if part.edits.len() > MAX_CHAT_PART_EDITS
+        || part.file_operations.len() > MAX_CHAT_PART_FILE_OPS
+    {
+        return None;
+    }
+    let is_edit_kind = is_chat_edit_kind(&part.kind);
+    if !is_edit_kind {
+        if !part.edits.is_empty() || !part.file_operations.is_empty() {
+            return None;
+        }
+    } else {
+        if part.kind == "textEdit" {
+            let Some(uri) = part.uri.as_deref() else {
+                return None;
+            };
+            if !chat_edit_uri_within_bounds(uri) {
+                return None;
+            }
+        }
+        let mut text_bytes = 0usize;
+        for edit in &part.edits {
+            if !chat_edit_path_within_bounds(&edit.path)
+                || !chat_edit_range_within_bounds(edit.start, edit.end)
+            {
+                return None;
+            }
+            text_bytes = text_bytes.saturating_add(edit.text.len());
+            if text_bytes > MAX_CHAT_PART_EDIT_TEXT_BYTES {
+                return None;
+            }
+        }
+        for operation in &part.file_operations {
+            let valid = match operation {
+                ExtFileOperation::Create { path, .. }
+                | ExtFileOperation::Delete { path, .. } => {
+                    chat_edit_path_within_bounds(path)
+                }
+                ExtFileOperation::Rename {
+                    old_path, new_path, ..
+                } => {
+                    chat_edit_path_within_bounds(old_path)
+                        && chat_edit_path_within_bounds(new_path)
+                }
+            };
+            if !valid {
+                return None;
+            }
+        }
+        if part.edits.is_empty() && part.file_operations.is_empty() {
+            return None;
+        }
+    }
+    Some(ChatPart::from(part))
+}
+
+pub(super) fn transition_pending_chat_edits(
+    parts: &mut [ChatPart],
+    target: ChatEditStatus,
+    error: Option<&str>,
+) {
+    for part in parts {
+        if !is_chat_edit_kind(&part.kind) || part.edit_status != ChatEditStatus::Pending {
+            continue;
+        }
+        part.edit_status = target;
+        match target {
+            ChatEditStatus::Failed => {
+                if let Some(error) = error {
+                    part.edit_error = Some(bound_chat_bytes(error, MAX_CHAT_ERROR_BYTES));
+                }
+            }
+            ChatEditStatus::Cancelled => {
+                part.edit_error = None;
+            }
+            _ => {}
         }
     }
 }
@@ -1628,6 +1820,7 @@ fn render_chat_transcript(
     messages: &mut [ChatMessage],
     participants: &[ChatParticipantEntry],
     selected: Option<&ChatParticipantEntry>,
+    workspace_root: Option<&Path>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let empty = messages.is_empty();
@@ -1723,7 +1916,13 @@ fn render_chat_transcript(
             let mut content = div().class("chat-message-content");
             for (j, part) in msg.parts.iter_mut().enumerate() {
                 let part_id = format!("{prefix}chat-part-{i}-{j}");
-                let entry = render_chat_part(part_id, part, "chat-markdown", cx);
+                let entry = render_chat_part(
+                    part_id,
+                    part,
+                    "chat-markdown",
+                    workspace_root,
+                    cx,
+                );
                 content = content.child(entry);
             }
 
@@ -1812,6 +2011,7 @@ pub(super) fn render_chat_part(
     part_id: String,
     part: &mut ChatPart,
     markdown_class: &'static str,
+    workspace_root: Option<&Path>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let doc = if part.kind == "markdown" {
@@ -1820,6 +2020,9 @@ pub(super) fn render_chat_part(
         None
     };
     match part.kind.as_str() {
+        "textEdit" | "workspaceEdit" => {
+            render_chat_edit_part(part_id, part, workspace_root, cx)
+        }
         "markdown" => {
             let doc = doc.as_ref().expect("markdown doc cached");
             div()
@@ -1931,6 +2134,207 @@ pub(super) fn render_chat_part(
             .class("chat-markdown chat-unknown")
             .child(part.text.clone()),
     }
+}
+
+/// Render a proposed edit card from metadata only. Replacement text is never
+/// shown or cloned here; filesystem access is avoided on this per-frame path.
+fn render_chat_edit_part(
+    part_id: String,
+    part: &ChatPart,
+    workspace_root: Option<&Path>,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let status = part.edit_status;
+    let mut card = div()
+        .id(part_id.clone())
+        .class(format!(
+            "chat-edit-part chat-edit-status-{}",
+            status.css_class()
+        ));
+
+    let header = div()
+        .class("chat-edit-header")
+        .child(span().class("chat-edit-title").child("Proposed edit"))
+        .child(
+            span()
+                .id(format!("{part_id}-edit-status"))
+                .class(format!(
+                    "chat-edit-status chat-edit-status-{}",
+                    status.css_class()
+                ))
+                .child(status.label()),
+        );
+    card = card.child(header);
+
+    // Group text edits by file while preserving first-seen order.
+    let mut groups: Vec<(&Path, Vec<&ExtWorkspaceTextEdit>)> = Vec::new();
+    for edit in &part.edits {
+        if let Some((_, list)) = groups
+            .iter_mut()
+            .find(|(path, _)| *path == edit.path.as_path())
+        {
+            list.push(edit);
+        } else {
+            groups.push((edit.path.as_path(), vec![edit]));
+        }
+    }
+    for (index, (path, edits)) in groups.iter().enumerate() {
+        let display = chat_edit_display_path(path, workspace_root);
+        let count = if edits.len() == 1 {
+            "1 edit".to_string()
+        } else {
+            format!("{} edits", edits.len())
+        };
+        let mut ranges = div().class("chat-edit-ranges");
+        const MAX_SHOWN_RANGES: usize = 4;
+        for edit in edits.iter().take(MAX_SHOWN_RANGES) {
+            ranges = ranges.child(
+                span()
+                    .class("chat-edit-range")
+                    .child(format!(
+                        "{}:{}-{}:{}",
+                        edit.start.line.saturating_add(1),
+                        edit.start.character.saturating_add(1),
+                        edit.end.line.saturating_add(1),
+                        edit.end.character.saturating_add(1),
+                    )),
+            );
+        }
+        if edits.len() > MAX_SHOWN_RANGES {
+            ranges = ranges.child(
+                span()
+                    .class("chat-edit-more")
+                    .child(format!("+{} more", edits.len() - MAX_SHOWN_RANGES)),
+            );
+        }
+        card = card.child(
+            div()
+                .id(format!("{part_id}-edit-file-{index}"))
+                .class("chat-edit-file")
+                .title(path.to_string_lossy().into_owned())
+                .child(
+                    div()
+                        .class("chat-edit-file-head")
+                        .child(span().class("chat-edit-path").child(display))
+                        .child(span().class("chat-edit-count").child(count)),
+                )
+                .child(ranges),
+        );
+    }
+
+    for (index, operation) in part.file_operations.iter().enumerate() {
+        let (badge, label) = match operation {
+            ExtFileOperation::Create { path, .. } => (
+                "Create",
+                chat_edit_display_path(path, workspace_root),
+            ),
+            ExtFileOperation::Delete { path, .. } => (
+                "Delete",
+                chat_edit_display_path(path, workspace_root),
+            ),
+            ExtFileOperation::Rename {
+                old_path, new_path, ..
+            } => (
+                "Rename",
+                format!(
+                    "{} -> {}",
+                    chat_edit_display_path(old_path, workspace_root),
+                    chat_edit_display_path(new_path, workspace_root),
+                ),
+            ),
+        };
+        card = card.child(
+            div()
+                .id(format!("{part_id}-edit-op-{index}"))
+                .class("chat-edit-op")
+                .child(span().class("chat-edit-op-badge").child(badge))
+                .child(span().class("chat-edit-op-label").child(label)),
+        );
+    }
+
+    if let Some(error) = part.edit_error.as_ref().filter(|e| !e.is_empty()) {
+        card = card.child(
+            div()
+                .id(format!("{part_id}-edit-error"))
+                .class("chat-edit-error")
+                .child(error.clone()),
+        );
+    }
+
+    if status == ChatEditStatus::Pending {
+        let mut actions = div().class("chat-edit-actions");
+        match part.edit_id {
+            Some(edit_id) => {
+                actions = actions
+                    .child(
+                        div()
+                            .id(format!("{part_id}-edit-apply"))
+                            .class("chat-edit-action chat-edit-apply")
+                            .child("Apply")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.apply_chat_edit(edit_id, cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(format!("{part_id}-edit-reject"))
+                            .class("chat-edit-action chat-edit-reject")
+                            .child("Reject")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.reject_chat_edit(edit_id, cx);
+                                }),
+                            ),
+                    );
+            }
+            None => {
+                actions = actions
+                    .child(
+                        div()
+                            .id(format!("{part_id}-edit-apply"))
+                            .class("chat-edit-action chat-edit-apply disabled")
+                            .child("Apply"),
+                    )
+                    .child(
+                        div()
+                            .id(format!("{part_id}-edit-reject"))
+                            .class("chat-edit-action chat-edit-reject disabled")
+                            .child("Reject"),
+                    );
+            }
+        }
+        card = card.child(actions);
+    }
+
+    card
+}
+
+/// Lexically shorten an edit path against the workspace root and strip
+/// control characters for display. No filesystem calls on the render path.
+fn chat_edit_display_path(path: &Path, workspace_root: Option<&Path>) -> String {
+    let shortened = workspace_root
+        .and_then(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path);
+    let raw = shortened.to_string_lossy();
+    let mut clean = String::with_capacity(raw.len().min(240));
+    for ch in raw.chars() {
+        if clean.len() >= 240 {
+            clean.push('\u{2026}');
+            break;
+        }
+        if ch.is_control() {
+            clean.push(' ');
+        } else {
+            clean.push(ch);
+        }
+    }
+    clean
 }
 
 fn render_markdown_doc(doc: &MarkdownDoc, cx: &mut Context<Workbench>) -> Div {
@@ -2729,6 +3133,136 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Capture current versions of open documents touched by an edit part.
+    /// Only open docs are recorded; unopened/outside paths are left to Apply's
+    /// workspace-containment and preflight checks. This is a cold receipt-path
+    /// scan of a tiny bounded touched-path list (no document text copies).
+    pub(super) fn capture_chat_edit_base_versions(
+        &self,
+        edits: &[ExtWorkspaceTextEdit],
+        file_operations: &[ExtFileOperation],
+    ) -> Vec<(PathBuf, u64)> {
+        let mut touched: Vec<&Path> =
+            Vec::with_capacity(edits.len() + file_operations.len() * 2);
+        for edit in edits {
+            touched.push(edit.path.as_path());
+        }
+        for operation in file_operations {
+            match operation {
+                ExtFileOperation::Create { path, .. }
+                | ExtFileOperation::Delete { path, .. } => touched.push(path.as_path()),
+                ExtFileOperation::Rename {
+                    old_path, new_path, ..
+                } => {
+                    touched.push(old_path.as_path());
+                    touched.push(new_path.as_path());
+                }
+            }
+        }
+        let root = self.workspace.root.as_deref();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut base_versions = Vec::new();
+        for raw in touched {
+            if raw.as_os_str().is_empty() {
+                continue;
+            }
+            // Validation requires absolute paths, but remain defensive about
+            // workspace-relative inputs from other internal callers.
+            let joined;
+            let candidate = if raw.is_absolute() {
+                raw
+            } else if let Some(root) = root {
+                joined = root.join(raw);
+                joined.as_path()
+            } else {
+                continue;
+            };
+            let key = canonical_path_key(candidate);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some(open) = self.docs.iter().find(|open| {
+                open.doc
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| canonical_path_key(path) == key)
+            }) {
+                base_versions.push((key, open.doc.version));
+            }
+        }
+        base_versions
+    }
+
+    fn chat_edit_part_mut(&mut self, edit_id: u64) -> Option<&mut ChatPart> {
+        for msg in self.chat_messages.iter_mut().rev() {
+            if let Some(part) = msg.parts.iter_mut().find(|part| part.edit_id == Some(edit_id)) {
+                return Some(part);
+            }
+        }
+        for session in self.chat_sessions.iter_mut() {
+            for msg in session.messages.iter_mut().rev() {
+                if let Some(part) =
+                    msg.parts.iter_mut().find(|part| part.edit_id == Some(edit_id))
+                {
+                    return Some(part);
+                }
+            }
+        }
+        self.inline_chat
+            .parts
+            .iter_mut()
+            .find(|part| part.edit_id == Some(edit_id))
+    }
+
+    /// Apply a pending chat edit card. Only the explicit Apply click clones
+    /// the bounded payload; success/failure stays local to the card and never
+    /// touches the global status bar.
+    pub fn apply_chat_edit(&mut self, edit_id: u64, cx: &mut Context<Self>) {
+        let payload = self.chat_edit_part_mut(edit_id).and_then(|part| {
+            if part.edit_status != ChatEditStatus::Pending {
+                return None;
+            }
+            Some((
+                part.edits.clone(),
+                part.file_operations.clone(),
+                part.base_versions.clone(),
+            ))
+        });
+        let Some((edits, file_operations, base_versions)) = payload else {
+            cx.notify();
+            return;
+        };
+        let result =
+            self.apply_chat_edit_payload(&edits, &file_operations, &base_versions);
+        if let Some(part) = self.chat_edit_part_mut(edit_id) {
+            if part.edit_status == ChatEditStatus::Pending {
+                match result {
+                    Ok(()) => {
+                        part.edit_status = ChatEditStatus::Applied;
+                        part.edit_error = None;
+                    }
+                    Err(error) => {
+                        part.edit_status = ChatEditStatus::Failed;
+                        part.edit_error =
+                            Some(bound_chat_bytes(&error, MAX_CHAT_ERROR_BYTES));
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Reject a pending chat edit card without touching documents or disk.
+    pub fn reject_chat_edit(&mut self, edit_id: u64, cx: &mut Context<Self>) {
+        if let Some(part) = self.chat_edit_part_mut(edit_id) {
+            if part.edit_status == ChatEditStatus::Pending {
+                part.edit_status = ChatEditStatus::Rejected;
+                part.edit_error = None;
+            }
+        }
+        cx.notify();
+    }
+
     fn chat_message_mut_by_request(&mut self, request_id: i64) -> Option<&mut ChatMessage> {
         if let Some(msg) = self
             .chat_messages
@@ -2752,7 +3286,28 @@ impl Workbench {
     }
 
     pub(super) fn on_chat_part(&mut self, request_id: i64, part: ExtChatPart) {
-        let part = ChatPart::from(part);
+        if self.chat_message_mut_by_request(request_id).is_none() {
+            return;
+        }
+        let Some(mut part) = validated_chat_part(part) else {
+            return;
+        };
+        if is_chat_edit_kind(&part.kind) {
+            if self
+                .chat_message_mut_by_request(request_id)
+                .map_or(true, |msg| msg.parts.len() >= MAX_CHAT_PARTS)
+            {
+                return;
+            }
+            part.base_versions = self.capture_chat_edit_base_versions(
+                &part.edits,
+                &part.file_operations,
+            );
+            self.chat_edit_counter = self.chat_edit_counter.saturating_add(1);
+            part.edit_id = Some(self.chat_edit_counter);
+            part.edit_status = ChatEditStatus::Pending;
+            part.edit_error = None;
+        }
         let Some(msg) = self.chat_message_mut_by_request(request_id) else {
             return;
         };
@@ -2805,6 +3360,11 @@ impl Workbench {
         if let Some(msg) = self.chat_message_mut_by_request(request_id) {
             msg.pending = false;
             if cancelled {
+                transition_pending_chat_edits(
+                    &mut msg.parts,
+                    ChatEditStatus::Cancelled,
+                    None,
+                );
                 if !msg
                     .parts
                     .last()
@@ -2820,7 +3380,13 @@ impl Workbench {
                 msg.followups.clear();
             } else if !ok {
                 let error = error.unwrap_or_else(|| "Chat request failed".to_string());
-                msg.error = Some(bound_chat_bytes(&error, MAX_CHAT_ERROR_BYTES));
+                let bounded = bound_chat_bytes(&error, MAX_CHAT_ERROR_BYTES);
+                transition_pending_chat_edits(
+                    &mut msg.parts,
+                    ChatEditStatus::Failed,
+                    Some(&bounded),
+                );
+                msg.error = Some(bounded);
                 msg.followups.clear();
             }
         }
@@ -3209,6 +3775,7 @@ impl Workbench {
                 &mut messages,
                 &participants,
                 selected_participant,
+                self.workspace.root.as_deref(),
                 cx,
             ));
             let composer = self.render_chat_composer(
@@ -4495,6 +5062,527 @@ fn main() {}
         assert_eq!(wb.chat_context.len(), 1);
         assert_eq!(wb.chat_context[0].label, "demo.rs");
         assert!(wb.chat_context[0].detail.ends_with("demo.rs"));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    fn chat_ext_edit(path: &Path, start: (u32, u32), end: (u32, u32), text: &str) -> ExtWorkspaceTextEdit {
+        ExtWorkspaceTextEdit {
+            path: path.to_path_buf(),
+            start: ExtPosition::new(start.0, start.1),
+            end: ExtPosition::new(end.0, end.1),
+            text: text.to_string(),
+        }
+    }
+
+    fn chat_file_uri(path: &Path) -> String {
+        format!("file://{}", path.display())
+    }
+
+    #[test]
+    fn typed_chat_edit_parts_preserve_fields_and_validate_whole_parts() {
+        let edit_path = PathBuf::from("/tmp/bucode-chat-edit-validate/demo.rs");
+        let edit = chat_ext_edit(&edit_path, (0, 0), (0, 2), "hi");
+        let op = ExtFileOperation::Create {
+            path: edit_path.clone(),
+            overwrite: false,
+            ignore_if_exists: true,
+        };
+        let raw = ExtChatPart {
+            kind: "workspaceEdit".to_string(),
+            text: "changed demo.rs".to_string(),
+            uri: Some(chat_file_uri(&edit_path)),
+            is_done: true,
+            edits: vec![edit.clone()],
+            file_operations: vec![op.clone()],
+            ..Default::default()
+        };
+        let part = ChatPart::from(raw.clone());
+        assert_eq!(part.kind, "workspaceEdit");
+        assert_eq!(part.text, "changed demo.rs");
+        assert!(part.is_done);
+        assert_eq!(part.edits, vec![edit.clone()]);
+        assert_eq!(part.file_operations, vec![op.clone()]);
+        assert_eq!(part.edit_status, ChatEditStatus::Pending);
+        assert!(part.edit_error.is_none());
+        assert!(validated_chat_part(raw).is_some());
+
+        let text_raw = ExtChatPart {
+            kind: "textEdit".to_string(),
+            uri: Some(chat_file_uri(&edit_path)),
+            edits: vec![edit.clone()],
+            ..Default::default()
+        };
+        assert!(validated_chat_part(text_raw).is_some());
+
+        // textEdit requires a valid file target URI.
+        for uri in [
+            None,
+            Some("untitled:Untitled-1".to_string()),
+            Some("vscode://remote/file.rs".to_string()),
+            Some("relative/file.rs".to_string()),
+            Some("file://".to_string()),
+        ] {
+            let bad = ExtChatPart {
+                kind: "textEdit".to_string(),
+                uri,
+                edits: vec![edit.clone()],
+                ..Default::default()
+            };
+            assert!(validated_chat_part(bad).is_none());
+        }
+
+        // Empty edit parts, including an isDone-only marker, are skipped.
+        for kind in ["textEdit", "workspaceEdit"] {
+            let empty = ExtChatPart {
+                kind: kind.to_string(),
+                uri: Some(chat_file_uri(&edit_path)),
+                is_done: true,
+                ..Default::default()
+            };
+            assert!(validated_chat_part(empty).is_none());
+        }
+
+        // Non-edit parts may not smuggle edit payloads.
+        assert!(validated_chat_part(ExtChatPart {
+            kind: "markdown".to_string(),
+            text: "hi".to_string(),
+            edits: vec![edit.clone()],
+            ..Default::default()
+        })
+        .is_none());
+        assert!(validated_chat_part(ExtChatPart {
+            kind: "progress".to_string(),
+            text: "done".to_string(),
+            file_operations: vec![op.clone()],
+            ..Default::default()
+        })
+        .is_none());
+
+        // Whole-part limits reject rather than truncate.
+        let too_many_edits = ExtChatPart {
+            kind: "workspaceEdit".to_string(),
+            edits: vec![edit.clone(); MAX_CHAT_PART_EDITS + 1],
+            ..Default::default()
+        };
+        assert!(validated_chat_part(too_many_edits).is_none());
+        let too_many_ops = ExtChatPart {
+            kind: "workspaceEdit".to_string(),
+            file_operations: vec![op.clone(); MAX_CHAT_PART_FILE_OPS + 1],
+            ..Default::default()
+        };
+        assert!(validated_chat_part(too_many_ops).is_none());
+        let huge_text = chat_ext_edit(
+            &edit_path,
+            (0, 0),
+            (0, 1),
+            &"x".repeat(MAX_CHAT_PART_EDIT_TEXT_BYTES + 1),
+        );
+        assert!(validated_chat_part(ExtChatPart {
+            kind: "workspaceEdit".to_string(),
+            edits: vec![huge_text],
+            ..Default::default()
+        })
+        .is_none());
+        let long_path = PathBuf::from(format!("/{}", "a".repeat(MAX_CHAT_PART_PATH_BYTES)));
+        assert!(validated_chat_part(ExtChatPart {
+            kind: "workspaceEdit".to_string(),
+            edits: vec![chat_ext_edit(&long_path, (0, 0), (0, 0), "x")],
+            ..Default::default()
+        })
+        .is_none());
+        assert!(validated_chat_part(ExtChatPart {
+            kind: "workspaceEdit".to_string(),
+            edits: vec![chat_ext_edit(Path::new("relative.rs"), (0, 0), (0, 0), "x")],
+            ..Default::default()
+        })
+        .is_none());
+        assert!(validated_chat_part(ExtChatPart {
+            kind: "workspaceEdit".to_string(),
+            edits: vec![chat_ext_edit(&edit_path, (2, 0), (1, 0), "x")],
+            ..Default::default()
+        })
+        .is_none());
+
+        // File-op-only edits are valid cards too.
+        assert!(validated_chat_part(ExtChatPart {
+            kind: "workspaceEdit".to_string(),
+            file_operations: vec![ExtFileOperation::Rename {
+                old_path: edit_path.clone(),
+                new_path: edit_path.with_file_name("moved.rs"),
+                overwrite: false,
+                ignore_if_exists: false,
+            }],
+            ..Default::default()
+        })
+        .is_some());
+    }
+
+    #[test]
+    fn chat_edit_base_versions_capture_open_docs_only() {
+        let cfg = temp_config("edit-base-versions");
+        let root = cfg.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let open_file = root.join("open.rs");
+        let other_file = root.join("other.rs");
+        std::fs::write(&open_file, "open\n").unwrap();
+        std::fs::write(&other_file, "other\n").unwrap();
+        let mut wb = Workbench::new_with_config(Some(&root), Some(cfg.join("config")));
+        wb.load_file(&open_file);
+        assert_eq!(wb.docs.len(), 1);
+        let version = wb.docs[0].doc.version;
+        let key = canonical_path_key(&open_file);
+        let base = wb.capture_chat_edit_base_versions(
+            &[
+                chat_ext_edit(&open_file, (0, 0), (0, 0), "x"),
+                chat_ext_edit(&open_file, (0, 1), (0, 1), "y"),
+                chat_ext_edit(&other_file, (0, 0), (0, 0), "z"),
+            ],
+            &[],
+        );
+        assert_eq!(base, vec![(key, version)]);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn chat_edit_apply_reject_stale_outside_and_parked_session() {
+        let cfg = temp_config("edit-apply");
+        let root = cfg.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let file = root.join("demo.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let outside = cfg.join("outside.txt");
+        std::fs::write(&outside, "outside\n").unwrap();
+        let config = cfg.join("config");
+
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(900.0), px(650.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(Some(&root), Some(config.clone())))
+                })
+                .unwrap();
+            h.root()
+                .update(cx, |wb, cx| {
+                    wb.load_file(&file);
+                    assert_eq!(wb.docs.len(), 1);
+                    wb.status_message = Some("global status stays".to_string());
+
+                    let edit_part = |_request_id: i64, path: &Path| ExtChatPart {
+                        kind: "textEdit".to_string(),
+                        uri: Some(chat_file_uri(path)),
+                        edits: vec![chat_ext_edit(path, (0, 0), (0, 2), "pub ")],
+                        ..Default::default()
+                    };
+
+                    // Apply: mutates the open buffer once, keeps disk untouched,
+                    // forms one undo step, and leaves the status bar alone.
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        101,
+                    ));
+                    wb.on_chat_part(101, edit_part(101, &file));
+                    let card = &wb.chat_messages[0].parts[0];
+                    assert_eq!(card.edit_status, ChatEditStatus::Pending);
+                    let id = card.edit_id.expect("edit id assigned");
+                    assert_eq!(card.base_versions.len(), 1);
+                    assert_eq!(card.base_versions[0].1, wb.docs[0].doc.version);
+                    wb.apply_chat_edit(id, cx);
+                    assert_eq!(
+                        wb.chat_messages[0].parts[0].edit_status,
+                        ChatEditStatus::Applied
+                    );
+                    assert!(wb.chat_messages[0].parts[0].edit_error.is_none());
+                    assert_eq!(wb.docs[0].doc.text(), "pub  main() {}\n");
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {}\n");
+                    assert_eq!(
+                        wb.status_message.as_deref(),
+                        Some("global status stays")
+                    );
+                    assert!(wb.docs[0].doc.undo());
+                    assert_eq!(wb.docs[0].doc.text(), "fn main() {}\n");
+
+                    // Reject: terminal, and applying afterwards is a no-op.
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        102,
+                    ));
+                    wb.on_chat_part(102, edit_part(102, &file));
+                    let reject_id = wb.chat_messages[1].parts[0].edit_id.unwrap();
+                    wb.reject_chat_edit(reject_id, cx);
+                    assert_eq!(
+                        wb.chat_messages[1].parts[0].edit_status,
+                        ChatEditStatus::Rejected
+                    );
+                    let before = wb.docs[0].doc.text();
+                    wb.apply_chat_edit(reject_id, cx);
+                    assert_eq!(wb.docs[0].doc.text(), before);
+                    assert_eq!(
+                        wb.chat_messages[1].parts[0].edit_status,
+                        ChatEditStatus::Rejected
+                    );
+
+                    // Stale open document: fails locally before any mutation.
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        103,
+                    ));
+                    wb.on_chat_part(103, edit_part(103, &file));
+                    let stale_id = wb.chat_messages[2].parts[0].edit_id.unwrap();
+                    wb.docs[0].doc.apply_edit(
+                        crate::model::document::Position::new(0, 0),
+                        crate::model::document::Position::new(0, 0),
+                        "// changed\n",
+                    );
+                    let changed = wb.docs[0].doc.text();
+                    wb.apply_chat_edit(stale_id, cx);
+                    let stale = &wb.chat_messages[2].parts[0];
+                    assert_eq!(stale.edit_status, ChatEditStatus::Failed);
+                    assert!(stale
+                        .edit_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("stale")));
+                    assert_eq!(wb.docs[0].doc.text(), changed);
+                    assert_eq!(
+                        wb.status_message.as_deref(),
+                        Some("global status stays")
+                    );
+
+                    // Outside the workspace: rejected by containment check.
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        104,
+                    ));
+                    wb.on_chat_part(104, edit_part(104, &outside));
+                    let outside_id = wb.chat_messages[3].parts[0].edit_id.unwrap();
+                    wb.apply_chat_edit(outside_id, cx);
+                    let outside_card = &wb.chat_messages[3].parts[0];
+                    assert_eq!(outside_card.edit_status, ChatEditStatus::Failed);
+                    assert!(outside_card
+                        .edit_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("escapes workspace")));
+                    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside\n");
+                    assert_eq!(
+                        wb.status_message.as_deref(),
+                        Some("global status stays")
+                    );
+
+                    // Parked session: stored edit id still finds the card and
+                    // applies it after switching away.
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        105,
+                    ));
+                    let parked_edit = ExtChatPart {
+                        kind: "textEdit".to_string(),
+                        uri: Some(chat_file_uri(&file)),
+                        edits: vec![chat_ext_edit(&file, (0, 0), (0, 2), "fn ")],
+                        ..Default::default()
+                    };
+                    // Restore the document before capturing a fresh base.
+                    wb.docs[0].doc.undo();
+                    wb.on_chat_part(105, parked_edit);
+                    let parked_id = wb.chat_messages[4].parts[0].edit_id.unwrap();
+                    wb.chat_new_session();
+                    assert!(wb.chat_messages.is_empty());
+                    assert!(wb.chat_sessions.iter().any(|session| session
+                        .messages
+                        .iter()
+                        .any(|msg| msg.parts.iter().any(|part| part.edit_id
+                            == Some(parked_id)))));
+                    wb.apply_chat_edit(parked_id, cx);
+                    let parked = wb
+                        .chat_sessions
+                        .iter()
+                        .flat_map(|session| session.messages.iter())
+                        .flat_map(|msg| msg.parts.iter())
+                        .find(|part| part.edit_id == Some(parked_id))
+                        .unwrap();
+                    assert_eq!(parked.edit_status, ChatEditStatus::Applied);
+                    assert_eq!(wb.status_message.as_deref(), Some("global status stays"));
+
+                    // Closed document: fails stale and does not touch disk.
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        106,
+                    ));
+                    wb.docs[0].doc.undo();
+                    wb.on_chat_part(
+                        106,
+                        ExtChatPart {
+                            kind: "textEdit".to_string(),
+                            uri: Some(chat_file_uri(&file)),
+                            edits: vec![chat_ext_edit(&file, (0, 0), (0, 2), "pub ")],
+                            ..Default::default()
+                        },
+                    );
+                    let closed_id = wb.chat_messages.last().unwrap().parts[0]
+                        .edit_id
+                        .unwrap();
+                    wb.docs.clear();
+                    wb.active = None;
+                    wb.apply_chat_edit(closed_id, cx);
+                    let closed = &wb.chat_messages.last().unwrap().parts[0];
+                    assert_eq!(closed.edit_status, ChatEditStatus::Failed);
+                    assert!(closed
+                        .edit_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("no longer open")));
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {}\n");
+                });
+        });
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn chat_edit_done_only_changes_pending_cards() {
+        let cfg = temp_config("edit-done");
+        let path = PathBuf::from("/tmp/bucode-chat-edit-done/demo.rs");
+        let mut wb = Workbench::new_with_config(None, Some(cfg.clone()));
+        let part = || ExtChatPart {
+            kind: "textEdit".to_string(),
+            uri: Some(chat_file_uri(&path)),
+            edits: vec![chat_ext_edit(&path, (0, 0), (0, 0), "x")],
+            ..Default::default()
+        };
+        wb.chat_messages
+            .push(ChatMessage::assistant("acme.chat".to_string(), None, 7));
+        wb.on_chat_part(7, part());
+        wb.on_chat_part(7, part());
+        let ids: Vec<u64> = wb.chat_messages[0]
+            .parts
+            .iter()
+            .filter_map(|p| p.edit_id)
+            .collect();
+        assert_eq!(ids.len(), 2);
+        wb.chat_messages[0].parts[0].edit_status = ChatEditStatus::Applied;
+        wb.on_chat_done(7, true, None, true);
+        let find = |wb: &Workbench, id: u64| -> ChatEditStatus {
+            wb.chat_messages[0]
+                .parts
+                .iter()
+                .find(|p| p.edit_id == Some(id))
+                .unwrap()
+                .edit_status
+        };
+        assert_eq!(find(&wb, ids[0]), ChatEditStatus::Applied);
+        assert_eq!(find(&wb, ids[1]), ChatEditStatus::Cancelled);
+
+        wb.chat_messages
+            .push(ChatMessage::assistant("acme.chat".to_string(), None, 8));
+        wb.on_chat_part(8, part());
+        wb.on_chat_part(8, part());
+        let ids: Vec<u64> = wb.chat_messages[1]
+            .parts
+            .iter()
+            .filter_map(|p| p.edit_id)
+            .collect();
+        wb.chat_messages[1].parts[0].edit_status = ChatEditStatus::Rejected;
+        wb.on_chat_done(8, false, Some("backend error".to_string()), false);
+        let second = &wb.chat_messages[1].parts;
+        assert_eq!(
+            second
+                .iter()
+                .find(|p| p.edit_id == Some(ids[0]))
+                .unwrap()
+                .edit_status,
+            ChatEditStatus::Rejected
+        );
+        let failed = second
+            .iter()
+            .find(|p| p.edit_id == Some(ids[1]))
+            .unwrap();
+        assert_eq!(failed.edit_status, ChatEditStatus::Failed);
+        assert_eq!(failed.edit_error.as_deref(), Some("backend error"));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn chat_edit_card_renders_metadata_ids_and_actions() {
+        let cfg = temp_config("edit-render");
+        let root = cfg.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let file = root.join("demo.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let config = cfg.join("config");
+        let created = root.join("new.rs");
+
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(1100.0), px(760.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(Some(&root), Some(config.clone())))
+                })
+                .unwrap();
+            let w = h.id;
+            h.root()
+                .update(cx, |wb, _cx| {
+                    wb.load_file(&file);
+                    wb.chat_sidebar_visible = true;
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        91,
+                    ));
+                    wb.on_chat_part(
+                        91,
+                        ExtChatPart {
+                            kind: "workspaceEdit".to_string(),
+                            edits: vec![chat_ext_edit(&file, (0, 0), (0, 2), "pub ")],
+                            file_operations: vec![ExtFileOperation::Create {
+                                path: created.clone(),
+                                overwrite: false,
+                                ignore_if_exists: false,
+                            }],
+                            ..Default::default()
+                        },
+                    );
+                });
+            for _ in 0..3 {
+                cx.run_pending();
+                cx.draw(w);
+            }
+            assert!(cx.element_bounds(w, "chat-part-0-0").is_some());
+            assert!(cx.element_bounds(w, "chat-part-0-0-edit-status").is_some());
+            assert!(cx.element_bounds(w, "chat-part-0-0-edit-file-0").is_some());
+            assert!(cx.element_bounds(w, "chat-part-0-0-edit-op-0").is_some());
+            assert!(cx.element_bounds(w, "chat-part-0-0-edit-apply").is_some());
+            assert!(cx.element_bounds(w, "chat-part-0-0-edit-reject").is_some());
+            assert!(cx.element_bounds(w, "chat-part-0-0-edit-error").is_none());
+
+            h.root()
+                .update(cx, |wb, cx| {
+                    let id = wb.chat_messages[0].parts[0].edit_id.unwrap();
+                    wb.reject_chat_edit(id, cx);
+                });
+            for _ in 0..3 {
+                cx.run_pending();
+                cx.draw(w);
+            }
+            assert!(cx.element_bounds(w, "chat-part-0-0").is_some());
+            assert!(cx.element_bounds(w, "chat-part-0-0-edit-apply").is_none());
+            assert!(cx.element_bounds(w, "chat-part-0-0-edit-reject").is_none());
+        });
         let _ = std::fs::remove_dir_all(&cfg);
     }
 }

@@ -5960,6 +5960,44 @@ impl Workbench {
         }
     }
 
+    /// Apply a chat edit card payload. Base versions captured when the card
+    /// was received are verified first so a stale proposal cannot mutate an
+    /// open document, a file op, or disk. The caller keeps failures local to
+    /// the card instead of touching the global status message.
+    pub(super) fn apply_chat_edit_payload(
+        &mut self,
+        edits: &[ExtWorkspaceTextEdit],
+        file_operations: &[ExtFileOperation],
+        base_versions: &[(PathBuf, u64)],
+    ) -> Result<(), String> {
+        if edits.is_empty() && file_operations.is_empty() {
+            return Err("chat edit has no changes".to_string());
+        }
+        for (key, expected_version) in base_versions {
+            let open = self.docs.iter().find(|open| {
+                open.doc
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| canonical_path_key(path) == *key)
+            });
+            let Some(open) = open else {
+                return Err(format!(
+                    "edit is stale: {} is no longer open",
+                    key.display()
+                ));
+            };
+            if open.doc.version != *expected_version {
+                return Err(format!(
+                    "edit is stale: {} changed since it was proposed",
+                    key.display()
+                ));
+            }
+        }
+        self.apply_ext_workspace_edit(edits, file_operations)?;
+        self.workspace.reload();
+        Ok(())
+    }
+
     fn apply_ext_workspace_edit(
         &mut self,
         edits: &[ExtWorkspaceTextEdit],
@@ -6230,9 +6268,15 @@ impl Workbench {
                 ));
                 break;
             };
+            let undo_marker = self.docs[idx].doc.undo_revision_marker();
+            let selection_before = self.docs[idx].doc.selection;
             for (start, end, replacement) in plan.edits {
                 self.docs[idx].doc.apply_edit(start, end, &replacement);
             }
+            // One workspace/chat edit is one undo step per open document.
+            self.docs[idx]
+                .doc
+                .merge_undo_since(undo_marker, selection_before);
             self.docs[idx].clear_cursor_history();
             self.docs[idx].refresh_max_line_cols();
         }
@@ -11777,5 +11821,73 @@ mod tests {
 
         drop(wb);
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn chat_edit_payload_checks_base_versions_and_groups_undo_once() {
+        let base = std::env::temp_dir().join(format!(
+            "bucode-ext-chat-edit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = base.join("outside.txt");
+        std::fs::write(root.join("demo.txt"), "hello\n").unwrap();
+        std::fs::write(&outside, "outside\n").unwrap();
+        let cfg = base.join("config");
+        let root = root.canonicalize().unwrap();
+        let file = root.join("demo.txt");
+        let mut wb = Workbench::new_with_config(Some(&root), Some(cfg));
+        wb.load_file(&file);
+        let key = canonical_path_key(&file);
+        let version = wb.docs[0].doc.version;
+        let edit = ExtWorkspaceTextEdit {
+            path: file.clone(),
+            start: ExtPosition::new(0, 0),
+            end: ExtPosition::new(0, 5),
+            text: "HELLO".to_string(),
+        };
+
+        assert!(wb.apply_chat_edit_payload(&[], &[], &[]).is_err());
+        wb.apply_chat_edit_payload(&[edit.clone()], &[], &[(key.clone(), version)])
+            .unwrap();
+        assert_eq!(wb.docs[0].doc.text(), "HELLO\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello\n");
+        assert!(wb.docs[0].doc.undo());
+        assert_eq!(wb.docs[0].doc.text(), "hello\n");
+
+        let stale = wb
+            .apply_chat_edit_payload(
+                &[edit.clone()],
+                &[],
+                &[(key.clone(), version.wrapping_add(1))],
+            )
+            .unwrap_err();
+        assert!(stale.contains("stale"), "unexpected error: {stale}");
+        assert_eq!(wb.docs[0].doc.text(), "hello\n");
+
+        let outside_edit = ExtWorkspaceTextEdit {
+            path: outside.clone(),
+            start: ExtPosition::new(0, 0),
+            end: ExtPosition::new(0, 0),
+            text: "x".to_string(),
+        };
+        let escaped = wb
+            .apply_chat_edit_payload(&[outside_edit], &[], &[])
+            .unwrap_err();
+        assert!(
+            escaped.contains("escapes workspace"),
+            "unexpected error: {escaped}"
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside\n");
+
+        wb.docs.clear();
+        wb.active = None;
+        let closed = wb
+            .apply_chat_edit_payload(&[edit], &[], &[(key, version)])
+            .unwrap_err();
+        assert!(closed.contains("no longer open"), "unexpected error: {closed}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

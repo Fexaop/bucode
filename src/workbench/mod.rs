@@ -87,8 +87,8 @@ pub use debug::{
     ExceptionFilter, FunctionBreakpoint,
 };
 pub use chat::{
-    ChatContextItem, ChatFollowup, ChatMessage, ChatMode, ChatPart, ChatParticipantEntry,
-    ChatRole, ChatSession,
+    ChatContextItem, ChatEditStatus, ChatFollowup, ChatMessage, ChatMode, ChatPart,
+    ChatParticipantEntry, ChatRole, ChatSession,
 };
 pub use inline_chat::InlineChatState;
 use crate::services::watcher::{FileWatcher, WatchCallback, WatchEvent};
@@ -2951,6 +2951,9 @@ pub struct Workbench {
     pub chat_sessions: Vec<ChatSession>,
     pub chat_active_session_id: u64,
     pub chat_session_counter: u64,
+    /// Workbench-scoped id source for typed chat edit cards; survives chat
+    /// done/cancel and session switches so apply/reject never needs request ids.
+    pub chat_edit_counter: u64,
     pub chat_history_open: bool,
     pub chat_history_query: String,
     pub chat_mode: ChatMode,
@@ -3285,6 +3288,7 @@ impl Workbench {
             chat_sessions: Vec::new(),
             chat_active_session_id: 1,
             chat_session_counter: 1,
+            chat_edit_counter: 0,
             chat_history_open: false,
             chat_history_query: String::new(),
             chat_mode: ChatMode::Ask,

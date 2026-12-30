@@ -15,9 +15,10 @@ use crate::services::exthost::{
 };
 
 use super::chat::{
-    ChatFollowup, ChatPart, ChatParticipantEntry, MAX_CHAT_ERROR_BYTES, MAX_CHAT_FIELD_BYTES,
-    MAX_CHAT_FOLLOWUPS, MAX_CHAT_INPUT_BYTES, MAX_CHAT_PARTS, bound_chat_bytes,
-    push_bounded_chat_input, render_chat_part,
+    ChatEditStatus, ChatFollowup, ChatPart, ChatParticipantEntry, MAX_CHAT_ERROR_BYTES,
+    MAX_CHAT_FIELD_BYTES, MAX_CHAT_FOLLOWUPS, MAX_CHAT_INPUT_BYTES, MAX_CHAT_PARTS,
+    bound_chat_bytes, is_chat_edit_kind, push_bounded_chat_input, render_chat_part,
+    transition_pending_chat_edits, validated_chat_part,
 };
 use super::icons;
 use super::{
@@ -385,7 +386,22 @@ impl Workbench {
         if !(self.inline_chat.open && self.inline_chat.request_id == Some(request_id)) {
             return;
         }
-        let part = ChatPart::from(part);
+        let Some(mut part) = validated_chat_part(part) else {
+            return;
+        };
+        if is_chat_edit_kind(&part.kind) {
+            if self.inline_chat.parts.len() >= MAX_CHAT_PARTS {
+                return;
+            }
+            part.base_versions = self.capture_chat_edit_base_versions(
+                &part.edits,
+                &part.file_operations,
+            );
+            self.chat_edit_counter = self.chat_edit_counter.saturating_add(1);
+            part.edit_id = Some(self.chat_edit_counter);
+            part.edit_status = ChatEditStatus::Pending;
+            part.edit_error = None;
+        }
         match part.kind.as_str() {
             "markdown" => {
                 if let Some(last) = self
@@ -450,6 +466,11 @@ impl Workbench {
         self.inline_chat.request_id = None;
         if cancelled {
             self.inline_chat.cancelled = true;
+            transition_pending_chat_edits(
+                &mut self.inline_chat.parts,
+                ChatEditStatus::Cancelled,
+                None,
+            );
             let already_cancelled = self
                 .inline_chat
                 .parts
@@ -463,7 +484,13 @@ impl Workbench {
             self.inline_chat.followups.clear();
         } else if !ok {
             let error = error.unwrap_or_else(|| "Chat request failed".to_string());
-            self.inline_chat.error = Some(bound_chat_bytes(&error, MAX_CHAT_ERROR_BYTES));
+            let bounded = bound_chat_bytes(&error, MAX_CHAT_ERROR_BYTES);
+            transition_pending_chat_edits(
+                &mut self.inline_chat.parts,
+                ChatEditStatus::Failed,
+                Some(&bounded),
+            );
+            self.inline_chat.error = Some(bounded);
             self.inline_chat.cancelled = false;
             self.inline_chat.followups.clear();
         } else {
@@ -719,11 +746,13 @@ impl Workbench {
             || pending;
         if show_transcript {
             let mut transcript = div().class("inline-chat-transcript");
+            let workspace_root = self.workspace.root.as_deref();
             for (i, part) in self.inline_chat.parts.iter_mut().enumerate() {
                 transcript = transcript.child(render_chat_part(
                     format!("inline-chat-part-{i}"),
                     part,
                     "inline-chat-markdown",
+                    workspace_root,
                     cx,
                 ));
             }
@@ -953,5 +982,137 @@ mod tests {
         assert!(state.doc_path.is_none());
         assert!(state.parts.is_empty());
         assert!(state.attachments.is_empty());
+    }
+
+    fn inline_edit_part(path: &std::path::Path) -> ExtChatPart {
+        ExtChatPart {
+            kind: "textEdit".to_string(),
+            uri: Some(format!("file://{}", path.display())),
+            edits: vec![crate::services::exthost::ExtWorkspaceTextEdit {
+                path: path.to_path_buf(),
+                start: ExtPosition::new(0, 0),
+                end: ExtPosition::new(0, 2),
+                text: "pub ".to_string(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn inline_edit_done_and_errors_stay_local_to_inline_chat() {
+        let cfg = std::env::temp_dir().join(format!(
+            "bucode-inline-edit-local-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let path = PathBuf::from("/tmp/bucode-inline-edit-local/demo.rs");
+        let mut wb = Workbench::new_with_config(None, Some(cfg.clone()));
+        wb.inline_chat.open = true;
+        wb.inline_chat.request_id = Some(21);
+        wb.inline_chat.pending = true;
+        wb.status_message = Some("global status stays".to_string());
+        wb.on_inline_chat_part(21, inline_edit_part(&path));
+        assert_eq!(wb.inline_chat.parts.len(), 1);
+        assert!(wb.inline_chat.parts[0].edit_id.is_some());
+        assert_eq!(wb.status_message.as_deref(), Some("global status stays"));
+
+        wb.on_inline_chat_done(21, false, Some("inline backend error".to_string()), false);
+        assert!(wb.inline_chat.request_id.is_none());
+        assert_eq!(wb.inline_chat.parts[0].edit_status, ChatEditStatus::Failed);
+        assert_eq!(
+            wb.inline_chat.parts[0].edit_error.as_deref(),
+            Some("inline backend error")
+        );
+        assert_eq!(wb.status_message.as_deref(), Some("global status stays"));
+
+        // Cancel only transitions pending cards and leaves a prior decision.
+        wb.inline_chat.open = true;
+        wb.inline_chat.request_id = Some(22);
+        wb.inline_chat.pending = true;
+        wb.inline_chat.parts.clear();
+        wb.on_inline_chat_part(22, inline_edit_part(&path));
+        wb.on_inline_chat_part(22, inline_edit_part(&path));
+        assert_eq!(wb.inline_chat.parts.len(), 2);
+        wb.inline_chat.parts[0].edit_status = ChatEditStatus::Applied;
+        wb.on_inline_chat_done(22, true, None, true);
+        assert_eq!(wb.inline_chat.parts[0].edit_status, ChatEditStatus::Applied);
+        assert_eq!(
+            wb.inline_chat.parts[1].edit_status,
+            ChatEditStatus::Cancelled
+        );
+        assert_eq!(wb.status_message.as_deref(), Some("global status stays"));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn inline_edit_apply_reject_do_not_touch_global_status() {
+        let cfg = std::env::temp_dir().join(format!(
+            "bucode-inline-edit-apply-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cfg);
+        let root = cfg.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let file = root.join("demo.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let config = cfg.join("config");
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(900.0), px(650.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(Some(&root), Some(config.clone())))
+                })
+                .unwrap();
+            h.root()
+                .update(cx, |wb, cx| {
+                    wb.load_file(&file);
+                    wb.status_message = Some("global status stays".to_string());
+                    wb.inline_chat.open = true;
+                    wb.inline_chat.request_id = Some(31);
+                    wb.inline_chat.pending = true;
+                    wb.on_inline_chat_part(31, inline_edit_part(&file));
+                    let id = wb.inline_chat.parts[0].edit_id.unwrap();
+                    wb.apply_chat_edit(id, cx);
+                    assert_eq!(
+                        wb.inline_chat.parts[0].edit_status,
+                        ChatEditStatus::Applied
+                    );
+                    assert_eq!(wb.docs[0].doc.text(), "pub  main() {}\n");
+                    assert_eq!(
+                        wb.status_message.as_deref(),
+                        Some("global status stays")
+                    );
+
+                    wb.inline_chat.request_id = Some(32);
+                    wb.inline_chat.pending = true;
+                    wb.inline_chat.parts.clear();
+                    wb.on_inline_chat_part(32, inline_edit_part(&file));
+                    let reject_id = wb.inline_chat.parts[0].edit_id.unwrap();
+                    wb.reject_chat_edit(reject_id, cx);
+                    assert_eq!(
+                        wb.inline_chat.parts[0].edit_status,
+                        ChatEditStatus::Rejected
+                    );
+                    wb.on_inline_chat_done(32, true, None, false);
+                    assert_eq!(
+                        wb.inline_chat.parts[0].edit_status,
+                        ChatEditStatus::Rejected
+                    );
+                    assert_eq!(wb.docs[0].doc.text(), "pub  main() {}\n");
+                    assert_eq!(
+                        wb.status_message.as_deref(),
+                        Some("global status stays")
+                    );
+                });
+        });
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }
