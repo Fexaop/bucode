@@ -18,6 +18,9 @@ use super::{
 
 const PALETTE_ROWS: usize = 12;
 const MAX_FILE_ITEMS: usize = 200;
+/// The command palette lists every built-in command plus registered extension
+/// commands, so it needs headroom above the file/reference result cap.
+const MAX_COMMAND_ITEMS: usize = 2000;
 
 fn relative_path_cow<'a>(path: &'a Path, root: Option<&Path>) -> Cow<'a, str> {
     let rel = root
@@ -999,9 +1002,14 @@ impl Workbench {
         if !query.is_empty() {
             scored.sort_by(|a, b| b.0.cmp(&a.0));
         }
+        let limit = if mode == PaletteMode::Command {
+            MAX_COMMAND_ITEMS
+        } else {
+            MAX_FILE_ITEMS
+        };
         scored
             .into_iter()
-            .take(MAX_FILE_ITEMS)
+            .take(limit)
             .map(|(_, item)| item)
             .collect()
     }
