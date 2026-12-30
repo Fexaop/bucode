@@ -401,6 +401,7 @@ impl Workbench {
         self.keybinding_recording = None;
         self.active_webview = None;
         self.merge_editor = None;
+        self.dismiss_search_editor();
     }
 
     fn clear_other_global_views_for_merge(&mut self) {
@@ -410,6 +411,7 @@ impl Workbench {
         self.keybinding_recording = None;
         self.active_webview = None;
         self.diff_editor = None;
+        self.dismiss_search_editor();
     }
 
     /// Open a diff editor comparing two files. Returns false and sets a status

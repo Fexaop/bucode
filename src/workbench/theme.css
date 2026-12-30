@@ -8123,6 +8123,76 @@ html, body {
   font-size: 13px;
 }
 
+/* ---- search editor ----------------------------------------------------- */
+
+.search-editor-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  font-size: 12px;
+}
+
+.search-editor-toolbar {
+  flex: none;
+  min-height: 34px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  background: var(--bg-alt);
+  border-bottom: 1px solid var(--border);
+}
+
+.search-editor-title {
+  color: var(--fg-title);
+  font-weight: 600;
+  margin-right: auto;
+  white-space: nowrap;
+}
+
+.search-editor-form {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  padding: 6px 10px 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.search-editor-form .search-box {
+  margin: 0 0 4px 0;
+}
+
+.search-editor-form .search-options {
+  padding: 0 0 4px 0;
+}
+
+.search-editor-form .search-filter-row {
+  padding: 0;
+}
+
+.search-editor-results {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 0 8px 0;
+}
+
+.search-editor-empty {
+  padding: 12px 14px;
+  color: var(--fg-dim);
+}
+
+.search-editor-hit {
+  cursor: pointer;
+}
+
+.search-editor-hit:hover {
+  background: var(--hover);
+}
+
 /* ---- diff and merge editors -------------------------------------------- */
 
 .diff-page {

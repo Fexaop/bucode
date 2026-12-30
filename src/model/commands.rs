@@ -17,6 +17,7 @@ pub enum CommandGroup {
     Workspaces,
     Diff,
     Merge,
+    Search,
     Help,
 }
 
@@ -46,6 +47,7 @@ impl Command {
             CommandGroup::Workspaces => "Workspaces",
             CommandGroup::Diff => "Diff",
             CommandGroup::Merge => "Merge",
+            CommandGroup::Search => "Search",
             CommandGroup::Help => "Help",
         };
         format!("{cat}: {}", self.title)
@@ -1519,6 +1521,30 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "search.open_editor",
+        title: "Open Search Editor",
+        group: CommandGroup::Search,
+        keybinding: None,
+    },
+    Command {
+        id: "search.open_new_editor",
+        title: "Open New Search Editor",
+        group: CommandGroup::Search,
+        keybinding: None,
+    },
+    Command {
+        id: "search.refresh",
+        title: "Refresh Search Results",
+        group: CommandGroup::Search,
+        keybinding: None,
+    },
+    Command {
+        id: "search.clear",
+        title: "Clear Search Results",
+        group: CommandGroup::Search,
+        keybinding: None,
+    },
+    Command {
         id: "help.about",
         title: "About bucode",
         group: CommandGroup::Help,
@@ -1615,6 +1641,12 @@ pub fn canonical_command_id(id: &str) -> &str {
         "workbench.action.selectTheme" => "preferences.color_theme",
         "workbench.action.selectIconTheme" => "preferences.icon_theme",
         "workbench.action.showAboutDialog" => "help.about",
+
+        // Search editor
+        "search.action.openEditor" => "search.open_editor",
+        "search.action.openNewEditor" => "search.open_new_editor",
+        "search.action.refreshSearchResult" => "search.refresh",
+        "search.action.clearSearchResults" => "search.clear",
 
         // Terminal
         "workbench.action.terminal.toggleTerminal" => "terminal.toggle",

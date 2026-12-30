@@ -140,6 +140,7 @@ impl Workbench {
         self.active_webview = None;
         self.diff_editor = None;
         self.merge_editor = None;
+        self.dismiss_search_editor();
         self.focus = FocusArea::Settings;
         cx.notify();
     }

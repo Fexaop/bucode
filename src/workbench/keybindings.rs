@@ -71,6 +71,7 @@ impl Workbench {
         self.active_webview = None;
         self.diff_editor = None;
         self.merge_editor = None;
+        self.dismiss_search_editor();
         self.keybinding_recording = None;
         self.focus = FocusArea::Keybindings;
         cx.notify();

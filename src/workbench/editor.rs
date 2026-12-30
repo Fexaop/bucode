@@ -917,6 +917,7 @@ impl Workbench {
             FocusArea::Keybindings => self.keybindings_key(e, cx),
             FocusArea::Diff => self.diff_key(e, cx),
             FocusArea::Merge => self.merge_key(e, cx),
+            FocusArea::SearchEditor => self.search_editor_key(e, window, cx),
             FocusArea::ExtensionsSearch => self.extensions_search_key(e, window, cx),
             FocusArea::Editor => self.editor_key(e, window, cx),
             _ => {}
@@ -2328,6 +2329,7 @@ impl Workbench {
             || self.keybindings_open
             || self.diff_editor.is_some()
             || self.merge_editor.is_some()
+            || self.search_editor.is_some()
             || self.active_webview.is_some()
         {
             None
@@ -2354,6 +2356,7 @@ impl Workbench {
             && !self.keybindings_open
             && self.diff_editor.is_none()
             && self.merge_editor.is_none()
+            && self.search_editor.is_none()
             && self.active_webview.is_none()
         {
             let mut col = div().class("editor-col");
@@ -2394,6 +2397,14 @@ impl Workbench {
         }
         if self.merge_editor.is_some() {
             col = col.child(self.render_merge_editor(cx));
+            if self.panel_shown() {
+                col = col.child(self.render_panel_resizer(cx));
+                col = col.child(self.render_panel(window, cx));
+            }
+            return col;
+        }
+        if self.search_editor.is_some() {
+            col = col.child(self.render_search_editor(cx));
             if self.panel_shown() {
                 col = col.child(self.render_panel_resizer(cx));
                 col = col.child(self.render_panel(window, cx));
@@ -2953,6 +2964,7 @@ impl Workbench {
         let keybindings_open = self.keybindings_open;
         let diff_open = self.diff_editor.is_some();
         let merge_open = self.merge_editor.is_some();
+        let search_editor_open = self.search_editor.is_some();
         let webview_active = self.active_webview.is_some();
         let mut visual = 0usize;
         for i in 0..self.docs.len() {
@@ -2963,6 +2975,7 @@ impl Workbench {
                 && !keybindings_open
                 && !diff_open
                 && !merge_open
+                && !search_editor_open
                 && !webview_active
                 && self.active == Some(i);
             let name = self.doc_display_name(i);
@@ -3163,6 +3176,36 @@ impl Workbench {
                     ),
             );
         }
+        if search_editor_open {
+            scroll = scroll.child(
+                div()
+                    .id("tab-search-editor")
+                    .class("tab active")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.focus = FocusArea::SearchEditor;
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().class("tab-top"))
+                    .child(div().class("icon").child(icons::icon(icons::SEARCH)))
+                    .child(span().class("tab-name").child("Search"))
+                    .child(
+                        div()
+                            .id("tab-close-search-editor")
+                            .class("tab-close")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_search_editor(cx);
+                                }),
+                            )
+                            .child(icons::icon(icons::CLOSE)),
+                    ),
+            );
+        }
         let webviews: Vec<(String, String)> = self
             .ext_webviews
             .values()
@@ -3173,6 +3216,7 @@ impl Workbench {
                 && !keybindings_open
                 && !diff_open
                 && !merge_open
+                && !search_editor_open
                 && self.active_webview.as_deref() == Some(panel_id.as_str());
             let class = if active { "tab active" } else { "tab" };
             let pid_click = panel_id.clone();
@@ -3230,6 +3274,7 @@ impl Workbench {
             || keybindings_open
             || diff_open
             || merge_open
+            || search_editor_open
             || self.active_webview.is_some()
         {
             None

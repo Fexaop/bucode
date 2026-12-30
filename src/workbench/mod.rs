@@ -24,6 +24,7 @@ mod output;
 mod overlay;
 mod panel;
 mod problems;
+mod search_editor;
 mod settings;
 mod sidebar;
 mod statusbar;
@@ -41,6 +42,7 @@ use blenderui::prelude::*;
 
 pub use diff::{DiffEditorState, MergeEditorState};
 pub use keybindings::KeybindingRecording;
+pub use search_editor::{SearchEditorField, SearchEditorState};
 pub use notifications::{
     EXTENSION_NOTIFICATION_SOURCE, NotificationCenter, NotificationFilter, NotificationRecord,
     notifications_state_path,
@@ -146,6 +148,7 @@ pub enum FocusArea {
     Keybindings,
     Diff,
     Merge,
+    SearchEditor,
     ExtensionsSearch,
 }
 
@@ -485,6 +488,12 @@ enum AutosaveCommand {
 /// One lazy scheduler thread per workbench coalesces afterDelay autosave
 /// timers for all dirty documents instead of spawning a sleeping thread per
 /// edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchJobTarget {
+    Sidebar,
+    SearchEditor,
+}
+
 struct SearchJob {
     root: PathBuf,
     files: Arc<Vec<PathBuf>>,
@@ -493,6 +502,7 @@ struct SearchJob {
     options: crate::model::workspace::SearchOptions,
     token: u64,
     generation: u64,
+    target: SearchJobTarget,
 }
 
 struct SearchScheduler {
@@ -681,6 +691,7 @@ fn search_worker(
             continue;
         }
         let generation = job.generation;
+        let target = job.target;
         let (hits, error) = match result {
             Ok(hits) => (hits, None),
             Err(error) => (Vec::new(), Some(error)),
@@ -688,18 +699,40 @@ fn search_worker(
         let count = hits.len();
         let _ = ui.send(move |app| {
             weak.update(app, |wb, cx| {
-                if generation == wb.search_generation {
-                    wb.search_results = hits;
-                    wb.search_running = false;
-                    wb.search_searched = true;
-                    wb.search_error = error.clone();
-                    wb.status_message = Some(match &error {
-                        Some(error) => error.clone(),
-                        None => format!(
-                            "Search: {count} result{}",
-                            if count == 1 { "" } else { "s" }
-                        ),
-                    });
+                match target {
+                    SearchJobTarget::Sidebar => {
+                        if generation == wb.search_generation {
+                            wb.search_results = hits;
+                            wb.search_running = false;
+                            wb.search_searched = true;
+                            wb.search_error = error.clone();
+                            wb.status_message = Some(match &error {
+                                Some(error) => error.clone(),
+                                None => format!(
+                                    "Search: {count} result{}",
+                                    if count == 1 { "" } else { "s" }
+                                ),
+                            });
+                        }
+                    }
+                    SearchJobTarget::SearchEditor => {
+                        if generation == wb.search_editor_generation {
+                            if let Some(editor) = wb.search_editor.as_mut() {
+                                editor.results = hits;
+                                editor.running = false;
+                                editor.searched = true;
+                                editor.error = error.clone();
+                                editor.active_hit = None;
+                            }
+                            wb.status_message = Some(match &error {
+                                Some(error) => error.clone(),
+                                None => format!(
+                                    "Search: {count} result{}",
+                                    if count == 1 { "" } else { "s" }
+                                ),
+                            });
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -2742,6 +2775,10 @@ pub struct Workbench {
     search_replace_generation: u64,
     search_replace_token: Arc<std::sync::atomic::AtomicU64>,
     search_replace_scheduler: Option<ReplaceScheduler>,
+    pub search_editor: Option<SearchEditorState>,
+    search_editor_generation: u64,
+    search_editor_token: Arc<std::sync::atomic::AtomicU64>,
+    search_editor_scheduler: Option<SearchScheduler>,
 
     pub status_message: Option<String>,
     pub notifications: Vec<ExtToastNotification>,
@@ -3126,6 +3163,10 @@ impl Workbench {
             search_replace_generation: 0,
             search_replace_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             search_replace_scheduler: None,
+            search_editor: None,
+            search_editor_generation: 0,
+            search_editor_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            search_editor_scheduler: None,
             status_message: None,
             notifications: Vec::new(),
             notification_counter: 0,
@@ -3799,6 +3840,7 @@ impl Workbench {
                 self.keybinding_recording = None;
                 self.diff_editor = None;
                 self.merge_editor = None;
+                self.dismiss_search_editor();
                 self.note_split_active();
                 self.focus = FocusArea::Editor;
                 self.find.index = 0;
@@ -3816,6 +3858,7 @@ impl Workbench {
                 self.keybinding_recording = None;
                 self.diff_editor = None;
                 self.merge_editor = None;
+                self.dismiss_search_editor();
                 self.note_split_active();
                 self.focus = FocusArea::Editor;
                 self.find.index = 0;
@@ -3847,6 +3890,7 @@ impl Workbench {
         self.keybinding_recording = None;
         self.diff_editor = None;
         self.merge_editor = None;
+        self.dismiss_search_editor();
         self.note_split_active();
         self.focus = FocusArea::Editor;
         self.schedule_session_save();
@@ -3918,6 +3962,7 @@ impl Workbench {
         self.keybinding_recording = None;
         self.diff_editor = None;
         self.merge_editor = None;
+        self.dismiss_search_editor();
         self.active_webview = Some(panel_id.to_string());
         self.focus = FocusArea::Editor;
     }
@@ -4609,6 +4654,7 @@ impl Workbench {
             self.keybinding_recording = None;
             self.diff_editor = None;
             self.merge_editor = None;
+            self.dismiss_search_editor();
             self.note_split_active();
             self.focus = FocusArea::Editor;
             self.find.index = 0;
@@ -4756,6 +4802,7 @@ impl Workbench {
         self.keybinding_recording = None;
         self.diff_editor = None;
         self.merge_editor = None;
+        self.dismiss_search_editor();
         self.note_split_active();
         self.focus = FocusArea::Editor;
         self.find.index = 0;
@@ -5220,6 +5267,7 @@ impl Workbench {
         self.keybinding_recording = None;
         self.diff_editor = None;
         self.merge_editor = None;
+        self.dismiss_search_editor();
         self.reset_exthost_for_workspace();
         self.closed_editors.clear();
         self.navigation.clear();
@@ -6405,6 +6453,7 @@ impl Workbench {
         self.keybinding_recording = None;
         self.diff_editor = None;
         self.merge_editor = None;
+        self.dismiss_search_editor();
         self.focus = FocusArea::Editor;
         self.find.index = 0;
         self.workspace.reveal(&path);
@@ -6953,7 +7002,9 @@ impl Workbench {
             "file.duplicate" => self.prompt_active_file(InputPurpose::DuplicateActiveFile),
             "file.rename" => self.prompt_active_file(InputPurpose::RenameActiveFile),
             "file.close_editor" => {
-                if self.diff_editor.is_some() {
+                if self.search_editor.is_some() {
+                    self.close_search_editor(cx);
+                } else if self.diff_editor.is_some() {
                     self.close_diff_editor(cx);
                 } else if self.merge_editor.is_some() {
                     self.close_merge_editor(cx);
@@ -7527,6 +7578,10 @@ impl Workbench {
                 self.search_replace_open = true;
                 self.search_field = SearchField::Replace;
             }
+            "search.open_editor" => self.open_search_editor(cx),
+            "search.open_new_editor" => self.open_search_editor_new(cx),
+            "search.refresh" => self.refresh_search_editor(cx),
+            "search.clear" => self.clear_search_editor(cx),
             "view.extensions" => {
                 self.sidebar = SidebarView::Extensions;
                 self.sidebar_visible = true;
@@ -7892,6 +7947,7 @@ impl Workbench {
                         self.keybinding_recording = None;
                         self.diff_editor = None;
                         self.merge_editor = None;
+                        self.dismiss_search_editor();
                         self.reset_exthost_for_workspace();
                         self.closed_editors.clear();
                         self.navigation.clear();
@@ -9522,11 +9578,16 @@ impl Workbench {
             focus == FocusArea::Search && self.search_field == SearchField::Query;
         let replace_input_focus = (focus == FocusArea::Find && self.find.focus_replace)
             || (focus == FocusArea::Search && self.search_field == SearchField::Replace);
+        let search_editor_focus = focus == FocusArea::SearchEditor;
+        let search_editor_visible = self.search_editor.is_some();
+        let search_editor_input_focus = search_editor_focus && search_editor_visible;
         let debug_paused = in_debug_mode && self.debug.selected_is_paused();
         let active_editor = if self.settings_open {
             Some("workbench.editor.settings2")
         } else if self.keybindings_open {
             Some("workbench.editor.keybindings")
+        } else if self.search_editor.is_some() {
+            Some("workbench.editor.searchEditor")
         } else if self.active_webview.is_some() {
             Some("WebviewEditor")
         } else if self.active.is_some() {
@@ -9550,6 +9611,9 @@ impl Workbench {
             find_widget_visible: self.find.open,
             search_focus: focus == FocusArea::Search,
             search_input_focus,
+            search_editor_focus,
+            search_editor_visible,
+            search_editor_input_focus,
             replace_input_focus,
             explorer_focus: focus == FocusArea::Explorer,
             explorer_viewlet_visible,
@@ -9574,7 +9638,10 @@ impl Workbench {
             text_input_focus: input_focus
                 || matches!(
                     focus,
-                    FocusArea::Editor | FocusArea::Palette | FocusArea::Keybindings
+                    FocusArea::Editor
+                        | FocusArea::Palette
+                        | FocusArea::Keybindings
+                        | FocusArea::SearchEditor
                 ),
             quick_input_visible,
             quick_pick_visible,
@@ -11446,6 +11513,11 @@ impl Drop for Workbench {
         }
         if let Some(mut scheduler) = self.search_replace_scheduler.take() {
             self.search_replace_token
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            scheduler.shutdown();
+        }
+        if let Some(mut scheduler) = self.search_editor_scheduler.take() {
+            self.search_editor_token
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             scheduler.shutdown();
         }
