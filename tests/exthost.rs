@@ -14,10 +14,10 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use bucode::services::exthost::{
-    ActiveEditorSnapshot, CommandContribution, ExtChatEditorContext, ExtDebugBreakpoint,
-    ExtDebugSession, ExtEdit, ExtFileOperation, ExtHostEvent, ExtHostMessage, ExtPosition,
-    ExtRange, ExtSelection, ExtTextChange, ExtWorkspaceTextEdit, ExtensionHost,
-    ExtensionHostOptions, ExtensionInfo, ViewRemoteName,
+    ActiveEditorSnapshot, CommandContribution, ExtChatEditorContext, ExtChatPart,
+    ExtDebugBreakpoint, ExtDebugSession, ExtEdit, ExtFileOperation, ExtHostEvent,
+    ExtHostMessage, ExtPosition, ExtRange, ExtSelection, ExtTextChange, ExtWorkspaceTextEdit,
+    ExtensionHost, ExtensionHostOptions, ExtensionInfo, ViewRemoteName,
 };
 use serde_json::{Value, json};
 
@@ -9379,6 +9379,532 @@ exports.activate = function () {
         }
         other => unreachable!("unexpected: {other:?}"),
     }
+
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+const TYPED_CHAT_EDIT_SOURCE: &str = r#"
+const vscode = require('vscode');
+
+function fileUri(root, rel) {
+  return vscode.Uri.file(root + '/' + rel);
+}
+
+function historyResponseReport(turn) {
+  const response = turn && Array.isArray(turn.response) ? turn.response : [];
+  return response.map(function (part) {
+    if (part instanceof vscode.ChatResponseMarkdownPart) {
+      const value =
+        part.value && part.value.value !== undefined ? part.value.value : String(part.value);
+      return { kind: 'markdown', value: value };
+    }
+    if (part instanceof vscode.ChatResponseTextEditPart) {
+      return {
+        kind: 'textEdit',
+        uri:
+          part.uri && typeof part.uri.toString === 'function'
+            ? part.uri.toString()
+            : String(part.uri),
+        isDone: part.isDone === true,
+        hasWorkspaceEdit: part._workspaceEdit !== undefined,
+        edits: (part.edits || []).map(function (edit) {
+          return {
+            startLine: edit.range.start.line,
+            startCharacter: edit.range.start.character,
+            endLine: edit.range.end.line,
+            endCharacter: edit.range.end.character,
+            newText: edit.newText,
+          };
+        }),
+      };
+    }
+    if (part instanceof vscode.ChatResponseWorkspaceEditPart) {
+      const edit = part.edit;
+      const entries = edit && typeof edit.entries === 'function' ? edit.entries() : [];
+      const fileOps = edit && Array.isArray(edit._fileOps) ? edit._fileOps : [];
+      return {
+        kind: 'workspaceEdit',
+        hasEdit: Boolean(part.edit),
+        editsCount: (part.edits || []).length,
+        entries: entries.map(function (entry) {
+          return {
+            uri:
+              entry.uri && typeof entry.uri.toString === 'function'
+                ? entry.uri.toString()
+                : String(entry.uri),
+            startLine: entry.start.line,
+            startCharacter: entry.start.character,
+            endLine: entry.end.line,
+            endCharacter: entry.end.character,
+            text: entry.text,
+          };
+        }),
+        fileOps: fileOps.map(function (op) {
+          return {
+            kind: op.kind,
+            path: typeof op.path === 'string' ? op.path : null,
+            oldPath: typeof op.oldPath === 'string' ? op.oldPath : null,
+            newPath: typeof op.newPath === 'string' ? op.newPath : null,
+            overwrite: op.overwrite === true,
+            ignoreIfExists: op.ignoreIfExists === true,
+            recursive: op.recursive === true,
+            ignoreIfNotExists: op.ignoreIfNotExists === true,
+          };
+        }),
+      };
+    }
+    return {
+      kind: 'other',
+      name: part && part.constructor ? part.constructor.name : typeof part,
+    };
+  });
+}
+
+exports.activate = function () {
+  const participant = vscode.chat.createChatParticipant(
+    'acme.chat-edit.assistant',
+    async function (request, context, stream, token) {
+      const root = vscode.workspace.workspaceFolders[0].uri.fsPath;
+      if (request.prompt === 'stream') {
+        const libUri = fileUri(root, 'src/lib.rs');
+        stream.markdown('before');
+        stream.push(
+          new vscode.ChatResponseTextEditPart(libUri, [
+            new vscode.TextEdit(new vscode.Range(2, 4, 2, 9), 'hello'),
+          ])
+        );
+        stream.textEdit(libUri, true);
+        stream.push(new vscode.ChatResponseTextEditPart(libUri, true));
+
+        const workspaceEdit = new vscode.WorkspaceEdit();
+        workspaceEdit.replace(
+          fileUri(root, 'src/a.ts'),
+          new vscode.Range(1, 2, 1, 6),
+          'alpha'
+        );
+        workspaceEdit.replace(
+          fileUri(root, 'src/b.ts'),
+          new vscode.Range(4, 0, 4, 3),
+          'beta'
+        );
+        workspaceEdit.createFile(fileUri(root, 'src/new.ts'), {
+          overwrite: true,
+          ignoreIfExists: false,
+        });
+        workspaceEdit.deleteFile(fileUri(root, 'src/old.ts'), {
+          recursive: true,
+          ignoreIfNotExists: true,
+        });
+        workspaceEdit.renameFile(fileUri(root, 'src/a.ts'), fileUri(root, 'src/c.ts'), {
+          overwrite: false,
+          ignoreIfExists: true,
+        });
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(workspaceEdit));
+        stream.markdown('after');
+        return { metadata: { mode: 'stream' } };
+      }
+      if (request.prompt === 'history') {
+        const prior = context.history;
+        const report = {
+          historyLength: prior.length,
+          requestPrompt: prior[0] ? prior[0].prompt : null,
+          parts: historyResponseReport(prior[1]),
+        };
+        stream.markdown('HISTORY:' + JSON.stringify(report));
+        return { metadata: { mode: 'history', historyLength: report.historyLength } };
+      }
+      if (request.prompt === 'bounds') {
+        stream.markdown('start');
+
+        const tooManyEdits = [];
+        for (let i = 0; i < 65; i++) {
+          tooManyEdits.push(new vscode.TextEdit(new vscode.Range(i, 0, i, 1), 'e'));
+        }
+        stream.push(
+          new vscode.ChatResponseTextEditPart(fileUri(root, 'bounds/many.rs'), tooManyEdits)
+        );
+        stream.markdown('drop:too-many-edits');
+
+        const tooManyOps = new vscode.WorkspaceEdit();
+        tooManyOps.replace(fileUri(root, 'bounds/ops.rs'), new vscode.Range(0, 0, 0, 1), 'x');
+        for (let i = 0; i < 17; i++) {
+          tooManyOps.createFile(fileUri(root, 'bounds/op' + i + '.ts'));
+        }
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(tooManyOps));
+        stream.markdown('drop:too-many-file-ops');
+
+        const oversized = [
+          new vscode.TextEdit(new vscode.Range(0, 0, 0, 1), 'a'.repeat(33000)),
+          new vscode.TextEdit(new vscode.Range(1, 0, 1, 1), 'b'.repeat(33000)),
+        ];
+        stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'bounds/big.txt'), oversized));
+        stream.markdown('drop:oversized-text');
+
+        const untitled = vscode.Uri.parse('untitled:/scratch.txt');
+        stream.push(
+          new vscode.ChatResponseTextEditPart(untitled, [
+            new vscode.TextEdit(new vscode.Range(0, 0, 0, 1), 'x'),
+          ])
+        );
+        stream.markdown('drop:nonfile-textedit');
+
+        const badTarget = new vscode.WorkspaceEdit();
+        badTarget.replace(fileUri(root, 'bounds/valid.ts'), new vscode.Range(0, 0, 0, 1), 'ok');
+        badTarget.replace(
+          vscode.Uri.parse('http://example.com/remote.ts'),
+          new vscode.Range(0, 0, 0, 1),
+          'bad'
+        );
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(badTarget));
+        stream.markdown('drop:nonfile-workspace-target');
+
+        const badOp = new vscode.WorkspaceEdit();
+        badOp.replace(fileUri(root, 'bounds/valid2.ts'), new vscode.Range(0, 0, 0, 1), 'ok');
+        badOp.createFile(vscode.Uri.parse('untitled:/new.txt'));
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(badOp));
+        stream.markdown('drop:nonfile-file-op');
+
+        stream.push(
+          new vscode.ChatResponseTextEditPart(fileUri(root, 'bounds/reversed.ts'), [
+            {
+              range: { start: { line: 2, character: 4 }, end: { line: 1, character: 0 } },
+              newText: 'x',
+            },
+          ])
+        );
+        stream.markdown('drop:reversed-range');
+
+        stream.push(
+          new vscode.ChatResponseTextEditPart(fileUri(root, 'bounds/negative.ts'), [
+            {
+              range: { start: { line: 0, character: -1 }, end: { line: 0, character: 1 } },
+              newText: 'x',
+            },
+          ])
+        );
+        stream.markdown('drop:negative-range');
+
+        stream.markdown('end');
+        return { metadata: { mode: 'bounds' } };
+      }
+      return { metadata: { mode: 'unknown' } };
+    }
+  );
+  return { participant };
+};
+"#;
+
+fn write_typed_chat_edit_fixture(extensions_dir: &Path) {
+    write_extension(
+        extensions_dir,
+        "chat-edit-ext",
+        &json!({
+            "name": "chat-edit-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": [],
+            "contributes": {
+                "chatParticipants": [{
+                    "id": "acme.chat-edit.assistant",
+                    "name": "edit-assistant",
+                    "fullName": "Acme Edit Assistant",
+                    "description": "Typed chat edit fixture",
+                    "isDefault": true,
+                    "locations": ["panel"],
+                    "modes": ["ask"]
+                }]
+            }
+        }),
+        "extension.js",
+        TYPED_CHAT_EDIT_SOURCE,
+    );
+}
+
+fn chat_edit_uri(workspace: &Path, rel: &str) -> String {
+    format!("file://{}", workspace.join(rel).display())
+}
+
+fn send_and_collect_chat(
+    h: &mut HostHarness,
+    timeout: Duration,
+    request_id: i64,
+    prompt: &str,
+) -> (Vec<ExtChatPart>, Value) {
+    assert!(h.host.send_chat_request(
+        request_id,
+        "acme.chat-edit.assistant",
+        None,
+        prompt
+    ));
+    let mut parts = Vec::new();
+    loop {
+        let event = h
+            .wait_for(timeout, |e| match e {
+                ExtHostEvent::ChatPart { request_id: rid, .. } => *rid == request_id,
+                ExtHostEvent::ChatDone { request_id: rid, .. } => *rid == request_id,
+                _ => false,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing chat event for request {request_id}; buffered events: {:?}",
+                    h.events
+                )
+            });
+        match event {
+            ExtHostEvent::ChatPart { part, .. } => parts.push(part),
+            ExtHostEvent::ChatDone {
+                ok,
+                error,
+                cancelled,
+                metadata,
+                ..
+            } => {
+                assert!(ok, "chat request {request_id} failed: {error:?}");
+                assert_eq!(error, None);
+                assert!(!cancelled);
+                return (parts, metadata);
+            }
+            other => unreachable!("unexpected event: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn chat_participant_streams_typed_edit_parts_and_history() {
+    let root = temp_root("chat-edits");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    write_typed_chat_edit_fixture(&extensions_dir);
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+
+    let (parts, metadata) = send_and_collect_chat(&mut h, timeout, 1, "stream");
+    assert_eq!(metadata, json!({ "mode": "stream" }));
+    for part in &parts {
+        assert_ne!(
+            part.kind, "progress",
+            "typed edits must not synthesize progress placeholders: {parts:?}"
+        );
+    }
+    assert_eq!(parts.len(), 4, "unexpected chat parts: {parts:?}");
+
+    let lib_path = workspace.join("src/lib.rs");
+    let lib_uri = chat_edit_uri(&workspace, "src/lib.rs");
+    assert_eq!(parts[0].kind, "markdown");
+    assert_eq!(parts[0].text, "before");
+    assert_eq!(parts[1].kind, "textEdit");
+    assert_eq!(parts[1].uri.as_deref(), Some(lib_uri.as_str()));
+    assert!(!parts[1].is_done);
+    assert_eq!(
+        parts[1].edits,
+        vec![ExtWorkspaceTextEdit {
+            path: lib_path.clone(),
+            start: ExtPosition::new(2, 4),
+            end: ExtPosition::new(2, 9),
+            text: "hello".to_string(),
+        }]
+    );
+    assert!(parts[1].file_operations.is_empty());
+
+    assert_eq!(parts[2].kind, "workspaceEdit");
+    assert_eq!(parts[2].uri, None);
+    assert!(!parts[2].is_done);
+    assert_eq!(
+        parts[2].edits,
+        vec![
+            ExtWorkspaceTextEdit {
+                path: workspace.join("src/a.ts"),
+                start: ExtPosition::new(1, 2),
+                end: ExtPosition::new(1, 6),
+                text: "alpha".to_string(),
+            },
+            ExtWorkspaceTextEdit {
+                path: workspace.join("src/b.ts"),
+                start: ExtPosition::new(4, 0),
+                end: ExtPosition::new(4, 3),
+                text: "beta".to_string(),
+            },
+        ]
+    );
+    assert_eq!(
+        parts[2].file_operations,
+        vec![
+            ExtFileOperation::Create {
+                path: workspace.join("src/new.ts"),
+                overwrite: true,
+                ignore_if_exists: false,
+            },
+            ExtFileOperation::Delete {
+                path: workspace.join("src/old.ts"),
+                recursive: true,
+                ignore_if_not_exists: true,
+            },
+            ExtFileOperation::Rename {
+                old_path: workspace.join("src/a.ts"),
+                new_path: workspace.join("src/c.ts"),
+                overwrite: false,
+                ignore_if_exists: true,
+            },
+        ]
+    );
+    assert_eq!(parts[3].kind, "markdown");
+    assert_eq!(parts[3].text, "after");
+
+    // Follow-up sees the reconstructed typed parts in context.history.
+    let (history_parts, history_metadata) =
+        send_and_collect_chat(&mut h, timeout, 2, "history");
+    assert_eq!(
+        history_metadata,
+        json!({ "mode": "history", "historyLength": 2 })
+    );
+    assert_eq!(history_parts.len(), 1, "parts: {history_parts:?}");
+    assert_eq!(history_parts[0].kind, "markdown");
+    let report_text = history_parts[0]
+        .text
+        .strip_prefix("HISTORY:")
+        .unwrap_or_else(|| panic!("missing HISTORY report: {}", history_parts[0].text));
+    let report: Value = serde_json::from_str(report_text).expect("history report JSON");
+    let a_uri = chat_edit_uri(&workspace, "src/a.ts");
+    let b_uri = chat_edit_uri(&workspace, "src/b.ts");
+    assert_eq!(
+        report,
+        json!({
+            "historyLength": 2,
+            "requestPrompt": "stream",
+            "parts": [
+                { "kind": "markdown", "value": "before" },
+                {
+                    "kind": "textEdit",
+                    "uri": lib_uri,
+                    "isDone": false,
+                    "hasWorkspaceEdit": false,
+                    "edits": [{
+                        "startLine": 2,
+                        "startCharacter": 4,
+                        "endLine": 2,
+                        "endCharacter": 9,
+                        "newText": "hello"
+                    }]
+                },
+                {
+                    "kind": "workspaceEdit",
+                    "hasEdit": true,
+                    "editsCount": 2,
+                    "entries": [
+                        {
+                            "uri": a_uri,
+                            "startLine": 1,
+                            "startCharacter": 2,
+                            "endLine": 1,
+                            "endCharacter": 6,
+                            "text": "alpha"
+                        },
+                        {
+                            "uri": b_uri,
+                            "startLine": 4,
+                            "startCharacter": 0,
+                            "endLine": 4,
+                            "endCharacter": 3,
+                            "text": "beta"
+                        }
+                    ],
+                    "fileOps": [
+                        {
+                            "kind": "create",
+                            "path": workspace.join("src/new.ts").display().to_string(),
+                            "oldPath": null,
+                            "newPath": null,
+                            "overwrite": true,
+                            "ignoreIfExists": false,
+                            "recursive": false,
+                            "ignoreIfNotExists": false
+                        },
+                        {
+                            "kind": "delete",
+                            "path": workspace.join("src/old.ts").display().to_string(),
+                            "oldPath": null,
+                            "newPath": null,
+                            "overwrite": false,
+                            "ignoreIfExists": false,
+                            "recursive": true,
+                            "ignoreIfNotExists": true
+                        },
+                        {
+                            "kind": "rename",
+                            "path": null,
+                            "oldPath": workspace.join("src/a.ts").display().to_string(),
+                            "newPath": workspace.join("src/c.ts").display().to_string(),
+                            "overwrite": false,
+                            "ignoreIfExists": true,
+                            "recursive": false,
+                            "ignoreIfNotExists": false
+                        }
+                    ]
+                },
+                { "kind": "markdown", "value": "after" }
+            ]
+        })
+    );
+
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn chat_participant_drops_invalid_and_oversized_edit_parts() {
+    let root = temp_root("chat-edit-bounds");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    write_typed_chat_edit_fixture(&extensions_dir);
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+
+    let (parts, metadata) = send_and_collect_chat(&mut h, timeout, 1, "bounds");
+    assert_eq!(metadata, json!({ "mode": "bounds" }));
+    assert!(
+        parts.iter().all(|part| part.kind == "markdown"),
+        "invalid or oversized edits leaked a typed chat part: {parts:?}"
+    );
+    let texts: Vec<(&str, &str)> = parts
+        .iter()
+        .map(|part| (part.kind.as_str(), part.text.as_str()))
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            ("markdown", "start"),
+            ("markdown", "drop:too-many-edits"),
+            ("markdown", "drop:too-many-file-ops"),
+            ("markdown", "drop:oversized-text"),
+            ("markdown", "drop:nonfile-textedit"),
+            ("markdown", "drop:nonfile-workspace-target"),
+            ("markdown", "drop:nonfile-file-op"),
+            ("markdown", "drop:reversed-range"),
+            ("markdown", "drop:negative-range"),
+            ("markdown", "end"),
+        ],
+        "unexpected chat parts: {parts:?}"
+    );
 
     let code = h.shutdown_and_wait(timeout);
     assert_eq!(code, Some(0));
