@@ -9974,7 +9974,9 @@ fn debugger_prelaunch_local_task_problem_matcher_emits_diagnostics() {
 
     let dir = temp_dir("debug-prelaunch-matcher");
     let file = dir.join("main.rs");
+    let closed_file = dir.join("closed.rs");
     std::fs::write(&file, "fn line_1() {}\nfn line_2() {}\n").unwrap();
+    std::fs::write(&closed_file, "fn closed_1() {}\nfn closed_2() {}\n").unwrap();
     let cfg = temp_config("debug-prelaunch-matcher");
     std::fs::create_dir_all(cfg.join("User")).unwrap();
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -10009,11 +10011,12 @@ fn debugger_prelaunch_local_task_problem_matcher_emits_diagnostics() {
         "tasks": [{
             "label": "Compile",
             "type": "shell",
-            "command": "printf 'main.rs:2:3: error: local matcher problem\\n'",
+            "command": "printf 'main.rs:2:3: error: local matcher problem\\nclosed.rs:5:1: error: closed file problem\\n'",
             "options": { "cwd": "${workspaceFolder}" },
-            "problemMatcher": {
-                "owner": "local",
-                "source": "Local Matcher",
+            "problemMatcher": [{
+                "owner": "local-open",
+                "source": "Open Matcher",
+                "applyTo": "openDocuments",
                 "fileLocation": ["relative", "${workspaceFolder}"],
                 "pattern": {
                     "regexp": "^(.+):(\\d+):(\\d+): (error|warning): (.*)$",
@@ -10023,7 +10026,20 @@ fn debugger_prelaunch_local_task_problem_matcher_emits_diagnostics() {
                     "severity": 4,
                     "message": 5
                 }
-            }
+            }, {
+                "owner": "local-closed",
+                "source": "Closed Matcher",
+                "applyTo": "closedDocuments",
+                "fileLocation": ["relative", "${workspaceFolder}"],
+                "pattern": {
+                    "regexp": "^(.+):(\\d+):(\\d+): (error|warning): (.*)$",
+                    "file": 1,
+                    "line": 2,
+                    "column": 3,
+                    "severity": 4,
+                    "message": 5
+                }
+            }]
         }]
     });
     std::fs::write(
@@ -10063,10 +10079,15 @@ fn debugger_prelaunch_local_task_problem_matcher_emits_diagnostics() {
         let diag = &diags[0];
         assert_eq!(diag.message, "local matcher problem");
         assert_eq!(diag.severity_code(), 1);
-        assert_eq!(diag.source.as_deref(), Some("Local Matcher"));
+        assert_eq!(diag.source.as_deref(), Some("Open Matcher"));
         assert_eq!(diag.range.start.line, 1);
         assert_eq!(diag.range.start.character, 2);
-        assert_eq!(wb.workspace_diagnostic_counts(), (1, 0));
+        // applyTo filters diagnostics by editor open state.
+        let closed_diags = wb.diagnostics_for(&closed_file);
+        assert_eq!(closed_diags.len(), 1, "diagnostics: {closed_diags:?}");
+        assert_eq!(closed_diags[0].message, "closed file problem");
+        assert_eq!(closed_diags[0].source.as_deref(), Some("Closed Matcher"));
+        assert_eq!(wb.workspace_diagnostic_counts(), (2, 0));
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);

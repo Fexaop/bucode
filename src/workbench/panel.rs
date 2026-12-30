@@ -1,6 +1,7 @@
 //! Bottom panel: Problems (LSP diagnostics), Output (LSP/extension logs) and
 //! the integrated Terminal (PTY-backed, rendered from `TerminalModel`).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use blenderui::prelude::*;
 
 use crate::model::document::{Position, char_col_from_utf16};
 use crate::model::settings::TerminalProfile;
-use crate::model::task::{TaskProblem, TaskProblemMatcherSet};
+use crate::model::task::{ProblemApplyTo, TaskProblem, TaskProblemMatcherSet};
 use crate::model::terminal::{Cell, TermColor, TerminalModel};
 use crate::services::lsp::{Diagnostic, LspPosition, LspRange};
 use crate::services::pty::{TerminalCallback, TerminalEvent, TerminalSession, TerminalSpec};
@@ -1143,12 +1144,37 @@ impl Workbench {
     }
 
     fn apply_task_problems(&mut self, problems: Vec<TaskProblem>) {
+        if problems.is_empty() {
+            return;
+        }
+        let needs_open_state = problems
+            .iter()
+            .any(|problem| problem.apply_to != ProblemApplyTo::AllDocuments);
+        let open_docs: HashSet<PathBuf> = if needs_open_state {
+            self.docs
+                .iter()
+                .filter_map(|open| open.doc.path.as_deref())
+                .map(Self::diag_key)
+                .collect()
+        } else {
+            HashSet::new()
+        };
         for problem in problems {
+            let key = Self::diag_key(&problem.path);
+            let is_open = if needs_open_state {
+                open_docs.contains(&key)
+            } else {
+                false
+            };
+            match problem.apply_to {
+                ProblemApplyTo::OpenDocuments if !is_open => continue,
+                ProblemApplyTo::ClosedDocuments if is_open => continue,
+                _ => {}
+            }
             let end_line = problem.end_line.unwrap_or(problem.line);
             let end_column = problem
                 .end_column
                 .unwrap_or(problem.column.saturating_add(1));
-            let key = Self::diag_key(&problem.path);
             let diag = Diagnostic {
                 range: LspRange {
                     start: LspPosition {

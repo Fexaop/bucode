@@ -1,7 +1,7 @@
 //! Task problem matchers: contributed matcher definitions, line parsing,
 //! background begins/ends state and diagnostic extraction.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use fancy_regex::Regex;
@@ -10,6 +10,25 @@ use serde_json::Value;
 
 use super::settings::parse_jsonc;
 
+/// Which documents a problem matcher may attach diagnostics to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProblemApplyTo {
+    #[default]
+    AllDocuments,
+    OpenDocuments,
+    ClosedDocuments,
+}
+
+impl ProblemApplyTo {
+    pub fn from_str(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "opendocuments" => Self::OpenDocuments,
+            "closeddocuments" => Self::ClosedDocuments,
+            _ => Self::AllDocuments,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileLocationDef {
@@ -17,6 +36,12 @@ pub struct FileLocationDef {
     pub kind: String,
     #[serde(default)]
     pub base: Option<PathBuf>,
+    /// `search` kind include directories (defaults to the workspace root).
+    #[serde(default)]
+    pub include: Vec<PathBuf>,
+    /// `search` kind exact directories to skip.
+    #[serde(default)]
+    pub exclude: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -81,6 +106,9 @@ pub struct ProblemMatcherDef {
     pub background: Option<BackgroundDef>,
     #[serde(default)]
     pub severity: Option<String>,
+    /// `allDocuments` (default), `openDocuments` or `closedDocuments`.
+    #[serde(default)]
+    pub apply_to: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +123,7 @@ pub struct TaskProblem {
     pub source: String,
     pub code: Option<String>,
     pub owner: String,
+    pub apply_to: ProblemApplyTo,
 }
 
 struct CompiledPattern {
@@ -125,12 +154,78 @@ struct CompiledMatcher {
     source: String,
     file_kind: String,
     file_base: PathBuf,
+    search_include: Vec<PathBuf>,
+    search_exclude: Vec<PathBuf>,
+    search_cache: HashMap<String, Option<PathBuf>>,
+    apply_to: ProblemApplyTo,
     patterns: Vec<CompiledPattern>,
     background: Option<CompiledBackground>,
     active: bool,
     stage: usize,
     partial: PartialProblem,
     default_severity: u8,
+}
+
+/// `fileLocation: "search"` resolves an incomplete path by walking the
+/// configured include directories (VS Code's deep search) and matching files
+/// whose normalized path ends with the reported filename. The walk is bounded
+/// so a misconfigured matcher cannot stall the task output reader.
+const SEARCH_FILE_ENTRY_LIMIT: usize = 20_000;
+
+fn search_file_location(
+    filename: &str,
+    include: &[PathBuf],
+    exclude: &[PathBuf],
+) -> Option<PathBuf> {
+    let needle = filename.replace('\\', "/");
+    if needle.is_empty() {
+        return None;
+    }
+    let excluded = |dir: &Path| -> bool {
+        exclude.iter().any(|skip| {
+            let skip = skip.to_string_lossy().replace('\\', "/");
+            let dir = dir.to_string_lossy().replace('\\', "/");
+            dir == skip
+        })
+    };
+    let mut remaining = SEARCH_FILE_ENTRY_LIMIT;
+    for root in include {
+        if excluded(root) {
+            continue;
+        }
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut subdirs = Vec::new();
+            for entry in entries.flatten() {
+                if remaining == 0 {
+                    return None;
+                }
+                remaining -= 1;
+                let path = entry.path();
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    if !excluded(&path) {
+                        subdirs.push(path);
+                    }
+                } else if file_type.is_file() {
+                    let full = path.to_string_lossy().replace('\\', "/");
+                    if full.ends_with(&needle) {
+                        return Some(path);
+                    }
+                }
+            }
+            // Reverse so the natural ascending order is visited first with a
+            // stack; deterministic across filesystems when sorted.
+            subdirs.sort_by(|a, b| b.cmp(a));
+            stack.extend(subdirs);
+        }
+    }
+    None
 }
 
 fn severity_from_str(value: &str) -> Option<u8> {
@@ -581,10 +676,17 @@ fn builtin_problem_matcher(name: &str) -> Option<ProblemMatcherDef> {
         file_location: FileLocationDef {
             kind: kind.to_string(),
             base: base.map(PathBuf::from),
+            include: Vec::new(),
+            exclude: Vec::new(),
         },
         pattern: builtin_problem_patterns(pattern_name)?,
         background: None,
         severity: severity.map(str::to_string),
+        apply_to: if name == "gulp-tsc" {
+            "closedDocuments".to_string()
+        } else {
+            "allDocuments".to_string()
+        },
     })
 }
 
@@ -698,12 +800,17 @@ impl<'a> ProblemMatcherContext<'a> {
         if let Some(severity) = obj.get("severity").and_then(Value::as_str) {
             def.severity = Some(severity.to_string());
         }
+        if let Some(apply_to) = obj.get("applyTo").and_then(Value::as_str) {
+            def.apply_to = apply_to.to_string();
+        }
         if let Some(file_location) = obj.get("fileLocation") {
             def.file_location = parse_file_location(file_location);
         } else if def.file_location.kind.is_empty() {
             def.file_location = FileLocationDef {
                 kind: "relative".to_string(),
                 base: Some(PathBuf::from("${workspaceFolder}")),
+                include: Vec::new(),
+                exclude: Vec::new(),
             };
         }
         if let Some(pattern) = obj.get("pattern") {
@@ -756,13 +863,35 @@ impl<'a> ProblemMatcherContext<'a> {
     }
 }
 
+fn parse_search_args(value: Option<&Value>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let Some(obj) = value.and_then(Value::as_object) else {
+        return (Vec::new(), Vec::new());
+    };
+    let paths = |key: &str| -> Vec<PathBuf> {
+        task_string_list(obj.get(key))
+            .into_iter()
+            .filter(|item| !item.trim().is_empty())
+            .map(PathBuf::from)
+            .collect()
+    };
+    (paths("include"), paths("exclude"))
+}
+
 fn parse_file_location(value: &Value) -> FileLocationDef {
     match value {
         Value::String(kind) if !kind.trim().is_empty() => {
             let kind = kind.trim().to_ascii_lowercase();
-            let base = matches!(kind.as_str(), "relative" | "autodetect" | "search")
+            let base = matches!(kind.as_str(), "relative" | "autodetect")
                 .then(|| PathBuf::from("${workspaceFolder}"));
-            FileLocationDef { kind, base }
+            let include = (kind == "search")
+                .then(|| vec![PathBuf::from("${workspaceFolder}")])
+                .unwrap_or_default();
+            FileLocationDef {
+                kind,
+                base,
+                include,
+                exclude: Vec::new(),
+            }
         }
         Value::Array(items) => {
             let kind = items
@@ -771,16 +900,56 @@ fn parse_file_location(value: &Value) -> FileLocationDef {
                 .unwrap_or("relative")
                 .trim()
                 .to_ascii_lowercase();
+            if kind == "search" {
+                let (mut include, exclude) = parse_search_args(items.get(1));
+                if include.is_empty() {
+                    include.push(PathBuf::from("${workspaceFolder}"));
+                }
+                return FileLocationDef {
+                    kind,
+                    base: None,
+                    include,
+                    exclude,
+                };
+            }
             let base = items
                 .get(1)
                 .and_then(Value::as_str)
                 .filter(|base| !base.is_empty())
                 .map(PathBuf::from)
                 .or_else(|| {
-                    matches!(kind.as_str(), "relative" | "autodetect" | "search")
+                    matches!(kind.as_str(), "relative" | "autodetect")
                         .then(|| PathBuf::from("${workspaceFolder}"))
                 });
-            FileLocationDef { kind, base }
+            FileLocationDef {
+                kind,
+                base,
+                include: Vec::new(),
+                exclude: Vec::new(),
+            }
+        }
+        Value::Object(obj) => {
+            let kind = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("relative")
+                .trim()
+                .to_ascii_lowercase();
+            let base = obj
+                .get("base")
+                .and_then(Value::as_str)
+                .filter(|base| !base.is_empty())
+                .map(PathBuf::from);
+            let (mut include, exclude) = parse_search_args(Some(value));
+            if kind == "search" && include.is_empty() {
+                include.push(PathBuf::from("${workspaceFolder}"));
+            }
+            FileLocationDef {
+                kind,
+                base,
+                include,
+                exclude,
+            }
         }
         _ => FileLocationDef::default(),
     }
@@ -1603,6 +1772,26 @@ impl CompiledMatcher {
         } else {
             def.file_location.kind.to_ascii_lowercase()
         };
+        let mut search_include: Vec<PathBuf> = def
+            .file_location
+            .include
+            .iter()
+            .map(|path| expand_matcher_path(path, cwd, workspace_root))
+            .collect();
+        if kind == "search" && search_include.is_empty() {
+            search_include.push(
+                workspace_root
+                    .or(cwd)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from(".")),
+            );
+        }
+        let search_exclude: Vec<PathBuf> = def
+            .file_location
+            .exclude
+            .iter()
+            .map(|path| expand_matcher_path(path, cwd, workspace_root))
+            .collect();
         let default_severity = def
             .severity
             .as_deref()
@@ -1613,6 +1802,10 @@ impl CompiledMatcher {
             source,
             file_kind: kind,
             file_base: base,
+            search_include,
+            search_exclude,
+            search_cache: HashMap::new(),
+            apply_to: ProblemApplyTo::from_str(&def.apply_to),
             patterns,
             background,
             active,
@@ -1622,7 +1815,22 @@ impl CompiledMatcher {
         })
     }
 
-    fn resolve_path(&self, raw: &str) -> PathBuf {
+    fn resolve_path(&mut self, raw: &str) -> PathBuf {
+        if self.file_kind == "search" {
+            if let Some(cached) = self.search_cache.get(raw) {
+                return cached
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(raw));
+            }
+            let found =
+                search_file_location(raw, &self.search_include, &self.search_exclude);
+            if self.search_cache.len() >= 128 {
+                self.search_cache.clear();
+            }
+            self.search_cache
+                .insert(raw.to_string(), found.clone());
+            return found.unwrap_or_else(|| PathBuf::from(raw));
+        }
         let path = Path::new(raw);
         match self.file_kind.as_str() {
             "absolute" => path.to_path_buf(),
@@ -1655,6 +1863,7 @@ impl CompiledMatcher {
             source: self.source.clone(),
             code: partial.code,
             owner: self.owner.clone(),
+            apply_to: self.apply_to,
         })
     }
 
@@ -2666,6 +2875,117 @@ mod tests {
         let mac = parse_tasks_json_for_platform(text, TaskPlatform::MacOs).unwrap();
         let platform = mac.iter().find(|task| task.label == "Platform").unwrap();
         assert_eq!(platform.problem_matchers[0].owner, "go");
+    }
+
+    #[test]
+    fn problem_matcher_apply_to_and_search_file_location() {
+        let root = std::env::temp_dir().join(format!(
+            "bucode-task-search-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        std::fs::write(root.join("src/deep/found.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("vendor/found.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("vendor/only_vendor.rs"), "fn main() {}\n").unwrap();
+
+        let config = json!({
+            "version": "2.0.0",
+            "tasks": [{
+                "label": "Search",
+                "type": "shell",
+                "command": "check",
+                "problemMatcher": {
+                    "owner": "search-owner",
+                    "applyTo": "openDocuments",
+                    "fileLocation": ["search", {
+                        "include": ["${workspaceFolder}"],
+                        "exclude": ["${workspaceFolder}/vendor"]
+                    }],
+                    "pattern": {
+                        "regexp": "^([^:]+):(\\d+): (.*)$",
+                        "file": 1,
+                        "line": 2,
+                        "message": 3
+                    }
+                }
+            }]
+        });
+        let tasks = parse_tasks_json(&config.to_string()).unwrap();
+        let def = &tasks[0].problem_matchers[0];
+        assert_eq!(def.apply_to, "openDocuments");
+        assert_eq!(def.file_location.kind, "search");
+        assert_eq!(def.file_location.include.len(), 1);
+        assert_eq!(def.file_location.exclude.len(), 1);
+
+        let mut set = TaskProblemMatcherSet::new(
+            &tasks[0].problem_matchers,
+            None,
+            Some(&root),
+        );
+        let problems = set.feed_bytes(
+            b"deep/found.rs:3: first\nonly_vendor.rs:4: fallback\n",
+        );
+        assert_eq!(problems.len(), 2);
+        assert_eq!(problems[0].path, root.join("src/deep/found.rs"));
+        assert_eq!(problems[0].line, 2);
+        assert_eq!(problems[0].apply_to, ProblemApplyTo::OpenDocuments);
+        // Excluded directories are skipped, then resolution falls back to the
+        // reported filename unchanged (VS Code absolute fallback).
+        assert_eq!(problems[1].path, PathBuf::from("only_vendor.rs"));
+
+        // Built-in defaults mirror VS Code's catalog (`gulp-tsc` is the only
+        // built-in matcher limited to closed documents).
+        let gulp = builtin_problem_matcher("gulp-tsc").unwrap();
+        assert_eq!(gulp.apply_to, "closedDocuments");
+        let ms = builtin_problem_matcher("msCompile").unwrap();
+        assert_eq!(ms.apply_to, "allDocuments");
+
+        // Base matcher inheritance keeps applyTo unless explicitly overridden.
+        let inherited = ProblemMatcherContext {
+            declares: BTreeMap::new(),
+            global: Vec::new(),
+        }
+        .parse_matcher_object(
+            &json!({
+                "base": "$gulp-tsc",
+                "owner": "custom",
+                "fileLocation": "absolute",
+                "pattern": {
+                    "regexp": "^(.*):(\\d+): (.*)$",
+                    "file": 1,
+                    "line": 2,
+                    "message": 3
+                }
+            }),
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(inherited.apply_to, "closedDocuments");
+        let overridden = ProblemMatcherContext {
+            declares: BTreeMap::new(),
+            global: Vec::new(),
+        }
+        .parse_matcher_object(
+            &json!({
+                "base": "$gulp-tsc",
+                "applyTo": "allDocuments",
+                "fileLocation": "absolute",
+                "pattern": {
+                    "regexp": "^(.*):(\\d+): (.*)$",
+                    "file": 1,
+                    "line": 2,
+                    "message": 3
+                }
+            }),
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(overridden.apply_to, "allDocuments");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
 }
