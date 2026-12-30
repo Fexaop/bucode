@@ -61,6 +61,8 @@ pub enum TerminalMouseEvent {
 /// title or color queries fit comfortably; excess payload is discarded while
 /// terminators and following text are still processed.
 const MAX_OSC_PAYLOAD: usize = 1024;
+/// Upper bound on distinct OSC 8 hyperlink targets retained per terminal.
+const MAX_HYPERLINKS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FeedFilterState {
@@ -89,6 +91,8 @@ pub struct Cell {
     pub italic: bool,
     pub underline: bool,
     pub inverse: bool,
+    /// 0 = no hyperlink; otherwise 1-based index into `TerminalModel::links`.
+    pub link: u16,
 }
 
 impl Default for Cell {
@@ -101,6 +105,7 @@ impl Default for Cell {
             italic: false,
             underline: false,
             inverse: false,
+            link: 0,
         }
     }
 }
@@ -140,6 +145,9 @@ pub struct TerminalModel {
     mouse_sgr: bool,
     /// DECSET 1004 focus in/out reporting.
     focus_reporting: bool,
+    /// OSC 8 hyperlink targets, indexed by `Cell::link - 1`.
+    links: Vec<String>,
+    current_link: u16,
     parser: vte::Parser,
     filter_state: FeedFilterState,
     osc_payload_len: usize,
@@ -180,6 +188,8 @@ impl Clone for TerminalModel {
             mouse_move: self.mouse_move,
             mouse_sgr: self.mouse_sgr,
             focus_reporting: self.focus_reporting,
+            links: self.links.clone(),
+            current_link: self.current_link,
             parser: vte::Parser::new(),
             filter_state: FeedFilterState::Normal,
             osc_payload_len: 0,
@@ -208,6 +218,8 @@ impl std::fmt::Debug for TerminalModel {
             .field("mouse_move", &self.mouse_move)
             .field("mouse_sgr", &self.mouse_sgr)
             .field("focus_reporting", &self.focus_reporting)
+            .field("hyperlink_count", &self.links.len())
+            .field("current_link", &self.current_link)
             .finish_non_exhaustive()
     }
 }
@@ -237,6 +249,8 @@ impl TerminalModel {
             mouse_move: false,
             mouse_sgr: false,
             focus_reporting: false,
+            links: Vec::new(),
+            current_link: 0,
             parser: vte::Parser::new(),
             filter_state: FeedFilterState::Normal,
             osc_payload_len: 0,
@@ -286,6 +300,21 @@ impl TerminalModel {
 
     pub fn focus_reporting(&self) -> bool {
         self.focus_reporting
+    }
+
+    /// Resolve the OSC 8 hyperlink on an absolute (scrollback + screen) cell.
+    pub fn hyperlink_at(&self, row: usize, col: usize) -> Option<&str> {
+        let cell = if row < self.scrollback.len() {
+            self.scrollback.get(row)?.get(col)?
+        } else {
+            self.screen
+                .get(row.saturating_sub(self.scrollback.len()))?
+                .get(col)?
+        };
+        if cell.link == 0 {
+            return None;
+        }
+        self.links.get(cell.link as usize - 1).map(String::as_str)
     }
 
     /// Encode a terminal mouse event as xterm mouse-report bytes. Returns
@@ -581,8 +610,13 @@ impl TerminalModel {
     }
 
     /// Answer terminal queries (OSC 10/11/12 color queries) so interactive
-    /// shells such as fish do not stall waiting for a reply.
+    /// shells such as fish do not stall waiting for a reply. Also track OSC 8
+    /// hyperlink spans.
     fn finish_osc(&mut self, params: &[&[u8]]) {
+        if params.first().copied() == Some(b"8".as_slice()) {
+            self.handle_hyperlink_osc(params);
+            return;
+        }
         if params.len() < 2 || params[1] != b"?" {
             return;
         }
@@ -594,6 +628,37 @@ impl TerminalModel {
         };
         self.responses
             .extend_from_slice(format!("\x1b]{code};{color}\x1b\\").as_bytes());
+    }
+
+    fn handle_hyperlink_osc(&mut self, params: &[&[u8]]) {
+        if params.len() < 3 {
+            self.current_link = 0;
+            return;
+        }
+        let mut uri = Vec::new();
+        for (index, part) in params[2..].iter().enumerate() {
+            if index > 0 {
+                uri.push(b';');
+            }
+            uri.extend_from_slice(part);
+        }
+        if uri.is_empty() {
+            self.current_link = 0;
+            return;
+        }
+        let uri = String::from_utf8_lossy(&uri).into_owned();
+        if uri.len() > MAX_OSC_PAYLOAD {
+            self.current_link = 0;
+            return;
+        }
+        if let Some(index) = self.links.iter().position(|existing| *existing == uri) {
+            self.current_link = (index + 1) as u16;
+        } else if self.links.len() < MAX_HYPERLINKS {
+            self.links.push(uri);
+            self.current_link = self.links.len() as u16;
+        } else {
+            self.current_link = 0;
+        }
     }
 
     fn control(&mut self, b: u8) {
@@ -622,6 +687,7 @@ impl TerminalModel {
             italic: self.italic,
             underline: self.underline,
             inverse: self.inverse,
+            link: self.current_link,
         }
     }
 
@@ -1594,5 +1660,28 @@ mod tests {
         assert!(copy.focus_reporting());
         t.feed(b"\x1b[?1004l");
         assert!(!t.focus_reporting());
+    }
+
+    #[test]
+    fn osc8_links_track_cells_reuse_targets_and_clone() {
+        let mut t = TerminalModel::new(2, 40);
+        t.feed(b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ tail");
+        assert_eq!(t.hyperlink_at(0, 0), Some("https://example.com"));
+        assert_eq!(t.hyperlink_at(0, 3), Some("https://example.com"));
+        assert_eq!(t.hyperlink_at(0, 4), None);
+        assert_eq!(t.hyperlink_at(0, 6), None);
+        assert!(t.screen_text().starts_with("link tail"));
+        // Params are ignored, semicolons in the URI are preserved, and the
+        // same target reuses its stored id.
+        t.feed(b"\r\n\x1b]8;id=7;https://a.test/x;y?z\x1b\\xy\x1b]8;;\x1b\\");
+        assert_eq!(t.hyperlink_at(1, 0), Some("https://a.test/x;y?z"));
+        assert_eq!(t.hyperlink_at(1, 1), Some("https://a.test/x;y?z"));
+        assert_eq!(t.hyperlink_at(1, 2), None);
+        let copy = t.clone();
+        assert_eq!(copy.hyperlink_at(1, 1), Some("https://a.test/x;y?z"));
+        // Closing marker without params resets the active link.
+        t.feed(b"\x1b]8;;\x07plain");
+        assert_eq!(t.hyperlink_at(1, 2), None);
+        assert!(t.screen_text().contains("plain"));
     }
 }

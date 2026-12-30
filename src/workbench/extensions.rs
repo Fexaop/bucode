@@ -697,7 +697,7 @@ fn render_ext_empty_state(
     card
 }
 
-fn open_external_uri(uri: &str) -> Result<(), String> {
+pub(super) fn open_external_uri(uri: &str) -> Result<(), String> {
     let target = validate_external_uri(uri)?;
     let mut command = if cfg!(target_os = "macos") {
         let mut c = std::process::Command::new("open");
