@@ -2794,6 +2794,8 @@ pub struct Workbench {
     pub output_filter: String,
     pub output_level_filter: OutputLevelFilter,
     pub output_timestamps: bool,
+    pub output_word_wrap: bool,
+    pub output_scroll_locked: bool,
     pub output_channel_menu_open: bool,
     formatting_before_save: bool,
     highlight_requested: Option<(PathBuf, u64, Position)>,
@@ -3140,6 +3142,8 @@ impl Workbench {
             output_filter: String::new(),
             output_level_filter: OutputLevelFilter::All,
             output_timestamps: false,
+            output_word_wrap: false,
+            output_scroll_locked: false,
             output_channel_menu_open: false,
             formatting_before_save: false,
             highlight_requested: None,
@@ -8018,7 +8022,7 @@ impl Workbench {
                 self.ensure_cursor_visible();
             }
             InputPurpose::OutputFilter => {
-                self.output_filter = state.value.trim().to_string();
+                self.set_output_filter(state.value);
             }
             InputPurpose::ExtensionInput => {}
         }

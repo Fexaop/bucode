@@ -16,8 +16,8 @@ use crate::services::pty::{TerminalCallback, TerminalEvent, TerminalSession, Ter
 
 use super::icons;
 use super::{
-    ExtTerminal, FONT_SIZE, FocusArea, InputPurpose, PanelTab, TaskTerminal, TERM_FONT,
-    TERM_LINE_H, TerminalView, Workbench,
+    DEFAULT_OUTPUT_CHANNEL, ExtTerminal, FONT_SIZE, FocusArea, InputPurpose, PanelTab,
+    TaskTerminal, TERM_FONT, TERM_LINE_H, TerminalView, Workbench,
 };
 
 const PANEL_HEADER_H: f32 = 30.0;
@@ -2537,11 +2537,55 @@ impl Workbench {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.output_timestamps = !this.output_timestamps;
+                            this.toggle_output_timestamps();
                             cx.notify();
                         }),
                     )
                     .child(icons::icon(icons::HISTORY)),
+            );
+            let wrap_active = self.output_word_wrap;
+            header = header.child(
+                div()
+                    .id("panel-output-wrap")
+                    .class(if wrap_active {
+                        "panel-action active"
+                    } else {
+                        "panel-action"
+                    })
+                    .title("Toggle Word Wrap")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_output_word_wrap();
+                            cx.notify();
+                        }),
+                    )
+                    .child(icons::icon(icons::WORD_WRAP)),
+            );
+            let locked = self.output_scroll_locked;
+            header = header.child(
+                div()
+                    .id("panel-output-lock")
+                    .class(if locked {
+                        "panel-action active"
+                    } else {
+                        "panel-action"
+                    })
+                    .title(if locked {
+                        "Unlock Scrolling"
+                    } else {
+                        "Lock Scrolling"
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_output_scroll_lock();
+                            cx.notify();
+                        }),
+                    )
+                    .child(icons::icon(if locked { icons::LOCK } else { icons::UNLOCK })),
             );
             let level_label = self.output_level_filter.label();
             header = header.child(
@@ -2553,12 +2597,30 @@ impl Workbench {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.output_level_filter = this.output_level_filter.next();
+                            this.cycle_output_level_filter();
                             cx.notify();
                         }),
                     )
                     .child(level_label),
             );
+            if self.active_output_channel_name() != DEFAULT_OUTPUT_CHANNEL {
+                let active_name = self.active_output_channel_name().to_string();
+                header = header.child(
+                    div()
+                        .id("panel-output-remove")
+                        .class("panel-action")
+                        .title("Remove Output Channel")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.remove_output_channel(&active_name);
+                                cx.notify();
+                            }),
+                        )
+                        .child(icons::icon(icons::TRASH)),
+                );
+            }
             header = header.child(
                 div()
                     .id("panel-output-clear")
@@ -2884,11 +2946,16 @@ impl Workbench {
             };
             return body.child(div().class("panel-empty").child(message));
         }
+        let line_class = if self.output_word_wrap {
+            "output-line wrap"
+        } else {
+            "output-line"
+        };
         for (idx, line) in lines.into_iter().enumerate() {
             body = body.child(
                 div()
                     .id(format!("output-line-{idx}"))
-                    .class("output-line")
+                    .class(line_class)
                     .child(line),
             );
         }

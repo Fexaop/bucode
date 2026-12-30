@@ -3747,6 +3747,77 @@ fn output_channels_select_filter_timestamp_level_and_clear() {
         });
         cx.draw(w);
         assert!(cx.element_bounds(w, "output-line-0").is_some());
+
+        // Filter, level, timestamp, wrap and lock state is kept per channel.
+        h.update(cx, |wb, _, cx| {
+            wb.set_output_filter("fresh");
+            wb.toggle_output_word_wrap();
+            wb.toggle_output_scroll_lock();
+            wb.select_output_channel("WbOut");
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.output_filter, "two");
+            assert!(wb.output_timestamps);
+            assert!(!wb.output_word_wrap);
+            assert!(!wb.output_scroll_locked);
+            assert_eq!(wb.output_display_lines().len(), 1);
+        }
+        header_click(cx, "panel-output-wrap");
+        cx.draw(w);
+        assert!(wb(&h, cx).output_word_wrap);
+        assert!(cx.element_bounds(w, "panel-output-lock").is_some());
+        h.update(cx, |wb, _, cx| {
+            wb.select_output_channel("Ext Log");
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.output_filter, "fresh");
+            assert!(!wb.output_timestamps);
+            assert!(wb.output_word_wrap);
+            assert!(wb.output_scroll_locked);
+            assert_eq!(
+                wb.output_level_filter,
+                bucode::workbench::OutputLevelFilter::All
+            );
+        }
+        h.update(cx, |wb, _, cx| {
+            wb.select_output_channel("WbOut");
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).output_word_wrap);
+        assert!(!wb(&h, cx).output_scroll_locked);
+
+        // Removing the active extension channel falls back to the default
+        // channel; the default channel itself cannot be removed.
+        h.update(cx, |wb, _, cx| {
+            wb.select_output_channel("Ext Log");
+            cx.notify();
+        });
+        cx.draw(w);
+        header_click(cx, "panel-output-remove");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.active_output_channel_name(), "Extension Host");
+            let names: Vec<&str> = wb
+                .output_channels
+                .iter()
+                .map(|channel| channel.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["Extension Host", "WbOut"]);
+        }
+        h.update(cx, |wb, _, cx| {
+            assert!(!wb.remove_output_channel("Extension Host"));
+            assert!(wb.remove_output_channel("WbOut"));
+            assert_eq!(wb.output_channels.len(), 1);
+            cx.notify();
+        });
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);

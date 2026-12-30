@@ -2606,6 +2606,12 @@ html, body {
   overflow: hidden;
 }
 
+.output-line.wrap {
+  white-space: pre-wrap;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+
 .panel-output-channel {
   gap: 4px;
   max-width: 180px;

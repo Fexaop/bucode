@@ -20,8 +20,9 @@ const MAX_OUTPUT_RENDER_LINES: usize = 400;
 
 /// Severity threshold for the Output panel's level filter. Unknown lines are
 /// treated as `Info`, matching VS Code's log-level behavior.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutputLevelFilter {
+    #[default]
     All,
     Error,
     Warning,
@@ -97,6 +98,12 @@ pub struct OutputEntry {
 pub struct OutputChannel {
     pub name: String,
     pub entries: VecDeque<OutputEntry>,
+    /// Per-channel Output panel view state, preserved while switching channels.
+    pub filter: String,
+    pub level_filter: OutputLevelFilter,
+    pub timestamps: bool,
+    pub word_wrap: bool,
+    pub scroll_locked: bool,
     pending: String,
     pending_timestamp: u64,
 }
@@ -106,6 +113,11 @@ impl OutputChannel {
         Self {
             name: name.into(),
             entries: VecDeque::new(),
+            filter: String::new(),
+            level_filter: OutputLevelFilter::All,
+            timestamps: false,
+            word_wrap: false,
+            scroll_locked: false,
             pending: String::new(),
             pending_timestamp: 0,
         }
@@ -340,15 +352,95 @@ impl Workbench {
         }
     }
 
+    /// Persist the live Output panel controls into the active channel before
+    /// switching or mutating another channel.
+    pub(super) fn sync_active_output_state(&mut self) {
+        let active = self.active_output_channel_name().to_string();
+        if let Some(channel) = self
+            .output_channels
+            .iter_mut()
+            .find(|channel| channel.name == active)
+        {
+            channel.filter = self.output_filter.clone();
+            channel.level_filter = self.output_level_filter;
+            channel.timestamps = self.output_timestamps;
+            channel.word_wrap = self.output_word_wrap;
+            channel.scroll_locked = self.output_scroll_locked;
+        }
+    }
+
+    fn load_output_channel_state(&mut self, name: &str) {
+        if let Some(channel) = self.output_channels.iter().find(|channel| channel.name == name) {
+            self.output_filter = channel.filter.clone();
+            self.output_level_filter = channel.level_filter;
+            self.output_timestamps = channel.timestamps;
+            self.output_word_wrap = channel.word_wrap;
+            self.output_scroll_locked = channel.scroll_locked;
+        }
+    }
+
     pub fn select_output_channel(&mut self, name: &str) {
         let name = if name.trim().is_empty() {
             DEFAULT_OUTPUT_CHANNEL.to_string()
         } else {
             name.trim().to_string()
         };
+        self.sync_active_output_state();
         self.ensure_output_channel(&name);
         self.active_output_channel = name;
+        self.load_output_channel_state(&self.active_output_channel.clone());
         self.output_channel_menu_open = false;
+    }
+
+    pub fn set_output_filter(&mut self, value: impl Into<String>) {
+        self.output_filter = value.into().trim().to_string();
+        self.sync_active_output_state();
+    }
+
+    pub fn toggle_output_timestamps(&mut self) {
+        self.output_timestamps = !self.output_timestamps;
+        self.sync_active_output_state();
+    }
+
+    pub fn cycle_output_level_filter(&mut self) {
+        self.output_level_filter = self.output_level_filter.next();
+        self.sync_active_output_state();
+    }
+
+    pub fn toggle_output_word_wrap(&mut self) {
+        self.output_word_wrap = !self.output_word_wrap;
+        self.sync_active_output_state();
+    }
+
+    pub fn toggle_output_scroll_lock(&mut self) {
+        self.output_scroll_locked = !self.output_scroll_locked;
+        self.sync_active_output_state();
+    }
+
+    /// Remove a non-default channel (channel list management). The default
+    /// Extension Host channel stays available for internal logs.
+    pub fn remove_output_channel(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || name == DEFAULT_OUTPUT_CHANNEL {
+            return false;
+        }
+        let Some(pos) = self
+            .output_channels
+            .iter()
+            .position(|channel| channel.name == name)
+        else {
+            return false;
+        };
+        let was_active = self.active_output_channel_name() == name;
+        self.output_channels.remove(pos);
+        let prefix = format!("[{name}] ");
+        self.lsp_output.retain(|line| !line.starts_with(&prefix));
+        if was_active {
+            self.active_output_channel = DEFAULT_OUTPUT_CHANNEL.to_string();
+            self.load_output_channel_state(DEFAULT_OUTPUT_CHANNEL);
+            self.output_channel_menu_open = false;
+        }
+        true
     }
 
     pub fn clear_output_channel(&mut self, name: &str) {
