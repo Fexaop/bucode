@@ -222,6 +222,8 @@ impl OpenDoc {
             ext_folds_requested_version: None,
             semantic_tokens: None,
             semantic_tokens_requested_version: None,
+            semantic_tokens_result_id: None,
+            semantic_tokens_raw: None,
             semantic_tokens_by_line: HashMap::new(),
             inlay_hints: None,
             inlay_hints_requested_version: None,
@@ -256,6 +258,18 @@ impl OpenDoc {
         self.semantic_tokens_by_line = by_line;
     }
 
+    pub(super) fn set_lsp_semantic_tokens(
+        &mut self,
+        version: u64,
+        spans: Vec<SemanticTokenSpan>,
+        raw: Vec<u32>,
+        result_id: Option<String>,
+    ) {
+        self.set_semantic_tokens(version, spans);
+        self.semantic_tokens_raw = Some(raw);
+        self.semantic_tokens_result_id = result_id;
+    }
+
     /// Refresh the cached maximum display width after edits that do not go
     /// through the incremental typing/cursor path (formatting, completion,
     /// extension edits, deletes, workspace edits).
@@ -279,6 +293,8 @@ impl OpenDoc {
         self.ext_folds_requested_version = None;
         self.semantic_tokens = None;
         self.semantic_tokens_requested_version = None;
+        self.semantic_tokens_result_id = None;
+        self.semantic_tokens_raw = None;
         self.semantic_tokens_by_line.clear();
         self.inlay_hints = None;
         self.inlay_hints_requested_version = None;
@@ -288,6 +304,7 @@ impl OpenDoc {
         self.code_lenses_by_line.clear();
         self.doc_highlights.clear();
         self.doc_links.clear();
+        self.doc.clear_linked_editing();
         self.color_infos.clear();
         self.provider_fold_ranges.clear();
         self.provider_fold_ranges_version = None;
@@ -303,6 +320,8 @@ impl OpenDoc {
         }
         self.inlay_hints = Some((version, hints));
         self.inlay_hints_by_line = by_line;
+        // Inline hint widths participate in word-wrap boundaries.
+        self.wrap_key = None;
     }
 
     pub(super) fn set_code_lenses(&mut self, version: u64, lenses: Vec<CodeLensSpan>) {
@@ -846,6 +865,10 @@ pub struct OpenDoc {
     /// document version. Offsets are byte offsets within each logical line.
     pub semantic_tokens: Option<(u64, Vec<SemanticTokenSpan>)>,
     semantic_tokens_requested_version: Option<u64>,
+    /// Last direct-LSP semantic token result ID and flat encoded data, used
+    /// to request and apply `semanticTokens/full/delta` edits.
+    pub(super) semantic_tokens_result_id: Option<String>,
+    pub(super) semantic_tokens_raw: Option<Vec<u32>>,
     /// Per-line semantic token index built once when a response arrives so
     /// rendering never scans or clones the full span list per frame.
     semantic_tokens_by_line: HashMap<usize, Vec<SemanticTokenSpan>>,
@@ -967,9 +990,104 @@ pub enum PaletteMode {
     Symbols,
     References,
     CodeActions,
+    CallHierarchy,
+    TypeHierarchy,
     DebugConfigs,
     DebugInputPick,
     QuickPick,
+}
+
+impl PaletteMode {
+    pub(super) fn is_hierarchy(self) -> bool {
+        matches!(self, PaletteMode::CallHierarchy | PaletteMode::TypeHierarchy)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HierarchyKind {
+    Call,
+    Type,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HierarchyDirection {
+    Incoming,
+    Outgoing,
+    Supertypes,
+    Subtypes,
+}
+
+impl HierarchyDirection {
+    pub fn label(self) -> &'static str {
+        match self {
+            HierarchyDirection::Incoming => "incoming calls",
+            HierarchyDirection::Outgoing => "outgoing calls",
+            HierarchyDirection::Supertypes => "supertypes",
+            HierarchyDirection::Subtypes => "subtypes",
+        }
+    }
+
+    pub(super) fn palette_mode(self) -> PaletteMode {
+        match self {
+            HierarchyDirection::Incoming | HierarchyDirection::Outgoing => {
+                PaletteMode::CallHierarchy
+            }
+            HierarchyDirection::Supertypes | HierarchyDirection::Subtypes => {
+                PaletteMode::TypeHierarchy
+            }
+        }
+    }
+}
+
+impl HierarchyKind {
+    pub fn mode(self) -> PaletteMode {
+        match self {
+            HierarchyKind::Call => PaletteMode::CallHierarchy,
+            HierarchyKind::Type => PaletteMode::TypeHierarchy,
+        }
+    }
+
+    pub fn noun(self) -> &'static str {
+        match self {
+            HierarchyKind::Call => "call",
+            HierarchyKind::Type => "type",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HierarchyTrailEntry {
+    pub direction: HierarchyDirection,
+    pub lang: Language,
+    pub current: crate::services::lsp::HierarchyItem,
+    pub relations: Vec<crate::services::lsp::HierarchyRelation>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HierarchyState {
+    pub kind: HierarchyKind,
+    pub direction: HierarchyDirection,
+    pub lang: Language,
+    pub current: crate::services::lsp::HierarchyItem,
+    pub relations: Vec<crate::services::lsp::HierarchyRelation>,
+    pub trail: Vec<HierarchyTrailEntry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HierarchyStage {
+    Prepare,
+    Relations,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct HierarchyPending {
+    pub kind: HierarchyKind,
+    pub direction: HierarchyDirection,
+    pub lang: Language,
+    pub path: PathBuf,
+    pub version: u64,
+    pub generation: u64,
+    pub stage: HierarchyStage,
 }
 
 #[derive(Clone, Debug)]
@@ -989,6 +1107,7 @@ pub enum PalettePayload {
         line: usize,
         utf16_col: u32,
     },
+    Hierarchy(usize),
     ExtQuickPick(usize),
 }
 
@@ -1715,6 +1834,48 @@ pub struct CodeLensSpan {
     pub data: Option<serde_json::Value>,
 }
 
+/// Bit flags for standard LSP semantic token modifiers. Unknown modifier names
+/// advertised by a server legend are ignored rather than shifting known bits.
+pub const SEMANTIC_MODIFIER_DECLARATION: u16 = 1 << 0;
+pub const SEMANTIC_MODIFIER_DEFINITION: u16 = 1 << 1;
+pub const SEMANTIC_MODIFIER_READONLY: u16 = 1 << 2;
+pub const SEMANTIC_MODIFIER_STATIC: u16 = 1 << 3;
+pub const SEMANTIC_MODIFIER_DEPRECATED: u16 = 1 << 4;
+pub const SEMANTIC_MODIFIER_ABSTRACT: u16 = 1 << 5;
+pub const SEMANTIC_MODIFIER_ASYNC: u16 = 1 << 6;
+pub const SEMANTIC_MODIFIER_MODIFICATION: u16 = 1 << 7;
+pub const SEMANTIC_MODIFIER_DOCUMENTATION: u16 = 1 << 8;
+pub const SEMANTIC_MODIFIER_DEFAULT_LIBRARY: u16 = 1 << 9;
+
+pub(crate) const SEMANTIC_MODIFIER_CLASSES: [(u16, &str); 10] = [
+    (SEMANTIC_MODIFIER_DECLARATION, "tk-sem-declaration"),
+    (SEMANTIC_MODIFIER_DEFINITION, "tk-sem-definition"),
+    (SEMANTIC_MODIFIER_READONLY, "tk-sem-readonly"),
+    (SEMANTIC_MODIFIER_STATIC, "tk-sem-static"),
+    (SEMANTIC_MODIFIER_DEPRECATED, "tk-sem-deprecated"),
+    (SEMANTIC_MODIFIER_ABSTRACT, "tk-sem-abstract"),
+    (SEMANTIC_MODIFIER_ASYNC, "tk-sem-async"),
+    (SEMANTIC_MODIFIER_MODIFICATION, "tk-sem-modification"),
+    (SEMANTIC_MODIFIER_DOCUMENTATION, "tk-sem-documentation"),
+    (SEMANTIC_MODIFIER_DEFAULT_LIBRARY, "tk-sem-defaultLibrary"),
+];
+
+pub(crate) fn semantic_modifier_bit(name: &str) -> Option<u16> {
+    Some(match name {
+        "declaration" => SEMANTIC_MODIFIER_DECLARATION,
+        "definition" => SEMANTIC_MODIFIER_DEFINITION,
+        "readonly" => SEMANTIC_MODIFIER_READONLY,
+        "static" => SEMANTIC_MODIFIER_STATIC,
+        "deprecated" => SEMANTIC_MODIFIER_DEPRECATED,
+        "abstract" => SEMANTIC_MODIFIER_ABSTRACT,
+        "async" => SEMANTIC_MODIFIER_ASYNC,
+        "modification" => SEMANTIC_MODIFIER_MODIFICATION,
+        "documentation" => SEMANTIC_MODIFIER_DOCUMENTATION,
+        "defaultLibrary" => SEMANTIC_MODIFIER_DEFAULT_LIBRARY,
+        _ => return None,
+    })
+}
+
 /// One decoded semantic token applied over syntax highlighting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SemanticTokenSpan {
@@ -1722,6 +1883,7 @@ pub struct SemanticTokenSpan {
     pub start: usize,
     pub end: usize,
     pub kind: crate::model::syntax::TokenKind,
+    pub modifiers: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -1932,6 +2094,8 @@ pub struct TaskTerminal {
 
 #[derive(Clone, Debug)]
 pub struct CompletionState {
+    /// Monotonic popup generation used to discard stale resolve responses.
+    pub id: u64,
     pub items: Vec<CompletionItem>,
     /// Lowercased `filter_text` for each item, computed once when the list is
     /// built/merged so per-keystroke filtering does not allocate.
@@ -2330,6 +2494,10 @@ pub struct Workbench {
     hover_requested: Option<(PathBuf, Position)>,
     /// Set after typing to request completion once document sync has run.
     auto_completion_pending: bool,
+    /// Non-word trigger character that queued the pending auto completion.
+    auto_completion_trigger_char: Option<char>,
+    /// Monotonic completion popup id; stale resolve responses are discarded.
+    completion_generation: u64,
     /// Set when an incomplete completion list should be refreshed after the
     /// next document sync.
     completion_refresh_pending: bool,
@@ -2350,6 +2518,7 @@ pub struct Workbench {
     formatting_before_save: bool,
     highlight_requested: Option<(PathBuf, u64, Position)>,
     link_requested: Option<(PathBuf, u64)>,
+    linked_editing_requested: Option<(PathBuf, u64, Position)>,
     on_type_pending: Option<(PathBuf, u64, char)>,
     color_requested: Option<(PathBuf, u64)>,
     fold_ranges_requested: Option<(PathBuf, u64)>,
@@ -2364,6 +2533,9 @@ pub struct Workbench {
     /// Bounded cache of lazily read reference-line previews for the palette.
     line_preview_cache: HashMap<PathBuf, Vec<(usize, String)>>,
     pub code_actions: Vec<crate::services::lsp::CodeAction>,
+    pub hierarchy: Option<HierarchyState>,
+    hierarchy_generation: u64,
+    hierarchy_pending: Option<HierarchyPending>,
     rename_target: Option<(PathBuf, Language, crate::services::lsp::LspPosition)>,
     autosave_scheduler: Option<AutosaveScheduler>,
     autosave_seen: HashMap<PathBuf, u64>,
@@ -2662,6 +2834,8 @@ impl Workbench {
             hover_pending: None,
             hover_requested: None,
             auto_completion_pending: false,
+            auto_completion_trigger_char: None,
+            completion_generation: 0,
             completion_refresh_pending: false,
             workspace_symbol_generation: 0,
             workspace_symbol_pending: 0,
@@ -2679,6 +2853,7 @@ impl Workbench {
             formatting_before_save: false,
             highlight_requested: None,
             link_requested: None,
+            linked_editing_requested: None,
             on_type_pending: None,
             color_requested: None,
             fold_ranges_requested: None,
@@ -2691,6 +2866,9 @@ impl Workbench {
             references: Vec::new(),
             line_preview_cache: HashMap::new(),
             code_actions: Vec::new(),
+            hierarchy: None,
+            hierarchy_generation: 0,
+            hierarchy_pending: None,
             rename_target: None,
             autosave_scheduler: None,
             autosave_seen: HashMap::new(),
@@ -4716,6 +4894,7 @@ impl Workbench {
         self.references.clear();
         self.code_actions.clear();
         self.symbols.clear();
+        self.close_hierarchy();
         self.rename_target = None;
         self.schedule_session_save();
     }
@@ -6936,6 +7115,18 @@ impl Workbench {
             "editor.rename" => self.lsp_rename_symbol(cx),
             "editor.references" => self.lsp_find_references(cx),
             "editor.code_action" => self.lsp_code_actions(cx),
+            "editor.showCallHierarchy" | "editor.showIncomingCalls" => {
+                self.lsp_show_call_hierarchy(HierarchyDirection::Incoming, cx)
+            }
+            "editor.showOutgoingCalls" => {
+                self.lsp_show_call_hierarchy(HierarchyDirection::Outgoing, cx)
+            }
+            "editor.showTypeHierarchy" | "editor.showSupertypes" => {
+                self.lsp_show_type_hierarchy(HierarchyDirection::Supertypes, cx)
+            }
+            "editor.showSubtypes" => {
+                self.lsp_show_type_hierarchy(HierarchyDirection::Subtypes, cx)
+            }
             "editor.toggle_fold" => self.toggle_fold_at_cursor(),
             "editor.fold_all" => self.fold_all(),
             "editor.unfold_all" => self.unfold_all(),
@@ -7610,12 +7801,40 @@ impl Workbench {
         if self.docs[idx].wrap_key == Some(key) && self.docs[idx].wrap.is_some() {
             return;
         }
-        let layout = crate::model::viewmap::WrapLayout::build(
-            &self.docs[idx].doc,
-            cols,
-            &self.docs[idx].fold_ranges,
-            &self.docs[idx].folds,
-        );
+        let has_inlays = word_wrap
+            && !self.docs[idx].inlay_hints_by_line.is_empty()
+            && self.docs[idx]
+                .inlay_hints
+                .as_ref()
+                .is_some_and(|(hint_version, _)| *hint_version == version);
+        let layout = if has_inlays {
+            let mut widths: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+            for (line, hints) in &self.docs[idx].inlay_hints_by_line {
+                let mut entries: Vec<(usize, usize)> = hints
+                    .iter()
+                    .map(|hint| (hint.col, editor::inlay_width(hint)))
+                    .collect();
+                if entries.is_empty() {
+                    continue;
+                }
+                entries.sort_unstable_by_key(|entry| entry.0);
+                widths.insert(*line, entries);
+            }
+            crate::model::viewmap::WrapLayout::build_with_inlay_widths(
+                &self.docs[idx].doc,
+                cols,
+                &self.docs[idx].fold_ranges,
+                &self.docs[idx].folds,
+                &widths,
+            )
+        } else {
+            crate::model::viewmap::WrapLayout::build(
+                &self.docs[idx].doc,
+                cols,
+                &self.docs[idx].fold_ranges,
+                &self.docs[idx].folds,
+            )
+        };
         self.docs[idx].wrap = Some(layout);
         self.docs[idx].wrap_key = Some(key);
     }
@@ -7625,6 +7844,7 @@ impl Workbench {
     pub(super) fn reset_extension_folds(&mut self) {
         self.highlight_requested = None;
         self.link_requested = None;
+        self.linked_editing_requested = None;
         self.color_requested = None;
         self.fold_ranges_requested = None;
         for open in &mut self.docs {
@@ -7632,6 +7852,8 @@ impl Workbench {
             open.ext_folds_requested_version = None;
             open.semantic_tokens = None;
             open.semantic_tokens_requested_version = None;
+            open.semantic_tokens_result_id = None;
+            open.semantic_tokens_raw = None;
             open.semantic_tokens_by_line.clear();
             open.inlay_hints = None;
             open.inlay_hints_requested_version = None;
@@ -7641,6 +7863,7 @@ impl Workbench {
             open.code_lenses_by_line.clear();
             open.doc_highlights.clear();
             open.doc_links.clear();
+            open.doc.clear_linked_editing();
             open.color_infos.clear();
             open.provider_fold_ranges.clear();
             open.provider_fold_ranges_version = None;

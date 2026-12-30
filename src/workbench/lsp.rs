@@ -24,12 +24,16 @@ use crate::model::viewmap::WrapLayout;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspLocation, LspPosition,
     LspRange, LspRefreshKind, LspRequestTag, MAX_COMPLETION_ITEMS, ResourceOperationKind, ServerSpec,
-    SignatureHelpData, TextEdit, WorkspaceEdit, command_available, parse_code_action,
-    parse_code_actions,
-    parse_color_informations, parse_color_presentations, parse_completion_list,
+    SignatureHelpData, TextEdit, WorkspaceEdit, command_available, completion_item_to_resolve_value,
+    parse_code_action, parse_code_actions,
+    parse_call_hierarchy_incoming, parse_call_hierarchy_items, parse_call_hierarchy_outgoing,
+    parse_color_informations, parse_color_presentations, parse_completion_item,
+    parse_completion_list,
     parse_document_highlights, parse_document_links, parse_folding_ranges,
-    parse_hover, parse_locations, parse_selection_ranges, parse_signature_help, parse_symbols,
-    parse_text_edits, parse_workspace_edit, uri_from_path,
+    parse_hover, parse_linked_editing_ranges, parse_locations, parse_selection_ranges,
+    parse_signature_help, parse_symbols,
+    parse_text_edits, parse_type_hierarchy_items, parse_type_hierarchy_subtypes,
+    parse_type_hierarchy_supertypes, parse_workspace_edit, uri_from_path, HierarchyItem,
 };
 
 use super::extensions::{
@@ -38,9 +42,11 @@ use super::extensions::{
     rebase_path_through_effects, resolve_workspace_edit_path,
 };
 use super::{
-    CodeLensSpan, CompletionState, ExtLanguagePending, HoverState, InlayHintSpan, LINE_H,
-    SelectionChainState, SelectionDirection, SelectionPendingState, SemanticTokenSpan,
-    SignatureHelpState, TEXT_PAD, Workbench,
+    CodeLensSpan, CompletionState, ExtLanguagePending, HierarchyDirection, HierarchyKind,
+    HierarchyPending, HierarchyStage, HierarchyState, HierarchyTrailEntry, HoverState,
+    InlayHintSpan, LINE_H, SelectionChainState, SelectionDirection, SelectionPendingState,
+    SemanticTokenSpan, SignatureHelpState, TEXT_PAD, Workbench,
+    semantic_modifier_bit,
 };
 
 const MAX_COMPLETION_ROWS: usize = 12;
@@ -292,6 +298,35 @@ fn completion_prefix_query(line: &str, prefix_start: usize, cursor: usize) -> Op
 
 fn auto_completion_trigger_char(c: char) -> bool {
     is_word_char(c) || c == '.'
+}
+
+/// Char count after newline normalization matching `TextDocument::apply_edit`.
+fn normalized_char_len(text: &str) -> usize {
+    let mut count = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            chars.next();
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Half-open range overlap used to drop conflicting completion
+/// `additionalTextEdits`. Point ranges only conflict with another point at
+/// the same offset or when strictly inside the other range.
+fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    if a_start == a_end && b_start == b_end {
+        return a_start == b_start;
+    }
+    if a_start == a_end {
+        return a_start > b_start && a_start < b_end;
+    }
+    if b_start == b_end {
+        return b_start > a_start && b_start < a_end;
+    }
+    a_start < b_end && b_start < a_end
 }
 
 fn completion_response_is_stale(
@@ -899,6 +934,13 @@ impl Workbench {
             self.link_requested = None;
         }
         if self
+            .linked_editing_requested
+            .as_ref()
+            .is_some_and(|(p, _, _)| *p == key)
+        {
+            self.linked_editing_requested = None;
+        }
+        if self
             .on_type_pending
             .as_ref()
             .is_some_and(|(p, _, _)| Self::diag_key(p) == key)
@@ -961,6 +1003,7 @@ impl Workbench {
         {
             open.doc_highlights.clear();
             open.doc_links.clear();
+            open.doc.clear_linked_editing();
             open.color_infos.clear();
             open.provider_fold_ranges.clear();
             open.provider_fold_ranges_version = None;
@@ -1103,10 +1146,28 @@ impl Workbench {
         }
         self.demand_lsp_lang(lang);
         self.ensure_lsp_services(cx);
-        let sent = self.send_completion_request(idx, path, lang, pos, version, true);
+        let trigger_character = self.auto_completion_trigger_char.take();
+        let trigger_kind = if refresh_pending {
+            3
+        } else if trigger_character.is_some() {
+            2
+        } else {
+            1
+        };
+        let sent = self.send_completion_request(
+            idx,
+            path,
+            lang,
+            pos,
+            version,
+            true,
+            trigger_kind,
+            trigger_character,
+        );
         if !sent && self.lsp_spawning.contains(&lang) {
             self.auto_completion_pending |= auto_pending;
             self.completion_refresh_pending |= refresh_pending;
+            self.auto_completion_trigger_char = trigger_character;
         }
     }
 
@@ -1122,6 +1183,7 @@ impl Workbench {
         self.diagnostic_counts_cache.set(None);
         self.completion = None;
         self.auto_completion_pending = false;
+        self.auto_completion_trigger_char = None;
         self.completion_refresh_pending = false;
         self.hover = None;
         self.hover_pending = None;
@@ -1135,6 +1197,7 @@ impl Workbench {
         self.signature_help_pending_trigger = None;
         self.highlight_requested = None;
         self.link_requested = None;
+        self.linked_editing_requested = None;
         self.on_type_pending = None;
         self.color_requested = None;
         self.fold_ranges_requested = None;
@@ -1146,6 +1209,7 @@ impl Workbench {
         for open in &mut self.docs {
             open.doc_highlights.clear();
             open.doc_links.clear();
+            open.doc.clear_linked_editing();
             open.color_infos.clear();
             open.provider_fold_ranges.clear();
             open.provider_fold_ranges_version = None;
@@ -1153,6 +1217,7 @@ impl Workbench {
         self.references.clear();
         self.line_preview_cache.clear();
         self.code_actions.clear();
+        self.close_hierarchy();
         self.rename_target = None;
         clear_lsp_thread_state(self.lsp_demand_key());
     }
@@ -1221,6 +1286,69 @@ impl Workbench {
             }
         }
 
+        // Linked editing ranges: single collapsed cursor, cursor + version
+        // keyed. Once active, edits inside the reference range keep the
+        // existing linked state instead of re-requesting.
+        let linked_cursor_ok = !self.docs[idx].has_multi_cursor()
+            && self.docs[idx].doc.selected_range().is_none();
+        if !linked_cursor_ok {
+            self.linked_editing_requested = None;
+            if self.docs[idx].doc.linked_editing_active() {
+                self.docs[idx].doc.clear_linked_editing();
+            }
+        } else if self.docs[idx].doc.linked_editing_active()
+            && self.docs[idx].doc.linked_editing_reference_contains(cursor)
+        {
+            // Mirrored edits update every range atomically in the model.
+        } else {
+            if self.docs[idx].doc.linked_editing_active() {
+                self.docs[idx].doc.clear_linked_editing();
+            }
+            let can_request = if let Some(client) = self.lsp_clients.get(&lang) {
+                client.capabilities().linked_editing
+            } else {
+                self.exthost_ready && self.exthost.is_some()
+            };
+            let requested_same = self
+                .linked_editing_requested
+                .as_ref()
+                .is_some_and(|(p, v, c)| *p == key && *v == version && *c == cursor);
+            if can_request && !requested_same {
+                let line_text = self.docs[idx].doc.line(cursor.line).into_owned();
+                let character = utf16_col(&line_text, cursor.col);
+                let tag = LspRequestTag::LinkedEditingRange {
+                    path: path.clone(),
+                    version,
+                    pos: cursor,
+                };
+                let sent = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+                    client.request(
+                        "textDocument/linkedEditingRange",
+                        json!({
+                            "textDocument": { "uri": uri_from_path(&path) },
+                            "position": { "line": cursor.line, "character": character },
+                        }),
+                        tag,
+                    );
+                    true
+                } else {
+                    self.send_ext_language_request(
+                        "linkedEditingRange",
+                        &path,
+                        language_id,
+                        cursor.line as u32,
+                        character,
+                        None,
+                        json!({}),
+                        tag,
+                    )
+                };
+                if sent {
+                    self.linked_editing_requested = Some((key.clone(), version, cursor));
+                }
+            }
+        }
+
         // Document links: document-scoped, version keyed.
         if !self
             .link_requested
@@ -1285,7 +1413,7 @@ impl Workbench {
             }
         }
 
-        // Semantic tokens: full document request, version keyed. Direct LSP
+        // Semantic tokens: full or delta request, version keyed. Direct LSP
         // tokens share the same overlay cache as extension-provider tokens.
         if let Some(client) = self.lsp_clients.get(&lang).cloned() {
             let caps = client.capabilities();
@@ -1297,14 +1425,36 @@ impl Workbench {
                     .as_ref()
                     .is_some_and(|(p, v)| *p == key && *v == version)
             {
-                client.request(
-                    "textDocument/semanticTokens/full",
-                    json!({ "textDocument": { "uri": uri_from_path(&path) } }),
-                    LspRequestTag::SemanticTokens {
-                        path: path.clone(),
-                        version,
-                    },
-                );
+                let previous_result_id = if caps.semantic_tokens.delta
+                    && self.docs[idx].semantic_tokens_raw.is_some()
+                {
+                    self.docs[idx].semantic_tokens_result_id.clone()
+                } else {
+                    None
+                };
+                if let Some(previous_result_id) = previous_result_id {
+                    client.request(
+                        "textDocument/semanticTokens/full/delta",
+                        json!({
+                            "textDocument": { "uri": uri_from_path(&path) },
+                            "previousResultId": previous_result_id,
+                        }),
+                        LspRequestTag::SemanticTokensDelta {
+                            path: path.clone(),
+                            version,
+                            previous_result_id,
+                        },
+                    );
+                } else {
+                    client.request(
+                        "textDocument/semanticTokens/full",
+                        json!({ "textDocument": { "uri": uri_from_path(&path) } }),
+                        LspRequestTag::SemanticTokens {
+                            path: path.clone(),
+                            version,
+                        },
+                    );
+                }
                 self.lsp_semantic_tokens_requested = Some((key.clone(), version));
             }
         }
@@ -1637,6 +1787,7 @@ impl Workbench {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_completion_request(
         &mut self,
         idx: usize,
@@ -1645,7 +1796,13 @@ impl Workbench {
         pos: Position,
         version: u64,
         auto: bool,
+        trigger_kind: u32,
+        trigger_character: Option<char>,
     ) -> bool {
+        // Requests can be issued from key handlers before the next render's
+        // sync pass. Flush pending didChange notifications first so the server
+        // never answers completion from a stale document version.
+        self.lsp_sync_changes();
         let Some(open) = self.docs.get(idx) else {
             return false;
         };
@@ -1654,12 +1811,18 @@ impl Workbench {
         }
         let line_text = open.doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
+        let trigger_text = trigger_character.map(|c| c.to_string());
         let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            let mut context = json!({ "triggerKind": trigger_kind });
+            if let Some(ch) = &trigger_text {
+                context["triggerCharacter"] = json!(ch);
+            }
             client.request(
                 "textDocument/completion",
                 json!({
                     "textDocument": { "uri": uri_from_path(&path) },
                     "position": { "line": pos.line, "character": character },
+                    "context": context,
                 }),
                 LspRequestTag::Completion {
                     path: path.clone(),
@@ -1672,10 +1835,22 @@ impl Workbench {
         } else {
             false
         };
-        let sent_ext = self.request_ext_language(
+        // Extension providers use VS Code's CompletionTriggerKind enum:
+        // Invoke = 0, TriggerCharacter = 1, TriggerForIncompleteCompletions = 2.
+        let ext_trigger_kind = match trigger_kind {
+            2 => 1,
+            3 => 2,
+            _ => 0,
+        };
+        let mut ext_context = json!({ "triggerKind": ext_trigger_kind });
+        if let Some(ch) = &trigger_text {
+            ext_context["triggerCharacter"] = json!(ch);
+        }
+        let sent_ext = self.request_ext_language_with_context(
             "completion",
             &path,
             Some(pos),
+            ext_context,
             ExtLanguagePending::Completion {
                 path: path.clone(),
                 pos,
@@ -1694,7 +1869,7 @@ impl Workbench {
         let version = self.docs[idx].doc.version;
         self.dismiss_auto_completion();
         self.completion = None;
-        let sent = self.send_completion_request(idx, path, lang, pos, version, false);
+        let sent = self.send_completion_request(idx, path, lang, pos, version, false, 1, None);
         if !sent {
             self.status_message = Some(format!("No language server for {}", lang.name()));
         }
@@ -1923,7 +2098,33 @@ impl Workbench {
             self.completion = None;
         }
         self.auto_completion_pending = false;
+        self.auto_completion_trigger_char = None;
         self.completion_refresh_pending = false;
+    }
+
+    /// Whether typing `c` in `lang` should queue auto completion. Word
+    /// characters always trigger; other characters use the direct LSP
+    /// server's advertised trigger list, falling back to `.` when the server
+    /// is not connected or has no trigger list (extension providers).
+    fn lang_triggers_completion_char(&self, lang: Language, c: char) -> bool {
+        if is_word_char(c) {
+            return true;
+        }
+        let trigger = c.to_string();
+        if let Some(client) = self.lsp_clients.get(&lang) {
+            let (enabled, trigger_characters) = client.with_completion_capability(|capability| {
+                (capability.enabled, capability.trigger_characters.clone())
+            });
+            if !enabled {
+                return false;
+            }
+            if !trigger_characters.is_empty() {
+                return trigger_characters
+                    .iter()
+                    .any(|candidate| candidate == &trigger || candidate.ends_with(&trigger));
+            }
+        }
+        auto_completion_trigger_char(c)
     }
 
     pub(super) fn lsp_after_editor_edit(
@@ -1963,16 +2164,17 @@ impl Workbench {
             self.demand_lsp_lang(lang);
             self.ensure_lsp_services(cx);
         }
-        if typed == Some('.') {
-            self.dismiss_auto_completion();
-            if no_extra {
-                self.auto_completion_pending = true;
-            }
-            return;
-        }
         if let Some(c) = typed {
-            if !auto_completion_trigger_char(c) {
+            if !self.lang_triggers_completion_char(lang, c) {
                 self.dismiss_auto_completion();
+                return;
+            }
+            if !is_word_char(c) {
+                self.dismiss_auto_completion();
+                if no_extra {
+                    self.auto_completion_trigger_char = Some(c);
+                    self.auto_completion_pending = true;
+                }
                 return;
             }
         }
@@ -1991,7 +2193,7 @@ impl Workbench {
             let query = completion_prefix_query(&line_text, prefix_start, cursor.col);
             let Some(query) = query else {
                 self.dismiss_auto_completion();
-                if no_extra && matches!(typed, Some(c) if auto_completion_trigger_char(c)) {
+                if no_extra && matches!(typed, Some(c) if is_word_char(c)) {
                     self.auto_completion_pending = true;
                 }
                 return;
@@ -2007,11 +2209,12 @@ impl Workbench {
                 refresh = state.is_incomplete || stale;
             }
             self.auto_completion_pending = false;
+            self.auto_completion_trigger_char = None;
             self.completion_refresh_pending = refresh;
             return;
         }
         self.dismiss_auto_completion();
-        if no_extra && matches!(typed, Some(c) if auto_completion_trigger_char(c)) {
+        if no_extra && matches!(typed, Some(c) if is_word_char(c)) {
             self.auto_completion_pending = true;
         }
     }
@@ -2831,6 +3034,382 @@ impl Workbench {
         }
     }
 
+    pub(super) fn close_hierarchy(&mut self) {
+        self.hierarchy = None;
+        self.hierarchy_pending = None;
+        self.hierarchy_generation = self.hierarchy_generation.wrapping_add(1);
+    }
+
+    pub(super) fn lsp_show_call_hierarchy(
+        &mut self,
+        direction: HierarchyDirection,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp_show_hierarchy(HierarchyKind::Call, direction, cx);
+    }
+
+    pub(super) fn lsp_show_type_hierarchy(
+        &mut self,
+        direction: HierarchyDirection,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp_show_hierarchy(HierarchyKind::Type, direction, cx);
+    }
+
+    fn lsp_show_hierarchy(
+        &mut self,
+        kind: HierarchyKind,
+        direction: HierarchyDirection,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.hierarchy.as_ref() {
+            if state.kind == kind {
+                if state.direction == direction {
+                    let mode = kind.mode();
+                    self.open_palette(mode);
+                    cx.notify();
+                    return;
+                }
+                let item = state.current.clone();
+                let lang = state.lang;
+                self.request_hierarchy_relations(kind, direction, lang, item, cx);
+                return;
+            }
+        }
+        self.prepare_hierarchy_at_cursor(kind, direction, cx);
+    }
+
+    fn prepare_hierarchy_at_cursor(
+        &mut self,
+        kind: HierarchyKind,
+        direction: HierarchyDirection,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_lsp_for_active(cx);
+        if self.reject_no_lsp_target() {
+            return;
+        }
+        let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
+            return;
+        };
+        let version = self.docs[idx].doc.version;
+        let lsp_pos = Self::resolved_lsp_position(&self.docs[idx], pos);
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            return;
+        };
+        let supported = match kind {
+            HierarchyKind::Call => client.capabilities().call_hierarchy,
+            HierarchyKind::Type => client.capabilities().type_hierarchy,
+        };
+        if !supported {
+            self.status_message = Some(format!(
+                "Language server does not support {} hierarchy",
+                kind.noun()
+            ));
+            return;
+        }
+        self.close_hierarchy();
+        let generation = self.hierarchy_generation;
+        self.hierarchy_pending = Some(HierarchyPending {
+            kind,
+            direction,
+            lang,
+            path: path.clone(),
+            version,
+            generation,
+            stage: HierarchyStage::Prepare,
+        });
+        let (method, tag) = match kind {
+            HierarchyKind::Call => (
+                "textDocument/prepareCallHierarchy",
+                LspRequestTag::PrepareCallHierarchy {
+                    path: path.clone(),
+                    version,
+                    generation,
+                },
+            ),
+            HierarchyKind::Type => (
+                "textDocument/prepareTypeHierarchy",
+                LspRequestTag::PrepareTypeHierarchy {
+                    path: path.clone(),
+                    version,
+                    generation,
+                },
+            ),
+        };
+        client.request(
+            method,
+            json!({
+                "textDocument": { "uri": uri_from_path(&path) },
+                "position": { "line": lsp_pos.line, "character": lsp_pos.character },
+            }),
+            tag,
+        );
+        self.status_message = Some(format!("Preparing {} hierarchy...", kind.noun()));
+        cx.notify();
+    }
+
+    fn request_hierarchy_relations(
+        &mut self,
+        kind: HierarchyKind,
+        direction: HierarchyDirection,
+        lang: Language,
+        item: HierarchyItem,
+        cx: &mut Context<Self>,
+    ) {
+        self.hierarchy_generation = self.hierarchy_generation.wrapping_add(1);
+        let generation = self.hierarchy_generation;
+        if let Some(state) = self.hierarchy.as_mut() {
+            state.kind = kind;
+            state.direction = direction;
+            state.lang = lang;
+            state.current = item.clone();
+            state.relations.clear();
+        }
+        self.send_hierarchy_relations(kind, direction, lang, &item, generation, cx);
+    }
+
+    fn send_hierarchy_relations(
+        &mut self,
+        kind: HierarchyKind,
+        direction: HierarchyDirection,
+        lang: Language,
+        item: &HierarchyItem,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.hierarchy_pending = None;
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            return;
+        };
+        let (method, tag) = match direction {
+            HierarchyDirection::Incoming => (
+                "callHierarchy/incomingCalls",
+                LspRequestTag::CallHierarchyIncoming { generation },
+            ),
+            HierarchyDirection::Outgoing => (
+                "callHierarchy/outgoingCalls",
+                LspRequestTag::CallHierarchyOutgoing { generation },
+            ),
+            HierarchyDirection::Supertypes => (
+                "typeHierarchy/supertypes",
+                LspRequestTag::TypeHierarchySupertypes { generation },
+            ),
+            HierarchyDirection::Subtypes => (
+                "typeHierarchy/subtypes",
+                LspRequestTag::TypeHierarchySubtypes { generation },
+            ),
+        };
+        self.hierarchy_pending = Some(HierarchyPending {
+            kind,
+            direction,
+            lang,
+            path: item.path.clone().unwrap_or_default(),
+            version: 0,
+            generation,
+            stage: HierarchyStage::Relations,
+        });
+        client.request(method, json!({ "item": item.raw }), tag);
+        self.status_message = Some(format!(
+            "Loading {} for {}...",
+            direction.label(),
+            item.name
+        ));
+        cx.notify();
+    }
+
+    fn apply_hierarchy_prepared(
+        &mut self,
+        kind: HierarchyKind,
+        path: PathBuf,
+        version: u64,
+        generation: u64,
+        result: Result<serde_json::Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.hierarchy_generation {
+            return;
+        }
+        let Some(pending) = self.hierarchy_pending.clone() else {
+            return;
+        };
+        if pending.stage != HierarchyStage::Prepare
+            || pending.generation != generation
+            || pending.kind != kind
+            || pending.version != version
+            || !Self::same_path(&pending.path, &path)
+        {
+            return;
+        }
+        self.hierarchy_pending = None;
+        if !self.active_doc_version_matches(&path, version) {
+            return;
+        }
+        let title = if kind == HierarchyKind::Call { "Call" } else { "Type" };
+        let items = match result {
+            Ok(value) => match kind {
+                HierarchyKind::Call => parse_call_hierarchy_items(&value),
+                HierarchyKind::Type => parse_type_hierarchy_items(&value),
+            },
+            Err(error) => {
+                self.status_message = Some(format!("{title} hierarchy failed: {error}"));
+                return;
+            }
+        };
+        let Some(item) = items.into_iter().next() else {
+            self.status_message = Some(format!("No {title} hierarchy item found"));
+            return;
+        };
+        let lang = pending.lang;
+        let direction = pending.direction;
+        self.hierarchy = Some(HierarchyState {
+            kind,
+            direction,
+            lang,
+            current: item.clone(),
+            relations: Vec::new(),
+            trail: Vec::new(),
+        });
+        self.send_hierarchy_relations(kind, direction, lang, &item, generation, cx);
+    }
+
+    fn apply_hierarchy_relations(
+        &mut self,
+        kind: HierarchyKind,
+        direction: HierarchyDirection,
+        generation: u64,
+        result: Result<serde_json::Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.hierarchy_generation {
+            return;
+        }
+        let Some(pending) = self.hierarchy_pending.clone() else {
+            return;
+        };
+        if pending.stage != HierarchyStage::Relations
+            || pending.generation != generation
+            || pending.kind != kind
+            || pending.direction != direction
+        {
+            return;
+        }
+        self.hierarchy_pending = None;
+        let title = if kind == HierarchyKind::Call { "Call" } else { "Type" };
+        let relations = match result {
+            Ok(value) => match direction {
+                HierarchyDirection::Incoming => parse_call_hierarchy_incoming(&value),
+                HierarchyDirection::Outgoing => parse_call_hierarchy_outgoing(&value),
+                HierarchyDirection::Supertypes => parse_type_hierarchy_supertypes(&value),
+                HierarchyDirection::Subtypes => parse_type_hierarchy_subtypes(&value),
+            },
+            Err(error) => {
+                self.status_message = Some(format!("{title} hierarchy failed: {error}"));
+                return;
+            }
+        };
+        let Some(state) = self.hierarchy.as_mut() else {
+            return;
+        };
+        state.kind = kind;
+        state.direction = direction;
+        state.relations = relations;
+        if state.relations.is_empty() {
+            self.status_message = Some(format!(
+                "No {} found for {}",
+                direction.label(),
+                state.current.name
+            ));
+        } else {
+            self.status_message = None;
+        }
+        let mode = direction.palette_mode();
+        self.open_palette(mode);
+        cx.notify();
+    }
+
+    pub(super) fn hierarchy_navigate(&mut self, relation_idx: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.hierarchy.as_ref() else {
+            return;
+        };
+        let Some(relation) = state.relations.get(relation_idx).cloned() else {
+            return;
+        };
+        let trail_entry = HierarchyTrailEntry {
+            direction: state.direction,
+            lang: state.lang,
+            current: state.current.clone(),
+            relations: state.relations.clone(),
+        };
+        let kind = state.kind;
+        let direction = state.direction;
+        let lang = state.lang;
+        if let Some(state) = self.hierarchy.as_mut() {
+            state.trail.push(trail_entry);
+            state.current = relation.item.clone();
+            state.relations.clear();
+        }
+        self.jump_to_hierarchy_item(&relation.item);
+        self.request_hierarchy_relations(kind, direction, lang, relation.item, cx);
+    }
+
+    pub(super) fn hierarchy_back(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(state) = self.hierarchy.as_mut() else {
+            return false;
+        };
+        let Some(entry) = state.trail.pop() else {
+            return false;
+        };
+        state.direction = entry.direction;
+        state.lang = entry.lang;
+        state.current = entry.current;
+        state.relations = entry.relations;
+        let mode = state.kind.mode();
+        let current = state.current.clone();
+        self.hierarchy_generation = self.hierarchy_generation.wrapping_add(1);
+        self.hierarchy_pending = None;
+        self.open_palette(mode);
+        self.jump_to_hierarchy_item(&current);
+        cx.notify();
+        true
+    }
+
+    fn jump_to_hierarchy_item(&mut self, item: &HierarchyItem) -> bool {
+        let Some(path) = item.path.clone() else {
+            self.status_message = Some(format!("{} is not a local file", item.name));
+            return false;
+        };
+        if !self.load_file_checked(&path) {
+            return false;
+        }
+        let Some(idx) = self.active else {
+            return false;
+        };
+        let active_matches = self
+            .docs
+            .get(idx)
+            .and_then(|open| open.doc.path.as_deref())
+            .is_some_and(|active_path| Self::same_path(active_path, &path));
+        if !active_matches {
+            return false;
+        }
+        let Some((start, end)) =
+            lsp_range_to_doc_range(&self.docs[idx].doc, &item.selection)
+        else {
+            return false;
+        };
+        self.docs[idx].doc.set_selection(start, end);
+        let line = start.line;
+        self.docs[idx].scroll_y = (line as f32 * LINE_H - self.geom.vp_h * 0.35).max(0.0);
+        self.clamp_scroll();
+        self.ensure_cursor_visible();
+        self.sync_navigation_location(super::navigation::NavReason::Navigation);
+        self.status_message = Some(format!("Hierarchy: {}", item.name));
+        true
+    }
+
     pub(super) fn lsp_find_references(&mut self, cx: &mut Context<Self>) {
         self.ensure_lsp_for_active(cx);
         if self.reject_no_lsp_target() {
@@ -3324,6 +3903,8 @@ impl Workbench {
             }
             return;
         }
+        self.completion_generation = self.completion_generation.wrapping_add(1);
+        let popup_id = self.completion_generation;
         let same_popup = self.completion.as_ref().is_some_and(|c| {
             c.auto == auto && Self::diag_key(&c.path) == key && c.pos == pos
         });
@@ -3348,6 +3929,10 @@ impl Workbench {
                         state.items.push(item);
                     }
                 }
+                state.id = popup_id;
+                for item in &mut state.items {
+                    item.resolve_pending = false;
+                }
                 state.version = version;
                 state.is_incomplete = is_incomplete;
                 if state.auto {
@@ -3357,12 +3942,7 @@ impl Workbench {
                         state.query = query;
                     }
                 }
-                if state.query.is_empty() {
-                    state.filtered = (0..state.items.len()).collect();
-                    state.selected = 0;
-                } else {
-                    Self::refilter_completion(state);
-                }
+                Self::refilter_completion(state);
             }
             if auto {
                 self.auto_completion_pending = false;
@@ -3389,6 +3969,7 @@ impl Workbench {
             .map(|item| item.filter_text.to_lowercase())
             .collect();
         let mut state = CompletionState {
+            id: popup_id,
             items: deduped,
             filter_text_lower,
             filtered: Vec::new(),
@@ -3694,6 +4275,9 @@ impl Workbench {
                 }
                 let hints = parse_inlay_hints(&result, &self.docs[idx].doc);
                 self.docs[idx].set_inlay_hints(version, hints);
+                if self.active == Some(idx) {
+                    self.refresh_active_wrap();
+                }
             }
             ExtLanguagePending::CodeLenses { path, version } => {
                 if result.is_null() {
@@ -3930,6 +4514,62 @@ impl Workbench {
                 };
                 self.apply_completion_response(path, pos, version, auto, is_incomplete, items);
             }
+            LspRequestTag::CompletionResolve {
+                path,
+                version,
+                state_id,
+                item_index,
+                label,
+            } => {
+                let current = self
+                    .completion
+                    .as_ref()
+                    .is_some_and(|state| {
+                        state.id == state_id
+                            && Self::same_path(&state.path, &path)
+                            && state.version == version
+                    })
+                    && self.active_doc_version_matches(&path, version);
+                if !current {
+                    return;
+                }
+                let Some(state) = self.completion.as_mut() else {
+                    return;
+                };
+                let Some(item) = state.items.get_mut(item_index) else {
+                    return;
+                };
+                if item.label != label {
+                    return;
+                }
+                item.resolve_pending = false;
+                let Ok(value) = result else {
+                    return;
+                };
+                let Some(resolved) = parse_completion_item(&value) else {
+                    return;
+                };
+                if !resolved.documentation.is_empty() {
+                    item.documentation = resolved.documentation;
+                }
+                if !resolved.detail.is_empty() {
+                    item.detail = resolved.detail;
+                }
+                if !resolved.label_detail.is_empty() {
+                    item.label_detail = resolved.label_detail;
+                }
+                if !resolved.label_description.is_empty() {
+                    item.label_description = resolved.label_description;
+                }
+                if !resolved.additional_text_edits.is_empty() {
+                    item.additional_text_edits = resolved.additional_text_edits;
+                }
+                if resolved.command.is_some() {
+                    item.command = resolved.command;
+                }
+                item.resolved = true;
+                cx.notify();
+            }
             LspRequestTag::Hover {
                 path,
                 pos,
@@ -4163,6 +4803,56 @@ impl Workbench {
                 }
                 self.docs[idx].doc_links = parse_document_links(&value);
             }
+            LspRequestTag::LinkedEditingRange {
+                path,
+                version,
+                pos,
+            } => {
+                let value = match result {
+                    Ok(value) => value,
+                    Err(_) => return,
+                };
+                let Some(idx) = self.doc_idx_current_version(&path, version) else {
+                    return;
+                };
+                if self.active != Some(idx) {
+                    return;
+                }
+                if self.docs[idx].has_multi_cursor()
+                    || self.docs[idx].doc.selected_range().is_some()
+                    || self.docs[idx].doc.cursor() != pos
+                {
+                    return;
+                }
+                let parsed = parse_linked_editing_ranges(&value);
+                let mut ranges = Vec::new();
+                if let Some(parsed) = &parsed {
+                    for range in &parsed.ranges {
+                        let Some(converted) =
+                            lsp_range_to_doc_range(&self.docs[idx].doc, range)
+                        else {
+                            ranges.clear();
+                            break;
+                        };
+                        ranges.push(converted);
+                    }
+                }
+                let reference = ranges
+                    .iter()
+                    .position(|&(start, end)| start <= pos && pos <= end);
+                if let (Some(parsed), Some(reference)) = (parsed, reference) {
+                    ranges.rotate_left(reference);
+                    if !self.docs[idx]
+                        .doc
+                        .set_linked_editing(&ranges, parsed.word_pattern.as_deref())
+                    {
+                        self.docs[idx].doc.clear_linked_editing();
+                    }
+                } else {
+                    self.docs[idx].doc.clear_linked_editing();
+                }
+                cx.notify();
+            }
             LspRequestTag::OnTypeFormatting {
                 path,
                 pos: _,
@@ -4395,16 +5085,81 @@ impl Workbench {
                     return;
                 }
                 let lang = self.docs[idx].doc.language;
-                let Some(legend) = self
+                let Some(caps) = self
                     .lsp_clients
                     .get(&lang)
-                    .map(|client| client.capabilities().semantic_tokens.token_types)
+                    .map(|client| client.capabilities().semantic_tokens)
                 else {
                     return;
                 };
-                let spans =
-                    parse_lsp_semantic_tokens(&value, &self.docs[idx].doc, &legend);
-                self.docs[idx].set_semantic_tokens(version, spans);
+                let Some(raw) = lsp_semantic_token_data(&value) else {
+                    return;
+                };
+                let spans = decode_lsp_semantic_tokens(
+                    &raw,
+                    &self.docs[idx].doc,
+                    &caps.token_types,
+                    &caps.token_modifiers,
+                );
+                let result_id = lsp_semantic_result_id(&value);
+                self.docs[idx].set_lsp_semantic_tokens(version, spans, raw, result_id);
+            }
+            LspRequestTag::SemanticTokensDelta {
+                path,
+                version,
+                previous_result_id,
+            } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let lang = self.docs[idx].doc.language;
+                let Some(caps) = self
+                    .lsp_clients
+                    .get(&lang)
+                    .map(|client| client.capabilities().semantic_tokens)
+                else {
+                    return;
+                };
+                // A delta response can still arrive as a full token payload.
+                let raw = if let Some(raw) = lsp_semantic_token_data(&value) {
+                    raw
+                } else if self.docs[idx].semantic_tokens_result_id.as_deref()
+                    != Some(previous_result_id.as_str())
+                {
+                    return;
+                } else {
+                    let Some(previous) = self.docs[idx].semantic_tokens_raw.as_deref() else {
+                        return;
+                    };
+                    match apply_lsp_semantic_tokens_delta(previous, &value) {
+                        Some(raw) => raw,
+                        None => {
+                            self.docs[idx].semantic_tokens_result_id = None;
+                            self.docs[idx].semantic_tokens_raw = None;
+                            return;
+                        }
+                    }
+                };
+                let spans = decode_lsp_semantic_tokens(
+                    &raw,
+                    &self.docs[idx].doc,
+                    &caps.token_types,
+                    &caps.token_modifiers,
+                );
+                let result_id = lsp_semantic_result_id(&value)
+                    .or(Some(previous_result_id));
+                self.docs[idx].set_lsp_semantic_tokens(version, spans, raw, result_id);
             }
             LspRequestTag::InlayHints { path, version } => {
                 let Ok(value) = result else {
@@ -4423,6 +5178,9 @@ impl Workbench {
                 }
                 let hints = parse_inlay_hints(&value, &self.docs[idx].doc);
                 self.docs[idx].set_inlay_hints(version, hints);
+                if self.active == Some(idx) {
+                    self.refresh_active_wrap();
+                }
             }
             LspRequestTag::InlayHintResolve { path, version } => {
                 let value = match result {
@@ -4496,6 +5254,70 @@ impl Workbench {
                     cx.notify();
                 }
             }
+            LspRequestTag::PrepareCallHierarchy {
+                path,
+                version,
+                generation,
+            } => {
+                self.apply_hierarchy_prepared(
+                    HierarchyKind::Call,
+                    path,
+                    version,
+                    generation,
+                    result,
+                    cx,
+                );
+            }
+            LspRequestTag::PrepareTypeHierarchy {
+                path,
+                version,
+                generation,
+            } => {
+                self.apply_hierarchy_prepared(
+                    HierarchyKind::Type,
+                    path,
+                    version,
+                    generation,
+                    result,
+                    cx,
+                );
+            }
+            LspRequestTag::CallHierarchyIncoming { generation } => {
+                self.apply_hierarchy_relations(
+                    HierarchyKind::Call,
+                    HierarchyDirection::Incoming,
+                    generation,
+                    result,
+                    cx,
+                );
+            }
+            LspRequestTag::CallHierarchyOutgoing { generation } => {
+                self.apply_hierarchy_relations(
+                    HierarchyKind::Call,
+                    HierarchyDirection::Outgoing,
+                    generation,
+                    result,
+                    cx,
+                );
+            }
+            LspRequestTag::TypeHierarchySupertypes { generation } => {
+                self.apply_hierarchy_relations(
+                    HierarchyKind::Type,
+                    HierarchyDirection::Supertypes,
+                    generation,
+                    result,
+                    cx,
+                );
+            }
+            LspRequestTag::TypeHierarchySubtypes { generation } => {
+                self.apply_hierarchy_relations(
+                    HierarchyKind::Type,
+                    HierarchyDirection::Subtypes,
+                    generation,
+                    result,
+                    cx,
+                );
+            }
             LspRequestTag::ExecuteCommand { command } => match result {
                 Ok(_) => self.status_message = Some(format!("Command completed: {command}")),
                 Err(e) => self.status_message = Some(format!("Command failed: {e}")),
@@ -4541,7 +5363,16 @@ impl Workbench {
             })
             .map(|(i, _)| i)
             .collect();
-        state.selected = 0;
+        state.selected = state
+            .filtered
+            .iter()
+            .position(|&item_idx| {
+                state
+                    .items
+                    .get(item_idx)
+                    .is_some_and(|item| item.preselected)
+            })
+            .unwrap_or(0);
     }
 
     pub(super) fn accept_completion_at(&mut self, item_idx: usize, cx: &mut Context<Self>) {
@@ -4566,33 +5397,155 @@ impl Workbench {
             self.completion = None;
             return;
         }
-        let (start, end, text) = if let Some((range, new_text)) = &item.text_edit {
-            let line_count = self.docs[active].doc.line_count();
-            let sl = (range.start.line as usize).min(line_count.saturating_sub(1));
-            let el = (range.end.line as usize).min(line_count.saturating_sub(1));
-            let start_line = self.docs[active].doc.line(sl).into_owned();
-            let end_line = self.docs[active].doc.line(el).into_owned();
-            let sc = char_col_from_utf16(&start_line, range.start.character);
-            let ec = char_col_from_utf16(&end_line, range.end.character);
-            (
-                Position::new(sl, sc),
-                Position::new(el, ec),
-                new_text.clone(),
-            )
+        let has_selection = self.docs[active]
+            .doc
+            .selected_range()
+            .is_some_and(|(start, end)| start != end);
+        let (main_start, main_end, main_text) = if let Some(edit) = &item.text_edit {
+            let range = if has_selection {
+                edit.replace_range.as_ref().unwrap_or(&edit.insert_range)
+            } else {
+                &edit.insert_range
+            };
+            let Some((start, end)) = lsp_range_to_doc_range(&self.docs[active].doc, range) else {
+                self.completion = None;
+                return;
+            };
+            (start, end, edit.new_text.clone())
         } else {
+            let doc = &self.docs[active].doc;
             (
-                self.docs[active].doc.clamp_pos(state.prefix_start),
-                self.docs[active].doc.clamp_pos(state.pos),
+                doc.clamp_pos(state.prefix_start),
+                doc.clamp_pos(state.pos),
                 item.insert_text.clone(),
             )
         };
-        self.docs[active].doc.apply_edit(start, end, &text);
+        let (main_start, main_end) = if main_start <= main_end {
+            (main_start, main_end)
+        } else {
+            (main_end, main_start)
+        };
+        let path_for_snippet = self.docs[active].doc.path.clone();
+        let mut additional: Vec<(Position, Position, String)> = Vec::new();
+        {
+            let doc = &self.docs[active].doc;
+            let main_start_offset = doc.offset_of(main_start);
+            let main_end_offset = doc.offset_of(main_end);
+            for edit in &item.additional_text_edits {
+                let Some((start, end)) = lsp_range_to_doc_range(doc, &edit.range) else {
+                    continue;
+                };
+                let (start, end) = if start <= end { (start, end) } else { (end, start) };
+                let start_offset = doc.offset_of(start);
+                let end_offset = doc.offset_of(end);
+                if ranges_overlap(
+                    start_offset,
+                    end_offset,
+                    main_start_offset,
+                    main_end_offset,
+                ) {
+                    continue;
+                }
+                if additional.iter().any(|(existing_start, existing_end, _)| {
+                    ranges_overlap(
+                        start_offset,
+                        end_offset,
+                        doc.offset_of(*existing_start),
+                        doc.offset_of(*existing_end),
+                    )
+                }) {
+                    continue;
+                }
+                additional.push((start, end, edit.new_text.clone()));
+            }
+        }
+        additional.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let main_start_offset = self.docs[active].doc.offset_of(main_start);
+        let main_end_offset = self.docs[active].doc.offset_of(main_end);
+        let mut delta = 0isize;
+        {
+            let doc = &self.docs[active].doc;
+            for (start, end, text) in &additional {
+                let start_offset = doc.offset_of(*start);
+                let end_offset = doc.offset_of(*end);
+                if end_offset <= main_start_offset {
+                    delta += normalized_char_len(text) as isize
+                        - (end_offset.saturating_sub(start_offset)) as isize;
+                }
+            }
+        }
+        for (start, end, text) in &additional {
+            self.docs[active].doc.apply_edit(*start, *end, text);
+        }
+        let new_start_offset = (main_start_offset as isize + delta).max(0) as usize;
+        let new_end_offset = (main_end_offset as isize + delta).max(0) as usize;
+        let new_start = self.docs[active].doc.position_of_offset(new_start_offset);
+        let new_end = self.docs[active].doc.position_of_offset(new_end_offset);
+        if item.insert_text_format == 2 {
+            self.docs[active].doc.insert_snippet_in_range(
+                new_start,
+                new_end,
+                &main_text,
+                path_for_snippet.as_deref(),
+            );
+        } else {
+            self.docs[active].doc.apply_edit(new_start, new_end, &main_text);
+        }
         self.docs[active].clear_cursor_history();
         self.docs[active].refresh_max_line_cols();
         self.completion = None;
         self.auto_completion_pending = false;
+        self.auto_completion_trigger_char = None;
         self.completion_refresh_pending = false;
         self.ensure_cursor_visible();
+        self.lsp_sync_changes();
+        self.sync_exthost_documents();
+        if let Some(command) = item.command {
+            let _ = self.dispatch_code_action_command(command.command, command.arguments, cx);
+        }
+        cx.notify();
+    }
+
+    /// If the key event is a single printable character listed as a commit
+    /// character for the selected completion item (item list wins over server
+    /// `allCommitCharacters`), return its index and character.
+    fn completion_commit_char(&self, key_char: Option<&str>) -> Option<(usize, char)> {
+        let text = key_char?;
+        let mut chars = text.chars();
+        let ch = chars.next()?;
+        if chars.next().is_some() || ch.is_control() {
+            return None;
+        }
+        let state = self.completion.as_ref()?;
+        let item_idx = *state.filtered.get(state.selected)?;
+        let item = state.items.get(item_idx)?;
+        let matched = if !item.commit_characters.is_empty() {
+            item.commit_characters.iter().any(|candidate| candidate == text)
+        } else {
+            let open = self.active_doc()?;
+            let client = self.lsp_clients.get(&open.doc.language)?;
+            client.with_completion_capability(|capability| {
+                capability
+                    .all_commit_characters
+                    .iter()
+                    .any(|candidate| candidate == text)
+            })
+        };
+        matched.then_some((item_idx, ch))
+    }
+
+    fn accept_completion_with_commit_char(
+        &mut self,
+        item_idx: usize,
+        ch: char,
+        cx: &mut Context<Self>,
+    ) {
+        self.accept_completion_at(item_idx, cx);
+        let text = ch.to_string();
+        self.multi_insert_text(&text);
+        self.ensure_cursor_visible();
+        self.maybe_trigger_signature_help(&text, cx);
+        self.lsp_after_editor_edit(Some(ch), cx);
         cx.notify();
     }
 
@@ -4622,6 +5575,14 @@ impl Workbench {
         let key = e.keystroke.key.as_str();
         let mods = &e.keystroke.modifiers;
         let plain = !mods.control && !mods.alt && !mods.shift;
+        if !mods.control && !mods.alt {
+            if let Some((item_idx, ch)) =
+                self.completion_commit_char(e.keystroke.key_char.as_deref())
+            {
+                self.accept_completion_with_commit_char(item_idx, ch, cx);
+                return true;
+            }
+        }
         match key {
             "Escape" => {
                 self.dismiss_auto_completion();
@@ -4685,6 +5646,14 @@ impl Workbench {
         }
         let key = e.keystroke.key.as_str();
         let mods = e.keystroke.modifiers.clone();
+        if !mods.control && !mods.alt {
+            if let Some((item_idx, ch)) =
+                self.completion_commit_char(e.keystroke.key_char.as_deref())
+            {
+                self.accept_completion_with_commit_char(item_idx, ch, cx);
+                return true;
+            }
+        }
         match key {
             "Escape" => {
                 self.completion = None;
@@ -4766,7 +5735,72 @@ impl Workbench {
         }
     }
 
+    fn request_completion_resolve_if_needed(&mut self, item_idx: usize) {
+        let Some(state) = self.completion.as_ref() else {
+            return;
+        };
+        let Some(item) = state.items.get(item_idx) else {
+            return;
+        };
+        if item.resolved || item.resolve_pending || item.data.is_none() {
+            return;
+        }
+        let Some(lang) = self
+            .docs
+            .iter()
+            .find(|open| {
+                open.doc
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| Self::same_path(p, &state.path))
+            })
+            .map(|open| open.doc.language)
+        else {
+            return;
+        };
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            return;
+        };
+        if !client.with_completion_capability(|capability| capability.resolve) {
+            return;
+        }
+        let path = state.path.clone();
+        let version = state.version;
+        let state_id = state.id;
+        let label = item.label.clone();
+        let payload = completion_item_to_resolve_value(item);
+        if let Some(item) = self
+            .completion
+            .as_mut()
+            .and_then(|state| state.items.get_mut(item_idx))
+        {
+            item.resolve_pending = true;
+        }
+        client.request(
+            "completionItem/resolve",
+            payload,
+            LspRequestTag::CompletionResolve {
+                path,
+                version,
+                state_id,
+                item_index: item_idx,
+                label,
+            },
+        );
+    }
+
     pub(super) fn render_completion_popup(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let selected_item = self.completion.as_ref().and_then(|state| {
+            (!state.filtered.is_empty())
+                .then(|| {
+                    let selected = state.selected.min(state.filtered.len() - 1);
+                    state.filtered.get(selected).copied()
+                })
+                .flatten()
+        });
+        if let Some(item_idx) = selected_item {
+            self.request_completion_resolve_if_needed(item_idx);
+        }
         let state = self.completion.as_ref()?;
         let idx = self.active?;
         let open = &self.docs[idx];
@@ -4808,10 +5842,11 @@ impl Workbench {
                 let item_idx = state.filtered[pos_in_list];
                 let item: &CompletionItem = &state.items[item_idx];
                 let active_row = pos_in_list == selected;
-                let class = if active_row {
-                    "completion-row active"
-                } else {
-                    "completion-row"
+                let class = match (active_row, item.deprecated) {
+                    (true, true) => "completion-row active deprecated",
+                    (true, false) => "completion-row active",
+                    (false, true) => "completion-row deprecated",
+                    (false, false) => "completion-row",
                 };
                 let kind = crate::services::lsp::completion_kind_label(item.kind);
                 let mut row = div()
@@ -4827,9 +5862,20 @@ impl Workbench {
                 if !kind.is_empty() {
                     row = row.child(span().class("completion-kind").child(kind.to_string()));
                 }
-                row = row.child(span().class("completion-label").child(item.label.clone()));
-                if !item.detail.is_empty() {
-                    row = row.child(span().class("completion-detail").child(item.detail.clone()));
+                let mut label = span().class("completion-label").child(item.label.clone());
+                if !item.label_detail.is_empty() {
+                    label = label.child(span().class("completion-label-detail").child(item.label_detail.clone()));
+                }
+                row = row.child(label);
+                let mut detail = item.detail.clone();
+                if !item.label_description.is_empty() {
+                    if !detail.is_empty() {
+                        detail.push(' ');
+                    }
+                    detail.push_str(&item.label_description);
+                }
+                if !detail.is_empty() {
+                    row = row.child(span().class("completion-detail").child(detail));
                 }
                 list = list.child(row);
             }
@@ -5432,39 +6478,130 @@ pub(super) fn parse_inlay_hints(
     hints
 }
 
-/// Decode standard LSP `SemanticTokens` delta-encoded data using the server
-/// legend into byte-offset spans clipped to the document.
-pub(super) fn parse_lsp_semantic_tokens(
-    result: &serde_json::Value,
-    doc: &TextDocument,
-    legend: &[String],
-) -> Vec<SemanticTokenSpan> {
-    let Some(items) = result
+const MAX_SEMANTIC_TOKEN_DATA: usize = 100_000 * 5;
+
+/// Extract standard LSP semantic token data as a flat u32 array. Malformed
+/// trailing entries are ignored instead of failing the whole response.
+pub(super) fn lsp_semantic_token_data(result: &serde_json::Value) -> Option<Vec<u32>> {
+    let items = result
         .get("data")
         .and_then(serde_json::Value::as_array)
-        .or_else(|| result.as_array())
-    else {
-        return Vec::new();
+        .or_else(|| result.as_array())?;
+    let mut out = Vec::with_capacity(items.len().min(MAX_SEMANTIC_TOKEN_DATA));
+    for item in items {
+        let Some(value) = item
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+        else {
+            break;
+        };
+        out.push(value);
+        if out.len() >= MAX_SEMANTIC_TOKEN_DATA {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Extract a semantic tokens result ID, accepting string and numeric IDs from
+/// permissive servers.
+pub(super) fn lsp_semantic_result_id(result: &serde_json::Value) -> Option<String> {
+    let value = result.get("resultId")?;
+    match value {
+        serde_json::Value::String(text) if !text.is_empty() => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// Apply a `SemanticTokensDelta` edit list to previously stored encoded data.
+/// Returns `None` if any edit is malformed or would exceed the token-data cap.
+pub(super) fn apply_lsp_semantic_tokens_delta(
+    previous: &[u32],
+    result: &serde_json::Value,
+) -> Option<Vec<u32>> {
+    let edits = result.get("edits")?.as_array()?;
+    let mut data = previous.to_vec();
+    for edit in edits {
+        let start = usize::try_from(edit.get("start")?.as_u64()?).ok()?;
+        let delete_count = usize::try_from(edit.get("deleteCount")?.as_u64()?).ok()?;
+        if start > data.len() || delete_count > data.len().saturating_sub(start) {
+            return None;
+        }
+        let replacement = match edit.get("data") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let value = item
+                        .as_u64()
+                        .and_then(|value| u32::try_from(value).ok())?;
+                    out.push(value);
+                    if out.len() > MAX_SEMANTIC_TOKEN_DATA {
+                        return None;
+                    }
+                }
+                out
+            }
+            Some(_) => return None,
+        };
+        let next_len = data
+            .len()
+            .saturating_sub(delete_count)
+            .saturating_add(replacement.len());
+        if next_len > MAX_SEMANTIC_TOKEN_DATA {
+            return None;
+        }
+        data.splice(start..start + delete_count, replacement);
+    }
+    Some(data)
+}
+
+fn semantic_modifier_mask(names: &[String], mask: u32) -> u16 {
+    let mut bits = 0u16;
+    for (index, name) in names.iter().enumerate().take(32) {
+        if mask & (1u32 << index) != 0 {
+            if let Some(bit) = semantic_modifier_bit(name) {
+                bits |= bit;
+            }
+        }
+    }
+    bits
+}
+
+fn normalized_semantic_modifiers(item: &serde_json::Value) -> u16 {
+    let Some(names) = item.get("modifiers").and_then(serde_json::Value::as_array) else {
+        return 0;
     };
+    let mut bits = 0u16;
+    for name in names.iter().filter_map(serde_json::Value::as_str) {
+        if let Some(bit) = semantic_modifier_bit(name) {
+            bits |= bit;
+        }
+    }
+    bits
+}
+
+/// Decode standard LSP `SemanticTokens` delta-encoded data using the server
+/// legend into byte-offset spans clipped to the document.
+pub(super) fn decode_lsp_semantic_tokens(
+    data: &[u32],
+    doc: &TextDocument,
+    legend: &[String],
+    modifier_names: &[String],
+) -> Vec<SemanticTokenSpan> {
     let line_count = doc.line_count();
-    let mut spans = Vec::with_capacity((items.len() / 5).min(4096));
+    let mut spans = Vec::with_capacity((data.len() / 5).min(4096));
     let mut line: u64 = 0;
     let mut start: u64 = 0;
-    for chunk in items.chunks_exact(5) {
+    for chunk in data.chunks_exact(5) {
         if spans.len() >= 100_000 {
             break;
         }
-        let (Some(delta_line), Some(delta_start), Some(length), Some(token_type)) = (
-            chunk[0].as_u64(),
-            chunk[1].as_u64(),
-            chunk[2].as_u64(),
-            chunk[3].as_u64(),
-        ) else {
-            break;
-        };
-        if chunk[4].as_u64().is_none() {
-            break;
-        }
+        let delta_line = u64::from(chunk[0]);
+        let delta_start = u64::from(chunk[1]);
+        let length = u64::from(chunk[2]);
+        let token_type = u64::from(chunk[3]);
         if delta_line > 0 {
             line = line.saturating_add(delta_line);
             start = delta_start;
@@ -5502,11 +6639,24 @@ pub(super) fn parse_lsp_semantic_tokens(
                 start: start_byte,
                 end: end_byte,
                 kind,
+                modifiers: semantic_modifier_mask(modifier_names, chunk[4]),
             });
         }
     }
     spans.sort_by_key(|span| (span.line, span.start));
     spans
+}
+
+#[cfg(test)]
+pub(super) fn parse_lsp_semantic_tokens(
+    result: &serde_json::Value,
+    doc: &TextDocument,
+    legend: &[String],
+) -> Vec<SemanticTokenSpan> {
+    let Some(data) = lsp_semantic_token_data(result) else {
+        return Vec::new();
+    };
+    decode_lsp_semantic_tokens(&data, doc, legend, &[])
 }
 
 /// Decode normalized semantic tokens from the extension host (`line`,
@@ -5550,6 +6700,7 @@ pub(super) fn parse_semantic_tokens(
         let Some(kind) = semantic_token_kind(type_name) else {
             continue;
         };
+        let modifiers = normalized_semantic_modifiers(item);
         let line = line as usize;
         if line >= line_count {
             continue;
@@ -5571,6 +6722,7 @@ pub(super) fn parse_semantic_tokens(
                 start,
                 end,
                 kind,
+                modifiers,
             });
         }
     }
@@ -5601,6 +6753,26 @@ fn convert_lsp_workspace_text_edits(
     }
     converted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     converted
+}
+
+fn lsp_range_to_doc_range(doc: &TextDocument, range: &LspRange) -> Option<(Position, Position)> {
+    let start_line_index = range.start.line as usize;
+    let end_line_index = range.end.line as usize;
+    if start_line_index >= doc.line_count() || end_line_index >= doc.line_count() {
+        return None;
+    }
+    let start_line = doc.line(start_line_index);
+    let end_line = doc.line(end_line_index);
+    Some((
+        Position::new(
+            start_line_index,
+            char_col_from_utf16(&start_line, range.start.character),
+        ),
+        Position::new(
+            end_line_index,
+            char_col_from_utf16(&end_line, range.end.character),
+        ),
+    ))
 }
 
 /// Apply LSP TextEdits to a document: convert UTF-16 ranges against the
@@ -6153,16 +7325,13 @@ mod tests {
     fn completion_filter_uses_precomputed_lowercase_text() {
         let item = |label: &str, filter_text: &str| CompletionItem {
             label: label.to_string(),
-            detail: String::new(),
-            insert_text: label.to_string(),
             filter_text: filter_text.to_string(),
-            kind: None,
-            documentation: String::new(),
-            text_edit: None,
-            additional_text_edits: Vec::new(),
-            command: None,
+            insert_text: label.to_string(),
+            insert_text_format: 1,
+            ..CompletionItem::default()
         };
         let mut state = CompletionState {
+            id: 1,
             items: vec![
                 item("Alpha", "Älpha"),
                 item("Beta", "beta"),
@@ -6188,6 +7357,43 @@ mod tests {
         state.query.clear();
         Workbench::refilter_completion(&mut state);
         assert_eq!(state.filtered, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn completion_refilter_preselects_flagged_item() {
+        let item = |label: &str, preselected: bool| CompletionItem {
+            label: label.to_string(),
+            filter_text: label.to_string(),
+            insert_text: label.to_string(),
+            insert_text_format: 1,
+            preselected,
+            ..CompletionItem::default()
+        };
+        let mut state = CompletionState {
+            id: 1,
+            items: vec![
+                item("alpha", false),
+                item("beta", true),
+                item("gamma", false),
+            ],
+            filter_text_lower: vec!["alpha".into(), "beta".into(), "gamma".into()],
+            filtered: Vec::new(),
+            selected: 0,
+            query: String::new(),
+            prefix_start: Position::new(0, 0),
+            pos: Position::new(0, 0),
+            path: PathBuf::from("/tmp/a.rs"),
+            auto: false,
+            version: 1,
+            is_incomplete: false,
+        };
+        Workbench::refilter_completion(&mut state);
+        assert_eq!(state.filtered, vec![0, 1, 2]);
+        assert_eq!(state.selected, 1);
+        state.query = "gamma".into();
+        Workbench::refilter_completion(&mut state);
+        assert_eq!(state.filtered, vec![2]);
+        assert_eq!(state.selected, 0);
     }
 
     #[test]
@@ -6217,6 +7423,7 @@ mod tests {
                 start: 0,
                 end: 1,
                 kind: TokenKind::Keyword,
+                modifiers: 0,
             }
         );
         assert_eq!(
@@ -6226,6 +7433,7 @@ mod tests {
                 start: 1,
                 end: 5,
                 kind: TokenKind::Variable,
+                modifiers: 0,
             }
         );
         assert_eq!(
@@ -6235,6 +7443,7 @@ mod tests {
                 start: 0,
                 end: 6,
                 kind: TokenKind::Keyword,
+                modifiers: 0,
             }
         );
         assert!(parse_lsp_semantic_tokens(&json!(null), &doc, &legend).is_empty());
@@ -6261,6 +7470,7 @@ mod tests {
                 start: 1,
                 end: 5,
                 kind: TokenKind::Variable,
+                modifiers: 0,
             }
         );
         assert_eq!(
@@ -6270,6 +7480,7 @@ mod tests {
                 start: 5,
                 end: 6,
                 kind: TokenKind::Function,
+                modifiers: 0,
             }
         );
         assert_eq!(
@@ -6279,8 +7490,80 @@ mod tests {
                 start: 0,
                 end: 6,
                 kind: TokenKind::Keyword,
+                modifiers: 0,
             }
         );
+    }
+
+    #[test]
+    fn decodes_semantic_modifiers_and_applies_delta_edits() {
+        use super::super::{
+            SEMANTIC_MODIFIER_ASYNC, SEMANTIC_MODIFIER_DECLARATION,
+            SEMANTIC_MODIFIER_DEPRECATED, SEMANTIC_MODIFIER_READONLY,
+        };
+
+        let doc = TextDocument::from_text(None, "let alpha = 1\nlet beta = 2\n");
+        let types = vec!["keyword".to_string(), "variable".to_string()];
+        let modifiers = vec![
+            "declaration".to_string(),
+            "unknownModifier".to_string(),
+            "readonly".to_string(),
+            "async".to_string(),
+            "deprecated".to_string(),
+        ];
+        let result = json!({
+            "resultId": "r1",
+            "data": [0, 0, 3, 0, 0b10101u32, 0, 4, 5, 1, 0b11000u32]
+        });
+        let raw = lsp_semantic_token_data(&result).unwrap();
+        assert_eq!(lsp_semantic_result_id(&result), Some("r1".to_string()));
+        let spans = decode_lsp_semantic_tokens(&raw, &doc, &types, &modifiers);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(
+            spans[0].modifiers,
+            SEMANTIC_MODIFIER_DECLARATION | SEMANTIC_MODIFIER_READONLY | SEMANTIC_MODIFIER_DEPRECATED
+        );
+        assert_eq!(
+            spans[1].modifiers,
+            SEMANTIC_MODIFIER_ASYNC | SEMANTIC_MODIFIER_DEPRECATED
+        );
+
+        let delta = json!({
+            "resultId": "r2",
+            "edits": [
+                {
+                    "start": 0,
+                    "deleteCount": 10,
+                    "data": [
+                        0, 0, 3, 0, 0,
+                        0, 4, 5, 1, 0b00100u32,
+                        1, 0, 3, 0, 0
+                    ]
+                },
+                {"start": 15, "deleteCount": 0, "data": [0, 4, 5, 1, 0b00100u32]}
+            ]
+        });
+        let next = apply_lsp_semantic_tokens_delta(&raw, &delta).unwrap();
+        assert_eq!(next.len(), 20);
+        let spans = decode_lsp_semantic_tokens(&next, &doc, &types, &modifiers);
+        assert_eq!(spans.len(), 4);
+        assert_eq!(spans[3].line, 1);
+        assert_eq!(spans[3].modifiers, SEMANTIC_MODIFIER_READONLY);
+        assert!(
+            apply_lsp_semantic_tokens_delta(
+                &raw,
+                &json!({"edits": [{"start": 99, "deleteCount": 0}]})
+            )
+            .is_none()
+        );
+        assert!(lsp_semantic_token_data(&json!(null)).is_none());
+
+        let normalized = json!({"tokens": [
+            {"line": 0, "start": 4, "length": 5, "type": "variable", "modifiers": ["declaration", "unknown"]}
+        ]});
+        let spans = parse_semantic_tokens(&normalized, &doc);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].modifiers, SEMANTIC_MODIFIER_DECLARATION);
     }
 
     #[test]

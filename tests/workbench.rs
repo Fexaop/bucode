@@ -2461,6 +2461,227 @@ fn lsp_diagnostics_completion_hover_definition_and_formatting() {
 }
 
 #[test]
+fn lsp_completion_parity_resolve_defaults_snippets_commit_and_context() {
+    let dir = temp_dir("lsp-completion-parity");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "RESOLVE x\nkeep\n").unwrap();
+    let cfg = temp_config("lsp-completion-parity");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let py = bucode::model::syntax::Language::Python;
+        // Save once to demand and initialize the mock language server.
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| wb.lsp_clients.contains_key(&py)),
+            "lsp client did not start; status: {:?}",
+            wb(&h, cx).status_message
+        );
+
+        let reset = |h: &WindowHandle<Workbench>, cx: &mut App, text: &str| {
+            h.update(cx, |wb, _, _| {
+                let doc = &mut wb.docs[0].doc;
+                let end_line = doc.line_count() - 1;
+                let end_col = doc.line_len(end_line);
+                doc.apply_edit(Position::new(0, 0), Position::new(end_line, end_col), text);
+            })
+            .unwrap();
+            cx.draw(w);
+        };
+
+        // Lazy completionItem/resolve enriches the selected item, and accepting
+        // it applies resolved additionalTextEdits before the main edit and
+        // dispatches the resolved command.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 9), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, " ", "space", true, false);
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| wb.completion.is_some()),
+            "completion did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.completion.as_ref().is_some_and(|state| {
+                state
+                    .items
+                    .first()
+                    .is_some_and(|item| item.resolved && item.documentation == "Resolved docs")
+            })
+        }));
+        {
+            let wb = wb(&h, cx);
+            let item = &wb.completion.as_ref().unwrap().items[0];
+            assert_eq!(item.label, "resolve_me");
+            assert_eq!(item.label_detail, "()");
+            assert_eq!(item.label_description, "fn");
+            assert_eq!(item.detail, "resolved detail");
+            assert_eq!(item.additional_text_edits.len(), 1);
+            assert_eq!(
+                item.command.as_ref().map(|c| c.command.as_str()),
+                Some("mock.run")
+            );
+            assert!(wb
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("completion-ctx:1:None:0:9")));
+            assert!(wb
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("resolve:resolve_me:")));
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].doc.text() == "RESOLVE resolve_me\nReep\n"
+                    && wb
+                        .lsp_output
+                        .iter()
+                        .any(|line| line.contains("command:mock.run"))
+            }),
+            "resolved completion did not apply; text={:?}, output={:?}",
+            wb(&h, cx).docs[0].doc.text(),
+            wb(&h, cx).lsp_output
+        );
+
+        // itemDefaults materialize snippet/commit/data and insert/replace
+        // ranges. With a selection, the replace range wins.
+        reset(&h, cx, "DEFAULTS q TAIL\nkeep\n");
+        h.update(cx, |wb, _, _| {
+            wb.docs[0]
+                .doc
+                .set_selection(Position::new(0, 0), Position::new(0, 15));
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, " ", "space", true, false);
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.completion.as_ref().is_some_and(|state| {
+                    state.items.first().is_some_and(|item| {
+                        item.resolved && item.label == "default_snip"
+                    })
+                })
+            }),
+            "defaults completion did not resolve; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let item = &wb.completion.as_ref().unwrap().items[0];
+            assert_eq!(item.insert_text_format, 2);
+            assert_eq!(item.commit_characters, vec![";"]);
+            assert_eq!(item.data, Some(serde_json::json!({"default": true})));
+            assert_eq!(item.label_detail, "(${1:x})");
+            assert!(item.text_edit.as_ref().unwrap().replace_range.is_some());
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "default_snip(x)");
+            assert_eq!(wb.docs[0].doc.selected_text(), "x");
+            assert_eq!(wb.docs[0].doc.line(1), "Reep");
+        }
+
+        // Commit characters accept the item and insert the typed character.
+        reset(&h, cx, "COMMIT \n");
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 7), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, " ", "space", true, false);
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.completion.as_ref().is_some_and(|state| {
+                state
+                    .items
+                    .first()
+                    .is_some_and(|item| item.label == "commit_me")
+            })
+        }));
+        cx.simulate_key_with(w, ";", "semicolon", false, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "COMMIT commit_me;");
+            assert!(wb.completion.is_none());
+        }
+
+        // additionalTextEdits with a main textEdit apply bottom-up and shift
+        // the main edit offsets correctly.
+        reset(&h, cx, "ADDEDIT q\nkeep\n");
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 9), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, " ", "space", true, false);
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.completion.as_ref().is_some_and(|state| {
+                state
+                    .items
+                    .first()
+                    .is_some_and(|item| item.label == "add_edit")
+            })
+        }));
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.text(), "add_edit\nXeep\n");
+        }
+
+        // Typing a server trigger character sends triggerKind=2 with the
+        // trigger character and opens the auto popup.
+        reset(&h, cx, "obj");
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 3), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, ".", "period", false, false);
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.lsp_output
+                    .iter()
+                    .any(|line| line.contains("completion-ctx:2:.:0:4"))
+                    && wb.completion.as_ref().is_some_and(|state| state.auto)
+            }),
+            "auto trigger completion failed; output={:?}, status={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn lsp_rename_references_and_code_actions() {
     let dir = temp_dir("lsp-symbols");
     let file = dir.join("sample.py");
@@ -12948,7 +13169,8 @@ fn vscode_chrome_layout_menus_activity_explorer_statusbar_and_one_dark() {
         assert!(cx.element_bounds(w, "title-center").is_some());
         assert!(cx.element_bounds(w, "title-back").is_some());
         assert!(cx.element_bounds(w, "title-forward").is_some());
-        assert!(cx.element_bounds(w, "title-update").is_some());
+        // Auto-update is not implemented yet; do not show a fake Update button.
+        assert!(cx.element_bounds(w, "title-update").is_none());
         // Activity bar: top views + Run + bottom remote/accounts/gear.
         let explorer = cx.element_bounds(w, "activity-Explorer").unwrap();
         let settings = cx.element_bounds(w, "activity-Settings").unwrap();
@@ -22292,6 +22514,108 @@ exports.activate = function () {
 }
 
 #[test]
+fn titlebar_back_and_forward_buttons_navigate_history() {
+    let dir = temp_dir("titlebar-nav");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, "alpha\nline two\nline three\n").unwrap();
+    std::fs::write(&b, "beta\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&a));
+        let w = h.id;
+        cx.draw(w);
+        let back = cx.element_bounds(w, "title-back").expect("back button");
+        cx.simulate_click(w, back.origin.x + back.size.width / 2.0, back.origin.y + back.size.height / 2.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(a.as_path()));
+
+        h.update(cx, |wb, _, cx| {
+            let idx = wb.active.unwrap();
+            wb.docs[idx].doc.set_cursor(Position::new(2, 0), false);
+            cx.notify();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, cx| {
+            wb.load_file(&b);
+            cx.notify();
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(b.as_path()));
+
+        let back = cx.element_bounds(w, "title-back").expect("back button");
+        cx.simulate_click(w, back.origin.x + back.size.width / 2.0, back.origin.y + back.size.height / 2.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.active_doc().unwrap().doc.path.as_deref(), Some(a.as_path()));
+            assert_eq!(wb.active_doc().unwrap().doc.cursor(), Position::new(2, 0));
+        }
+
+        let forward = cx.element_bounds(w, "title-forward").expect("forward button");
+        cx.simulate_click(
+            w,
+            forward.origin.x + forward.size.width / 2.0,
+            forward.origin.y + forward.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(b.as_path()));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn status_bar_extension_items_do_not_shrink_into_unreadable_labels() {
+    let dir = temp_dir("statusbar-crowded");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        let item = |text: &str, priority: i32| bucode::workbench::ExtStatusItem {
+            text: text.to_string(),
+            visible: true,
+            alignment: 1,
+            priority,
+            ..Default::default()
+        };
+        h.update(cx, |wb, _, cx| {
+            wb.ext_status_items.clear();
+            for i in 0..10 {
+                wb.ext_status_items.insert(
+                    format!("crowd-{i}"),
+                    item(&format!("Status Item {i:02} Ready"), 100 - i),
+                );
+            }
+            cx.notify();
+        });
+        cx.draw(w);
+        let first = cx
+            .element_bounds(w, "status-ext-crowd-0")
+            .expect("first status item");
+        assert!(
+            first.size.width >= 100.0,
+            "status item shrank instead of clipping overflow: {:?}",
+            first
+        );
+        let second = cx
+            .element_bounds(w, "status-ext-crowd-1")
+            .expect("second status item");
+        assert!(
+            second.size.width >= 100.0,
+            "second status item shrank: {:?}",
+            second
+        );
+        let cursor = cx.element_bounds(w, "status-cursor").expect("cursor item");
+        assert!(
+            cursor.origin.x + cursor.size.width <= 1281.0,
+            "right-side status items overflowed: {:?}",
+            cursor
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn key_context_tracks_workbench_visibility_and_editor_state() {
     let dir = temp_dir("context-keys");
     let file = dir.join("main.rs");
@@ -23653,10 +23977,19 @@ fn lsp_semantic_tokens_overlay_and_refresh_for_new_versions() {
                     && s.kind == bucode::model::syntax::TokenKind::Keyword
             }));
             assert!(spans.iter().any(|s| {
+                s.line == 0
+                    && s.start == 4
+                    && s.end == 9
+                    && s.kind == bucode::model::syntax::TokenKind::Function
+                    && s.modifiers
+                        == bucode::workbench::SEMANTIC_MODIFIER_DECLARATION
+            }));
+            assert!(spans.iter().any(|s| {
                 s.line == 1
                     && s.start == 4
                     && s.end == 9
                     && s.kind == bucode::model::syntax::TokenKind::Variable
+                    && s.modifiers == bucode::workbench::SEMANTIC_MODIFIER_READONLY
             }));
             assert!(spans.iter().any(|s| {
                 s.line == 1
@@ -23688,6 +24021,22 @@ fn lsp_semantic_tokens_overlay_and_refresh_for_new_versions() {
                 })
         });
         assert!(refreshed, "semantic tokens did not refresh for the new version");
+        assert!(
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.starts_with("request:textDocument/semanticTokens/full/delta:")),
+            "semantic tokens refresh did not use a delta request: {:?}",
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.starts_with("delta-edits:1:")),
+            "mock server did not emit a delta edit: {:?}",
+            wb(&h, cx).lsp_output
+        );
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
@@ -23957,7 +24306,9 @@ fn lsp_server_refresh_requests_repoll_document_features() {
                     >= 2
                 && output
                     .iter()
-                    .filter(|line| *line == "request:textDocument/semanticTokens/full")
+                    .filter(|line| {
+                        line.starts_with("request:textDocument/semanticTokens/full")
+                    })
                     .count()
                     >= 2
                 && output
@@ -24224,6 +24575,402 @@ fn lsp_document_highlights_and_links_render_and_open_target() {
 }
 
 #[test]
+fn lsp_linked_editing_renders_mirrors_edits_undo_and_clears_outside_reference() {
+    let dir = temp_dir("lsp-linked-editing");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "foo = foo + foo\nother = 1\n").unwrap();
+    let cfg = temp_config("lsp-linked-editing");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let linked = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.linked_editing_active()
+                && wb.docs[0].doc.linked_editing_ranges().len() == 3
+        });
+        assert!(
+            linked,
+            "linked editing ranges did not arrive; status={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.linked_editing_ranges(),
+            vec![
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 6), Position::new(0, 9)),
+                (Position::new(0, 12), Position::new(0, 15)),
+            ]
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "doc-linked-0").is_some());
+        assert!(cx.element_bounds(w, "doc-linked-1").is_some());
+        assert!(cx.element_bounds(w, "doc-linked-2").is_some());
+
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 3), false);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        type_str(cx, w, "x");
+        cx.draw(w);
+        let mirrored = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "foox = foox + foox\nother = 1\n"
+        });
+        assert!(
+            mirrored,
+            "linked edit did not mirror; text={:?} status={:?}",
+            wb(&h, cx).docs[0].doc.text(),
+            wb(&h, cx).status_message
+        );
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.linked_editing_ranges(),
+            vec![
+                (Position::new(0, 0), Position::new(0, 4)),
+                (Position::new(0, 7), Position::new(0, 11)),
+                (Position::new(0, 14), Position::new(0, 18)),
+            ]
+        );
+
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        let undone = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "foo = foo + foo\nother = 1\n"
+        });
+        assert!(
+            undone,
+            "linked edit undo failed; text={:?}",
+            wb(&h, cx).docs[0].doc.text()
+        );
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.linked_editing_ranges(),
+            vec![
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 6), Position::new(0, 9)),
+                (Position::new(0, 12), Position::new(0, 15)),
+            ]
+        );
+
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let cleared = pump_until(cx, w, &h, timeout, |wb| {
+            !wb.docs[0].doc.linked_editing_active()
+        });
+        assert!(
+            cleared,
+            "linked editing did not clear outside the reference range"
+        );
+        let requested = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("linked-editing:0:4"))
+        });
+        assert!(
+            requested,
+            "cursor move outside reference did not re-request; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lsp_call_and_type_hierarchy_palettes_navigate_and_back() {
+    use bucode::workbench::{HierarchyDirection, HierarchyKind};
+
+    let dir = temp_dir("lsp-hierarchy");
+    let file = dir.join("sample.py");
+    std::fs::write(
+        &file,
+        "def leaf():\n    return 1\n\n\ndef caller():\n    leaf()\n    leaf()\n\n\ndef main():\n    caller()\n\n\nclass Base:\n    pass\n\n\nclass Derived(Base):\n    pass\n\n\nclass Deeper(Derived):\n    pass\n",
+    )
+    .unwrap();
+    let cfg = temp_config("lsp-hierarchy");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_clients
+                .get(&bucode::model::syntax::Language::Python)
+                .is_some()
+        });
+        assert!(ready, "mock LSP did not start");
+
+        // A prepare response that arrives after the hierarchy was dismissed
+        // must be ignored (generation guard).
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.showCallHierarchy", window, cx);
+            wb.execute_command("view.command_palette", window, cx);
+        })
+        .unwrap();
+        let logged = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("hierarchy-prepare-call:leaf:0:4"))
+        });
+        assert!(
+            logged,
+            "hierarchy prepare was not requested; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        let settle = std::time::Instant::now();
+        while settle.elapsed() < std::time::Duration::from_millis(150) {
+            cx.run_pending();
+            cx.draw(w);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        {
+            let wb = wb(&h, cx);
+            assert!(
+                wb.hierarchy.is_none(),
+                "stale prepare response was not ignored"
+            );
+            assert!(
+                matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::Command),
+                "unrelated palette was replaced by stale hierarchy response"
+            );
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+
+        // Call hierarchy: leaf <- caller <- main with drill-down and back.
+        h.update(cx, |wb, window, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+            wb.execute_command("editor.showCallHierarchy", window, cx);
+            cx.notify();
+        })
+        .unwrap();
+        let opened = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::CallHierarchy)
+                && wb.hierarchy.as_ref().is_some_and(|state| {
+                    state.kind == HierarchyKind::Call
+                        && state.direction == HierarchyDirection::Incoming
+                        && state.current.name == "leaf"
+                        && state.relations.len() == 1
+                        && state.relations[0].item.name == "caller"
+                        && state.relations[0].ranges.len() == 2
+                })
+        });
+        assert!(
+            opened,
+            "call hierarchy did not open; status={:?} hierarchy={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).hierarchy,
+            wb(&h, cx).lsp_output
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "palette-item-0").is_some());
+        if let Overlay::Palette(state) = &wb(&h, cx).overlay {
+            assert_eq!(state.items.len(), 1);
+            assert_eq!(state.items[0].label, "caller");
+            assert!(
+                state.items[0].detail.contains("2 call sites"),
+                "detail={:?}",
+                state.items[0].detail
+            );
+            assert!(
+                state.items[0].detail.contains("sample.py:5"),
+                "detail={:?}",
+                state.items[0].detail
+            );
+        }
+
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let drilled = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::CallHierarchy)
+                && wb.hierarchy.as_ref().is_some_and(|state| {
+                    state.current.name == "caller"
+                        && state.direction == HierarchyDirection::Incoming
+                        && state.relations.len() == 1
+                        && state.relations[0].item.name == "main"
+                        && state.trail.len() == 1
+                })
+        });
+        assert!(
+            drilled,
+            "call hierarchy drill-down failed; status={:?} hierarchy={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).hierarchy
+        );
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor().line, 4);
+
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(
+                matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::CallHierarchy)
+            );
+            let state = wb.hierarchy.as_ref().expect("hierarchy restored");
+            assert_eq!(state.current.name, "leaf");
+            assert_eq!(state.direction, HierarchyDirection::Incoming);
+            assert_eq!(state.trail.len(), 0);
+            assert_eq!(state.relations.len(), 1);
+            assert_eq!(wb.docs[0].doc.cursor().line, 0);
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.hierarchy.is_none());
+            assert!(matches!(wb.overlay, Overlay::None));
+        }
+
+        // Outgoing calls through the VS Code alias.
+        h.update(cx, |wb, window, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(4, 9), false);
+            wb.execute_command("references-view.showOutgoingCalls", window, cx);
+            cx.notify();
+        })
+        .unwrap();
+        let outgoing = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::CallHierarchy)
+                && wb.hierarchy.as_ref().is_some_and(|state| {
+                    state.kind == HierarchyKind::Call
+                        && state.direction == HierarchyDirection::Outgoing
+                        && state.current.name == "caller"
+                        && state.relations.len() == 1
+                        && state.relations[0].item.name == "leaf"
+                        && state.relations[0].ranges.len() == 2
+                })
+        });
+        assert!(
+            outgoing,
+            "outgoing calls failed; status={:?} hierarchy={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).hierarchy
+        );
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).hierarchy.is_none());
+
+        // Type hierarchy: Derived -> supertype Base, then subtypes Derived ->
+        // Deeper, drill into Deeper, and back.
+        h.update(cx, |wb, window, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(17, 8), false);
+            wb.execute_command("editor.showTypeHierarchy", window, cx);
+            cx.notify();
+        })
+        .unwrap();
+        let type_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::TypeHierarchy)
+                && wb.hierarchy.as_ref().is_some_and(|state| {
+                    state.kind == HierarchyKind::Type
+                        && state.direction == HierarchyDirection::Supertypes
+                        && state.current.name == "Derived"
+                        && state.relations.len() == 1
+                        && state.relations[0].item.name == "Base"
+                })
+        });
+        assert!(
+            type_open,
+            "type hierarchy failed; status={:?} hierarchy={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).hierarchy,
+            wb(&h, cx).lsp_output
+        );
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.showSubtypes", window, cx);
+            cx.notify();
+        })
+        .unwrap();
+        let subtypes = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::TypeHierarchy)
+                && wb.hierarchy.as_ref().is_some_and(|state| {
+                    state.current.name == "Derived"
+                        && state.direction == HierarchyDirection::Subtypes
+                        && state.relations.len() == 1
+                        && state.relations[0].item.name == "Deeper"
+                })
+        });
+        assert!(
+            subtypes,
+            "subtypes failed; status={:?} hierarchy={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).hierarchy
+        );
+
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let type_drilled = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::TypeHierarchy)
+                && wb.hierarchy.as_ref().is_some_and(|state| {
+                    state.current.name == "Deeper"
+                        && state.direction == HierarchyDirection::Subtypes
+                        && state.relations.is_empty()
+                        && state.trail.len() == 1
+                })
+        });
+        assert!(
+            type_drilled,
+            "type hierarchy drill-down failed; status={:?} hierarchy={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).hierarchy
+        );
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor().line, 21);
+
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let state = wb.hierarchy.as_ref().expect("type hierarchy restored");
+            assert_eq!(state.current.name, "Derived");
+            assert_eq!(state.direction, HierarchyDirection::Subtypes);
+            assert_eq!(state.relations.len(), 1);
+            assert_eq!(state.relations[0].item.name, "Deeper");
+            assert_eq!(wb.docs[0].doc.cursor().line, 17);
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).hierarchy.is_none());
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn lsp_selection_range_provider_expands_and_shrinks() {
     use bucode::model::document::Selection;
 
@@ -24293,6 +25040,87 @@ fn lsp_selection_range_provider_expands_and_shrinks() {
             "selection did not shrink via provider; status={:?} selection={:?}",
             wb(&h, cx).status_message,
             wb(&h, cx).docs[0].doc.selection
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lsp_inlay_hint_width_participates_in_word_wrap() {
+    let dir = temp_dir("lsp-inlay-wrap");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "wrapme\n").unwrap();
+    let cfg = temp_config("lsp-inlay-wrap");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(
+            r#"{{ "editor.wordWrap": "on", "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#
+        ),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_clients
+                .get(&bucode::model::syntax::Language::Python)
+                .is_some()
+        });
+        assert!(ready, "mock LSP did not start");
+        let wrap_cols = wb(&h, cx).docs[0]
+            .wrap
+            .as_ref()
+            .expect("wrap layout built")
+            .wrap_cols;
+        assert!(wrap_cols >= 8, "unexpected wrap width {wrap_cols}");
+        let mut line = String::from("wrapme");
+        while line.chars().count() < wrap_cols {
+            line.push('x');
+        }
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0]
+                .doc
+                .apply_edit(Position::new(0, 0), Position::new(0, 6), &line);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let version = wb(&h, cx).docs[0].doc.version;
+        assert_eq!(
+            wb(&h, cx).docs[0].wrap.as_ref().unwrap().rows_for_line(0).len(),
+            1,
+            "line of exactly wrap_cols fits on one row before hints"
+        );
+        let wrapped = pump_until(cx, w, &h, timeout, |wb| {
+            let hints_ready = wb.docs[0]
+                .inlay_hints
+                .as_ref()
+                .is_some_and(|(hv, hints)| *hv == version && hints.len() == 1);
+            let wrap_ready = wb.docs[0]
+                .wrap
+                .as_ref()
+                .is_some_and(|wrap| wrap.rows_for_line(0).len() > 1);
+            hints_ready && wrap_ready
+        });
+        assert!(
+            wrapped,
+            "inlay hint width did not wrap the line; status={:?} hints={:?} rows={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].inlay_hints,
+            wb(&h, cx).docs[0]
+                .wrap
+                .as_ref()
+                .map(|wrap| wrap.rows_for_line(0).len())
         );
     });
     let _ = std::fs::remove_dir_all(&dir);

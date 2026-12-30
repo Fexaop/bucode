@@ -23,8 +23,8 @@ use super::extensions::expand_snippet;
 use super::icons;
 use super::{
     CodeLensSpan, EditorLayout, EditorSplit, FindCache, FocusArea, InlayHintSpan, OpenDoc,
-    Overlay, ScopeSymbolCache, SemanticTokenSpan, SidebarView, SplitOrientation, TEXT_PAD,
-    Workbench,
+    Overlay, SEMANTIC_MODIFIER_CLASSES, ScopeSymbolCache, SemanticTokenSpan, SidebarView,
+    SplitOrientation, TEXT_PAD, Workbench,
 };
 
 /// Per-group element ids must stay unique across split editor panes; the
@@ -266,22 +266,75 @@ fn token_class(kind: TokenKind) -> &'static str {
     }
 }
 
-/// Style group for adjacent tokens that share the same color in every theme.
-/// `Inherit` means the token uses `.code-line`'s own color and can be emitted
-/// as a bare text run instead of a styled element.
+/// Style group for adjacent tokens that share the same color in every theme,
+/// plus optional semantic-token modifier classes. A style with neither class
+/// nor modifiers uses `.code-line`'s own color and is emitted as a bare run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpanStyle {
-    Inherit,
-    Class(&'static str),
+struct SpanStyle {
+    class: Option<&'static str>,
+    modifiers: u16,
+}
+
+impl SpanStyle {
+    const INHERIT: Self = Self {
+        class: None,
+        modifiers: 0,
+    };
+
+    const fn class(class: &'static str) -> Self {
+        Self {
+            class: Some(class),
+            modifiers: 0,
+        }
+    }
+
+    fn with_modifiers(self, modifiers: u16) -> Self {
+        Self { modifiers, ..self }
+    }
+
+    fn class_string(self) -> String {
+        let mut out = String::new();
+        if let Some(class) = self.class {
+            out.push_str(class);
+        }
+        for (bit, class) in SEMANTIC_MODIFIER_CLASSES {
+            if self.modifiers & bit == 0 {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(class);
+        }
+        out
+    }
 }
 
 fn token_style(kind: TokenKind) -> SpanStyle {
     match kind {
-        TokenKind::Operator | TokenKind::Punctuation => SpanStyle::Inherit,
-        TokenKind::Function | TokenKind::Macro => SpanStyle::Class("tk-function"),
-        TokenKind::Property | TokenKind::Variable => SpanStyle::Class("tk-property"),
-        TokenKind::Constant | TokenKind::Link => SpanStyle::Class("tk-constant"),
-        _ => SpanStyle::Class(token_class(kind)),
+        TokenKind::Operator | TokenKind::Punctuation => SpanStyle::INHERIT,
+        TokenKind::Function | TokenKind::Macro => SpanStyle::class("tk-function"),
+        TokenKind::Property | TokenKind::Variable => SpanStyle::class("tk-property"),
+        TokenKind::Constant | TokenKind::Link => SpanStyle::class("tk-constant"),
+        _ => SpanStyle::class(token_class(kind)),
+    }
+}
+
+fn styled_span(style: SpanStyle, expanded: String, id: Option<String>) -> AnyElement {
+    if style.modifiers == 0 {
+        return match (id, style.class) {
+            (Some(id), Some(class)) => {
+                span().id(id).class(class).child(expanded).into_any_element()
+            }
+            (Some(id), None) => span().id(id).child(expanded).into_any_element(),
+            (None, Some(class)) => span().class(class).child(expanded).into_any_element(),
+            (None, None) => expanded.into_any_element(),
+        };
+    }
+    let class = style.class_string();
+    match id {
+        Some(id) => span().id(id).class(class).child(expanded).into_any_element(),
+        None => span().class(class).child(expanded).into_any_element(),
     }
 }
 
@@ -296,7 +349,7 @@ struct LineRun {
 
 /// Merge syntax-token runs with semantic-token overlays clipped to the visible
 /// row byte range `[start_byte, end_byte)`. Semantic tokens always win.
-fn inlay_width(hint: &InlayHintSpan) -> usize {
+pub(super) fn inlay_width(hint: &InlayHintSpan) -> usize {
     hint.label.chars().count()
         + usize::from(hint.padding_left)
         + usize::from(hint.padding_right)
@@ -399,7 +452,7 @@ fn build_line_runs(
             continue;
         }
         if ts > cursor {
-            base.push((cursor, ts, SpanStyle::Inherit));
+            base.push((cursor, ts, SpanStyle::INHERIT));
         }
         let s = ts.max(cursor);
         if te > s {
@@ -408,7 +461,7 @@ fn build_line_runs(
         cursor = cursor.max(te);
     }
     if cursor < end_byte {
-        base.push((cursor, end_byte, SpanStyle::Inherit));
+        base.push((cursor, end_byte, SpanStyle::INHERIT));
     }
 
     let mut boundaries: Vec<usize> = vec![start_byte, end_byte];
@@ -430,7 +483,12 @@ fn build_line_runs(
         if te <= ts {
             continue;
         }
-        clipped_semantic.push((ts, te, token_style(span.kind), idx));
+        clipped_semantic.push((
+            ts,
+            te,
+            token_style(span.kind).with_modifiers(span.modifiers),
+            idx,
+        ));
         boundaries.push(ts);
         boundaries.push(te);
     }
@@ -452,7 +510,7 @@ fn build_line_runs(
             .get(base_idx)
             .filter(|seg| seg.0 <= s && seg.1 >= e)
             .map(|seg| seg.2)
-            .unwrap_or(SpanStyle::Inherit);
+            .unwrap_or(SpanStyle::INHERIT);
         let sem_match = clipped_semantic
             .iter()
             .rev()
@@ -979,7 +1037,7 @@ impl Workbench {
         self.ensure_cursor_visible();
     }
 
-    fn multi_insert_text(&mut self, text: &str) {
+    pub(super) fn multi_insert_text(&mut self, text: &str) {
         self.multi_replace_text(text, true);
     }
 
@@ -3308,6 +3366,7 @@ impl Workbench {
         let wrap = self.docs[idx].wrap.take();
         let doc_highlights = std::mem::take(&mut self.docs[idx].doc_highlights);
         let doc_links = std::mem::take(&mut self.docs[idx].doc_links);
+        let linked_ranges = self.docs[idx].doc.linked_editing_ranges();
         let color_infos = std::mem::take(&mut self.docs[idx].color_infos);
         let row_count = wrap.as_ref().map(|w| w.row_count()).unwrap_or(line_count);
         let first_row =
@@ -3624,11 +3683,12 @@ impl Workbench {
                 }
             }
         }
-        // Provider document highlights (background fills under the text) and
-        // document-link underlines. Wrapped rows intersect the range the same
-        // way selection and find rects do.
+        // Provider document highlights (background fills under the text),
+        // linked-editing boxes and document-link underlines. Wrapped rows
+        // intersect the range the same way selection and find rects do.
         let mut highlight_seen: HashMap<usize, usize> = HashMap::new();
         let mut link_seen: HashMap<usize, usize> = HashMap::new();
+        let mut linked_seen: HashMap<usize, usize> = HashMap::new();
         for rv in &rows {
             let y = rv.row as f32 * LINE_H - scroll_y;
             let hints = inlay_by_line
@@ -3639,6 +3699,59 @@ impl Workbench {
                 .get(&rv.line)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            for (li, &(start, end)) in linked_ranges.iter().enumerate() {
+                let sl = start.line;
+                let el = end.line;
+                if rv.line < sl || rv.line > el {
+                    continue;
+                }
+                let sc_raw = if rv.line == sl { start.col } else { 0 };
+                let ec_raw = if rv.line == el { end.col } else { rv.line_len };
+                if ec_raw <= rv.start_col || sc_raw >= rv.end_col {
+                    continue;
+                }
+                let sc = sc_raw.max(rv.start_col);
+                let ec = ec_raw.min(rv.end_col);
+                if ec <= sc {
+                    continue;
+                }
+                let d0 = segment_disp(rv, sc)
+                    + inlay_shift_before(hints, rv.start_col, sc)
+                    + code_lens_shift(lenses, rv);
+                let d1 = segment_disp(rv, ec)
+                    + inlay_shift_before(hints, rv.start_col, ec)
+                    + code_lens_shift(lenses, rv);
+                let d1 = d1.max(d0 + 1);
+                let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
+                let w = (d1 - d0) as f32 * char_w;
+                let seen = linked_seen.entry(li).or_insert(0);
+                let id = if group == 0 {
+                    if *seen == 0 {
+                        format!("doc-linked-{li}")
+                    } else {
+                        format!("doc-linked-{li}-{}", rv.row)
+                    }
+                } else if *seen == 0 {
+                    format!("doc-linked-{li}-g{group}")
+                } else {
+                    format!("doc-linked-{li}-{}-g{group}", rv.row)
+                };
+                *seen += 1;
+                let class = if li == 0 {
+                    "doc-linked doc-linked-reference"
+                } else {
+                    "doc-linked"
+                };
+                rects.push(
+                    div()
+                        .id(id)
+                        .class(class)
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .h(px(LINE_H)),
+                );
+            }
             for (hi, hl) in doc_highlights.iter().enumerate() {
                 let sl = hl.range.start.line as usize;
                 let el = hl.range.end.line as usize;
@@ -3967,12 +4080,11 @@ impl Workbench {
                     }
                     let (expanded, next) = expand_tabs_with_width(&rv.text[s..e], *disp);
                     *disp = next;
-                    match style.unwrap_or(SpanStyle::Inherit) {
-                        SpanStyle::Inherit => spans.push(expanded.into_any_element()),
-                        SpanStyle::Class(c) => {
-                            spans.push(span().class(c).child(expanded).into_any_element())
-                        }
-                    }
+                    spans.push(styled_span(
+                        style.unwrap_or(SpanStyle::INHERIT),
+                        expanded,
+                        None,
+                    ));
                 };
                 let mut run_style: Option<SpanStyle> = None;
                 let mut run_start = start_byte;
@@ -4013,26 +4125,14 @@ impl Workbench {
                         disp = next;
                         expanded
                     };
-                    let class = match run.style {
-                        SpanStyle::Inherit => None,
-                        SpanStyle::Class(c) => Some(c),
-                    };
-                    if let Some(sem_idx) = run.sem {
-                        let id = if group == 0 {
+                    let id = run.sem.map(|sem_idx| {
+                        if group == 0 {
                             format!("sem-token-{}-{}", rv.row, sem_idx)
                         } else {
                             format!("sem-token-{}-{}-g{}", rv.row, sem_idx, group)
-                        };
-                        let mut token_el = span().id(id);
-                        if let Some(class) = class {
-                            token_el = token_el.class(class);
                         }
-                        spans.push(token_el.child(expanded).into_any_element());
-                    } else if let Some(class) = class {
-                        spans.push(span().class(class).child(expanded).into_any_element());
-                    } else {
-                        spans.push(expanded.into_any_element());
-                    }
+                    });
+                    spans.push(styled_span(run.style, expanded, id));
                 }
             } else {
                 let runs = build_line_runs(tokens, semantic, start_byte, end_byte, rv.line);
@@ -4075,16 +4175,12 @@ impl Workbench {
                         .get(run_idx)
                         .filter(|run| run.start <= s && run.end >= e)
                         .map(|run| (run.style, run.sem, run.start))
-                        .unwrap_or((SpanStyle::Inherit, None, s));
+                        .unwrap_or((SpanStyle::INHERIT, None, s));
                     let (expanded, next) =
                         expand_tabs_with_width(&rv.text[s..e], disp);
                     disp = next;
-                    let class = match style {
-                        SpanStyle::Inherit => None,
-                        SpanStyle::Class(c) => Some(c),
-                    };
-                    if let Some(sem_idx) = sem {
-                        let id = if group == 0 {
+                    let id = sem.map(|sem_idx| {
+                        if group == 0 {
                             if s == run_start {
                                 format!("sem-token-{}-{}", rv.row, sem_idx)
                             } else {
@@ -4094,17 +4190,9 @@ impl Workbench {
                             format!("sem-token-{}-{}-g{}", rv.row, sem_idx, group)
                         } else {
                             format!("sem-token-{}-{}-{}-g{}", rv.row, sem_idx, s, group)
-                        };
-                        let mut token_el = span().id(id);
-                        if let Some(class) = class {
-                            token_el = token_el.class(class);
                         }
-                        spans.push(token_el.child(expanded).into_any_element());
-                    } else if let Some(class) = class {
-                        spans.push(span().class(class).child(expanded).into_any_element());
-                    } else {
-                        spans.push(expanded.into_any_element());
-                    }
+                    });
+                    spans.push(styled_span(style, expanded, id));
                 }
                 while hint_ptr < row_hints.len() && row_hints[hint_ptr].0 <= end_byte {
                     let (_, idx, hint) = row_hints[hint_ptr];
@@ -5070,17 +5158,29 @@ mod tests {
             start: 3,
             end: 8,
             kind: TokenKind::Function,
+            modifiers: super::super::SEMANTIC_MODIFIER_DECLARATION
+                | super::super::SEMANTIC_MODIFIER_DEPRECATED,
         }];
         let runs = build_line_runs(&syntax, &semantic, 0, 12, 0);
         assert_eq!(runs.len(), 3);
         assert_eq!((runs[0].start, runs[0].end), (0, 3));
         assert!(runs[0].sem.is_none());
-        assert_eq!(runs[0].style, SpanStyle::Class("tk-keyword"));
+        assert_eq!(runs[0].style, SpanStyle::class("tk-keyword"));
         assert_eq!((runs[1].start, runs[1].end), (3, 8));
         assert_eq!(runs[1].sem, Some(0));
-        assert_eq!(runs[1].style, SpanStyle::Class("tk-function"));
+        assert_eq!(
+            runs[1].style,
+            SpanStyle::class("tk-function").with_modifiers(
+                super::super::SEMANTIC_MODIFIER_DECLARATION
+                    | super::super::SEMANTIC_MODIFIER_DEPRECATED
+            )
+        );
+        assert_eq!(
+            runs[1].style.class_string(),
+            "tk-function tk-sem-declaration tk-sem-deprecated"
+        );
         assert_eq!((runs[2].start, runs[2].end), (8, 12));
         assert!(runs[2].sem.is_none());
-        assert_eq!(runs[2].style, SpanStyle::Class("tk-keyword"));
+        assert_eq!(runs[2].style, SpanStyle::class("tk-keyword"));
     }
 }

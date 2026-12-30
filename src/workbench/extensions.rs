@@ -2019,6 +2019,7 @@ impl Workbench {
         use crate::services::lsp::LspRequestTag as Tag;
         Some(match tag {
             Tag::Completion { path, .. }
+            | Tag::CompletionResolve { path, .. }
             | Tag::Hover { path, .. }
             | Tag::Definition { path, .. }
             | Tag::Formatting { path, .. }
@@ -2033,15 +2034,24 @@ impl Workbench {
             | Tag::DocumentLink { path, .. }
             | Tag::OnTypeFormatting { path, .. }
             | Tag::SelectionRange { path, .. }
+            | Tag::LinkedEditingRange { path, .. }
             | Tag::DocumentColor { path, .. }
             | Tag::FoldingRange { path, .. }
             | Tag::SemanticTokens { path, .. }
+            | Tag::SemanticTokensDelta { path, .. }
             | Tag::InlayHints { path, .. }
             | Tag::InlayHintResolve { path, .. }
             | Tag::CodeLenses { path, .. }
             | Tag::CodeLensResolve { path, .. }
-            | Tag::ColorPresentation { path, .. } => path,
-            Tag::WorkspaceSymbol { .. } | Tag::ExecuteCommand { .. } => return None,
+            | Tag::ColorPresentation { path, .. }
+            | Tag::PrepareCallHierarchy { path, .. }
+            | Tag::PrepareTypeHierarchy { path, .. } => path,
+            Tag::WorkspaceSymbol { .. }
+            | Tag::ExecuteCommand { .. }
+            | Tag::CallHierarchyIncoming { .. }
+            | Tag::CallHierarchyOutgoing { .. }
+            | Tag::TypeHierarchySupertypes { .. }
+            | Tag::TypeHierarchySubtypes { .. } => return None,
         })
     }
 
@@ -4569,12 +4579,10 @@ impl Workbench {
             cx.notify();
             return;
         };
-        let summary = bound_webview_message_log(&message);
         if let Some(view) = self.ext_webview_views.get_mut(view_id) {
             push_bounded_webview_history(&mut view.sent_messages, message.clone());
         }
         host.webview_view_message(view_id, message);
-        self.status_message = Some(format!("Webview view sent: {summary}"));
         cx.notify();
     }
 
@@ -4589,12 +4597,10 @@ impl Workbench {
             cx.notify();
             return;
         };
-        let summary = bound_webview_message_log(&message);
         if let Some(panel) = self.ext_webviews.get_mut(panel_id) {
             push_bounded_webview_history(&mut panel.sent_messages, message.clone());
         }
         host.webview_message(panel_id, message);
-        self.status_message = Some(format!("Webview sent: {summary}"));
         cx.notify();
     }
 

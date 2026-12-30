@@ -97,6 +97,9 @@ fn render_quick_input_value(
 
 impl Workbench {
     pub(crate) fn open_palette(&mut self, mode: PaletteMode) {
+        if !mode.is_hierarchy() {
+            self.close_hierarchy();
+        }
         if mode != PaletteMode::QuickPick {
             self.cancel_ext_ui_prompts();
         }
@@ -656,6 +659,76 @@ impl Workbench {
                     ));
                 }
             }
+            PaletteMode::CallHierarchy | PaletteMode::TypeHierarchy => {
+                let root = self.workspace.root.clone();
+                let Some(state) = self.hierarchy.as_ref() else {
+                    return Vec::new();
+                };
+                let call_hierarchy = state.kind == super::HierarchyKind::Call;
+                for (idx, relation) in state.relations.iter().enumerate() {
+                    let label = if relation.item.name.is_empty() {
+                        "(unnamed)".to_string()
+                    } else {
+                        relation.item.name.clone()
+                    };
+                    let mut detail = String::new();
+                    if relation.item.kind != 0 {
+                        detail.push_str(crate::services::lsp::symbol_kind_label(relation.item.kind));
+                    }
+                    if !relation.item.detail.is_empty() {
+                        if !detail.is_empty() {
+                            detail.push_str(" · ");
+                        }
+                        detail.push_str(&relation.item.detail);
+                    }
+                    if let Some(path) = &relation.item.path {
+                        if !detail.is_empty() {
+                            detail.push_str(" · ");
+                        }
+                        let rel = relative_path_cow(path, root.as_deref());
+                        detail.push_str(&format!(
+                            "{}:{}",
+                            rel,
+                            relation.item.selection.start.line + 1
+                        ));
+                    }
+                    if call_hierarchy {
+                        if !detail.is_empty() {
+                            detail.push_str(" · ");
+                        }
+                        let sites = relation.ranges.len();
+                        detail.push_str(&format!(
+                            "{sites} call site{}",
+                            if sites == 1 { "" } else { "s" }
+                        ));
+                    }
+                    let payload = PalettePayload::Hierarchy(idx);
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
             PaletteMode::CodeActions => {
                 for (idx, action) in self.code_actions.iter().enumerate() {
                     let label = action.title.clone();
@@ -993,6 +1066,10 @@ impl Workbench {
                         );
                     }
                 }
+                PalettePayload::Hierarchy(relation_idx) => {
+                    self.hierarchy_navigate(relation_idx, cx);
+                    return;
+                }
                 PalettePayload::ExtQuickPick(idx) => {
                     self.resolve_ext_quick_pick(Some(idx));
                     return;
@@ -1014,6 +1091,15 @@ impl Workbench {
         let ctrl = mods.control || mods.alt;
         match key {
             "Escape" => {
+                if matches!(
+                    &self.overlay,
+                    Overlay::Palette(state) if state.mode.is_hierarchy()
+                ) {
+                    if self.hierarchy_back(cx) {
+                        return;
+                    }
+                    self.close_hierarchy();
+                }
                 if matches!(
                     &self.overlay,
                     Overlay::Palette(state) if state.mode == PaletteMode::QuickPick
@@ -1837,6 +1923,17 @@ impl Workbench {
             PaletteMode::Symbols => "Go to symbol in editor".to_string(),
             PaletteMode::References => "Select reference".to_string(),
             PaletteMode::CodeActions => "Select a code action".to_string(),
+            PaletteMode::CallHierarchy | PaletteMode::TypeHierarchy => self
+                .hierarchy
+                .as_ref()
+                .map(|state| {
+                    format!(
+                        "{} for {} (Escape to go back)",
+                        state.direction.label(),
+                        state.current.name
+                    )
+                })
+                .unwrap_or_else(|| "Select a hierarchy item".to_string()),
             PaletteMode::DebugConfigs => "Select a debug configuration".to_string(),
             PaletteMode::DebugInputPick => self
                 .debug
