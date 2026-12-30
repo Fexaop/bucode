@@ -290,7 +290,7 @@ UI, folder/remote scopes, schema metadata/validation, profile sync, and
 | Notifications | partial | Severity, actions, dedupe, notification center history with severity filter/clear/read state, persisted do-not-show-again, source labels, notification-location progress toasts with cancellation; per-toast timers/settings and source attribution for extension API messages gaps. |
 | Output channels | partial | Separate bounded per-channel buffers with selector, extension append/clear/show selection, clear, text filter, severity threshold, timestamps; per-channel filter persistence, lock/word-wrap, and channel list management gaps. |
 | Source control | partial | Core git CLI flows: statuses, staging, commit, branches, diff preview; partial staging, stash/rebase, multi-repo gaps. |
-| Debug | partial | Primary session plus compounds, breakpoints, variables, watch, console; remaining reverse requests and settings UI gaps. |
+| Debug | partial | Primary session plus compounds, breakpoints, variables, watch, console, exceptionInfo/loadedSources and capabilities events; remaining reverse requests and settings UI gaps. |
 | Terminal | partial | PTY-backed VT100, tabs via task/extension terminals; profiles, splits, reflow/search, mouse reporting gaps. |
 | Tasks | partial | `tasks.json` with per-task platform overrides, local `problemMatcher` declarations/inline/built-in catalogs producing Problems diagnostics, extension matchers, custom execution; `applyTo`/search-location matcher modes and extension task dependency composition gaps. |
 | Testing / Comments / Notebooks | gap | Core UI surfaces and extension contracts still to be built. |

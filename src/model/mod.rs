@@ -59,6 +59,7 @@ pub fn read_text_file_limited(path: &Path, max_bytes: u64) -> std::io::Result<St
 
 pub mod commands;
 pub mod debug;
+pub mod diff;
 pub mod document;
 pub mod extension_state;
 pub mod fuzzy;

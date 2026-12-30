@@ -21,7 +21,7 @@ use crate::model::launch::{
 use crate::model::task::{TaskDefinition, TaskPlan, resolve_task_plan_tree};
 use crate::services::dap::{
     DapCallback, DapClient, DapEvent, DapResponse, DapReverseRequest, DapSpec,
-    connect_server_async,
+    connect_server_async, decode_event_body,
 };
 use crate::services::exthost::{ExtDebugSession, ExtHostMessage};
 
@@ -34,6 +34,9 @@ const MAX_DEBUG_OUTPUT_LINE_BYTES: usize = 2048;
 const MAX_DEBUG_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_BREAKPOINT_LOG_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_WATCH_EXPRESSIONS: usize = 100;
+const MAX_LOADED_SOURCES: usize = 2048;
+const MAX_EXCEPTION_DETAIL_NODES: usize = 32;
+const MAX_EXCEPTION_DETAIL_DEPTH: usize = 8;
 pub const VARIABLE_PAGE_SIZE: usize = 100;
 const COMPOUND_GENERATION_BIT: u64 = 1 << 63;
 
@@ -79,6 +82,33 @@ pub struct DapVariable {
     pub variables_reference: i64,
     pub indexed_variables: Option<usize>,
     pub named_variables: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DapLoadedSource {
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub source_reference: Option<i64>,
+    pub origin: Option<String>,
+    pub presentation_hint: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DapExceptionDetails {
+    pub type_name: Option<String>,
+    pub full_type_name: Option<String>,
+    pub message: Option<String>,
+    pub stack_trace: Option<String>,
+    pub evaluate_name: Option<String>,
+    pub inner: Vec<DapExceptionDetails>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DapExceptionInfo {
+    pub exception_id: String,
+    pub break_mode: String,
+    pub description: Option<String>,
+    pub details: Option<DapExceptionDetails>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -532,6 +562,7 @@ struct PausedStateSnapshot {
     variable_paging: HashMap<i64, VariablePaging>,
     stop_hit_ids: Vec<i64>,
     pending_bp_check: Option<PendingBreakpointCheck>,
+    exception_info: Option<DapExceptionInfo>,
     watch: Option<Vec<WatchEntry>>,
 }
 
@@ -545,6 +576,10 @@ struct AdapterCapabilities {
     conditional_breakpoints: bool,
     hit_conditional_breakpoints: bool,
     log_points: bool,
+    exception_info: bool,
+    loaded_sources: bool,
+    step_back: bool,
+    stepping_granularity: bool,
 }
 
 impl Default for AdapterCapabilities {
@@ -558,6 +593,10 @@ impl Default for AdapterCapabilities {
             conditional_breakpoints: false,
             hit_conditional_breakpoints: false,
             log_points: true,
+            exception_info: false,
+            loaded_sources: false,
+            step_back: false,
+            stepping_granularity: false,
         }
     }
 }
@@ -587,6 +626,309 @@ impl AdapterCapabilities {
             // Preserve visible behavior for adapters that omit this optional
             // capability; only an explicit `false` disables log points.
             log_points: caps.supports_log_points.unwrap_or(true),
+            exception_info: caps.supports_exception_info_request.unwrap_or(false),
+            loaded_sources: caps.supports_loaded_sources_request.unwrap_or(false),
+            step_back: caps.supports_step_back.unwrap_or(false),
+            stepping_granularity: caps.supports_stepping_granularity.unwrap_or(false),
+        }
+    }
+}
+
+fn normalize_completion_triggers(triggers: Option<&[String]>) -> Vec<String> {
+    let triggers: Vec<String> = triggers
+        .unwrap_or(&[])
+        .iter()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .collect();
+    if triggers.is_empty() {
+        vec![".".to_string()]
+    } else {
+        triggers
+    }
+}
+
+/// Merge a `capabilities` event into the primary session, preserving fields
+/// that the adapter omitted and the user's exception filter selection.
+fn merge_primary_capabilities(state: &mut DebugState, caps: &dapts::Capabilities) {
+    if let Some(v) = caps.supports_configuration_done_request {
+        state.supports_config_done = v;
+    }
+    if let Some(v) = caps.supports_completions_request {
+        state.supports_completions_request = v;
+    }
+    if let Some(triggers) = caps.completion_trigger_characters.as_deref() {
+        state.console_completion_triggers = normalize_completion_triggers(Some(triggers));
+    }
+    if let Some(v) = caps.supports_function_breakpoints {
+        state.supports_function_breakpoints = v;
+    }
+    if let Some(v) = caps.supports_data_breakpoints {
+        state.supports_data_breakpoints = v;
+    }
+    if let Some(v) = caps.supports_conditional_breakpoints {
+        state.supports_conditional_breakpoints = v;
+    }
+    if let Some(v) = caps.supports_hit_conditional_breakpoints {
+        state.supports_hit_conditional_breakpoints = v;
+    }
+    if let Some(v) = caps.supports_log_points {
+        state.supports_log_points = v;
+    }
+    if let Some(v) = caps.supports_exception_info_request {
+        state.supports_exception_info_request = v;
+    }
+    if let Some(v) = caps.supports_loaded_sources_request {
+        state.supports_loaded_sources_request = v;
+    }
+    if let Some(v) = caps.supports_step_back {
+        state.supports_step_back = v;
+    }
+    if let Some(v) = caps.supports_stepping_granularity {
+        state.supports_stepping_granularity = v;
+    }
+    if let Some(items) = caps.exception_breakpoint_filters.as_deref() {
+        let previous = state.exception_filters.clone();
+        state.exception_filters = parse_exception_filters(Some(items), &previous, &previous);
+    }
+}
+
+/// Merge a `capabilities` event into a compound child without clearing
+/// capabilities or exception filter selection from fields the event omits.
+fn merge_child_capabilities(
+    child: &mut CompoundChild,
+    caps: &dapts::Capabilities,
+    primary_filters: &[ExceptionFilter],
+) {
+    if let Some(v) = caps.supports_configuration_done_request {
+        child.supports_config_done = v;
+    }
+    if let Some(v) = caps.supports_completions_request {
+        child.supports_completions_request = v;
+    }
+    if let Some(triggers) = caps.completion_trigger_characters.as_deref() {
+        child.console_completion_triggers = normalize_completion_triggers(Some(triggers));
+    }
+    if let Some(v) = caps.supports_function_breakpoints {
+        child.supports_function_breakpoints = v;
+    }
+    if let Some(v) = caps.supports_data_breakpoints {
+        child.supports_data_breakpoints = v;
+    }
+    if let Some(v) = caps.supports_conditional_breakpoints {
+        child.supports_conditional_breakpoints = v;
+    }
+    if let Some(v) = caps.supports_hit_conditional_breakpoints {
+        child.supports_hit_conditional_breakpoints = v;
+    }
+    if let Some(v) = caps.supports_log_points {
+        child.supports_log_points = v;
+    }
+    if let Some(v) = caps.supports_exception_info_request {
+        child.supports_exception_info_request = v;
+    }
+    if let Some(v) = caps.supports_loaded_sources_request {
+        child.supports_loaded_sources_request = v;
+    }
+    if let Some(v) = caps.supports_step_back {
+        child.supports_step_back = v;
+    }
+    if let Some(v) = caps.supports_stepping_granularity {
+        child.supports_stepping_granularity = v;
+    }
+    if let Some(items) = caps.exception_breakpoint_filters.as_deref() {
+        let previous = child.exception_filters.clone();
+        child.exception_filters =
+            parse_exception_filters(Some(items), primary_filters, &previous);
+    }
+}
+
+fn bound_dap_string(value: &str) -> String {
+    bound_debug_line(value)
+}
+
+fn parse_dap_exception_details(
+    details: &dapts::ExceptionDetails,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<DapExceptionDetails> {
+    if depth > MAX_EXCEPTION_DETAIL_DEPTH || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let mut inner = Vec::new();
+    if let Some(items) = details.inner_exception.as_deref() {
+        for item in items {
+            if *budget == 0 {
+                break;
+            }
+            if let Some(parsed) = parse_dap_exception_details(item, depth + 1, budget) {
+                inner.push(parsed);
+            }
+        }
+    }
+    let parse = |value: &Option<String>| value.as_deref().map(bound_dap_string);
+    Some(DapExceptionDetails {
+        type_name: parse(&details.type_name),
+        full_type_name: parse(&details.full_type_name),
+        message: parse(&details.message),
+        stack_trace: parse(&details.stack_trace),
+        evaluate_name: parse(&details.evaluate_name),
+        inner,
+    })
+}
+
+fn parse_dap_exception_info(resp: &DapResponse) -> Option<DapExceptionInfo> {
+    let response = resp.decode_body::<dapts::request::ExceptionInfo>().ok()?;
+    let break_mode = match response.break_mode {
+        dapts::ExceptionBreakMode::Never => "never",
+        dapts::ExceptionBreakMode::Always => "always",
+        dapts::ExceptionBreakMode::Unhandled => "unhandled",
+        dapts::ExceptionBreakMode::UserUnhandled => "userUnhandled",
+    };
+    let mut budget = MAX_EXCEPTION_DETAIL_NODES;
+    let details = response
+        .details
+        .as_ref()
+        .and_then(|details| parse_dap_exception_details(details, 0, &mut budget));
+    Some(DapExceptionInfo {
+        exception_id: bound_dap_string(&response.exception_id),
+        break_mode: break_mode.to_string(),
+        description: response.description.as_deref().map(bound_dap_string),
+        details,
+    })
+}
+
+fn format_exception_details(details: &DapExceptionDetails, lines: &mut Vec<String>, depth: usize) {
+    if depth > MAX_EXCEPTION_DETAIL_DEPTH || lines.len() >= MAX_EXCEPTION_DETAIL_NODES {
+        return;
+    }
+    let label = details
+        .type_name
+        .as_deref()
+        .or(details.full_type_name.as_deref())
+        .unwrap_or("Exception");
+    let message = details.message.as_deref().unwrap_or("");
+    if message.is_empty() {
+        lines.push(bound_debug_line(&format!("  {label}")));
+    } else {
+        lines.push(bound_debug_line(&format!("  {label}: {message}")));
+    }
+    for inner in &details.inner {
+        format_exception_details(inner, lines, depth + 1);
+    }
+}
+
+fn format_dap_exception_info(info: &DapExceptionInfo) -> Vec<String> {
+    let headline = info
+        .description
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .or_else(|| info.details.as_ref().and_then(|d| d.message.as_deref()))
+        .unwrap_or(info.exception_id.as_str());
+    let mut lines = vec![bound_debug_line(&format!(
+        "[exception] {headline} (mode: {}, id: {})",
+        info.break_mode, info.exception_id
+    ))];
+    if let Some(details) = info.details.as_ref() {
+        format_exception_details(details, &mut lines, 0);
+        if let Some(trace) = details.stack_trace.as_deref().filter(|s| !s.trim().is_empty()) {
+            for line in trace.lines().take(8) {
+                lines.push(bound_debug_line(&format!("  {line}")));
+            }
+        }
+    }
+    lines
+}
+
+fn parse_dap_loaded_sources(resp: &DapResponse) -> Vec<DapLoadedSource> {
+    let Ok(response) = resp.decode_body::<dapts::request::LoadedSources>() else {
+        return Vec::new();
+    };
+    response
+        .sources
+        .into_iter()
+        .filter_map(loaded_source_from_dap)
+        .take(MAX_LOADED_SOURCES)
+        .collect()
+}
+
+fn loaded_source_from_dap(source: dapts::Source) -> Option<DapLoadedSource> {
+    let path = source
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let name = source
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            path.as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .or_else(|| {
+            source
+                .source_reference
+                .map(|reference| format!("source {reference}"))
+        })?;
+    let presentation_hint = source.presentation_hint.and_then(|hint| match hint {
+        dapts::SourcePresentationHint::Normal => Some("normal".to_string()),
+        dapts::SourcePresentationHint::Emphasize => Some("emphasize".to_string()),
+        dapts::SourcePresentationHint::Deemphasize => Some("deemphasize".to_string()),
+        dapts::SourcePresentationHint::Unknown => None,
+    });
+    Some(DapLoadedSource {
+        name: bound_dap_string(&name),
+        path,
+        source_reference: source.source_reference.map(i64::from),
+        origin: source.origin.as_deref().map(bound_dap_string),
+        presentation_hint,
+    })
+}
+
+fn loaded_source_matches(a: &DapLoadedSource, b: &DapLoadedSource) -> bool {
+    match (&a.path, &b.path) {
+        (Some(a_path), Some(b_path)) => {
+            normalize_debug_path(a_path) == normalize_debug_path(b_path)
+        }
+        (None, None) => match (a.source_reference, b.source_reference) {
+            (Some(a_ref), Some(b_ref)) => a_ref == b_ref,
+            _ => a.name == b.name,
+        },
+        _ => false,
+    }
+}
+
+fn upsert_loaded_source(sources: &mut Vec<DapLoadedSource>, source: DapLoadedSource) {
+    if let Some(index) = sources
+        .iter()
+        .position(|existing| loaded_source_matches(existing, &source))
+    {
+        sources[index] = source;
+        return;
+    }
+    if sources.len() >= MAX_LOADED_SOURCES {
+        sources.remove(0);
+    }
+    sources.push(source);
+}
+
+fn apply_loaded_source_event(sources: &mut Vec<DapLoadedSource>, event: dapts::LoadedSourceEvent) {
+    match event.reason {
+        dapts::LoadedSourceEventReason::New | dapts::LoadedSourceEventReason::Changed => {
+            if let Some(source) = loaded_source_from_dap(event.source) {
+                upsert_loaded_source(sources, source);
+            }
+        }
+        dapts::LoadedSourceEventReason::Removed => {
+            if let Some(source) = loaded_source_from_dap(event.source) {
+                sources.retain(|existing| !loaded_source_matches(existing, &source));
+            }
         }
     }
 }
@@ -871,6 +1213,7 @@ fn is_paused_scoped_pending(pending: &DapPending) -> bool {
             | DapPending::EvaluateBpCondition
             | DapPending::EvaluateBpLog
             | DapPending::SetVariable
+            | DapPending::ExceptionInfo
     )
 }
 
@@ -953,6 +1296,7 @@ fn capture_primary_paused(debug: &DebugState) -> PausedStateSnapshot {
         variable_paging: debug.variable_paging.clone(),
         stop_hit_ids: debug.stop_hit_ids.clone(),
         pending_bp_check: debug.pending_bp_check.clone(),
+        exception_info: debug.exception_info.clone(),
         watch: Some(debug.watch.clone()),
     }
 }
@@ -969,6 +1313,7 @@ fn restore_primary_paused(debug: &mut DebugState, snapshot: PausedStateSnapshot)
     debug.variable_paging = snapshot.variable_paging;
     debug.stop_hit_ids = snapshot.stop_hit_ids;
     debug.pending_bp_check = snapshot.pending_bp_check;
+    debug.exception_info = snapshot.exception_info;
     if let Some(watch) = snapshot.watch {
         debug.watch = watch;
     }
@@ -987,6 +1332,7 @@ fn capture_child_paused(child: &CompoundChild, watch: &[WatchEntry]) -> PausedSt
         variable_paging: child.variable_paging.clone(),
         stop_hit_ids: child.stop_hit_ids.clone(),
         pending_bp_check: child.pending_bp_check.clone(),
+        exception_info: child.exception_info.clone(),
         watch: Some(watch.to_vec()),
     }
 }
@@ -1007,6 +1353,7 @@ fn restore_child_paused(
     child.variable_paging = snapshot.variable_paging;
     child.stop_hit_ids = snapshot.stop_hit_ids;
     child.pending_bp_check = snapshot.pending_bp_check;
+    child.exception_info = snapshot.exception_info;
     if let Some(saved_watch) = snapshot.watch {
         *watch = saved_watch;
     }
@@ -1107,6 +1454,8 @@ enum DapPending {
     SetFunctionBreakpoints,
     SetDataBreakpoints,
     DataBreakpointInfo,
+    ExceptionInfo,
+    LoadedSources,
     Continue,
     Next,
     StepIn,
@@ -1378,6 +1727,12 @@ pub struct CompoundChild {
     supports_completions_request: bool,
     console_completion_triggers: Vec<String>,
     exception_filters: Vec<ExceptionFilter>,
+    pub supports_exception_info_request: bool,
+    pub supports_loaded_sources_request: bool,
+    pub supports_step_back: bool,
+    pub supports_stepping_granularity: bool,
+    pub loaded_sources: Vec<DapLoadedSource>,
+    pub exception_info: Option<DapExceptionInfo>,
 }
 
 impl CompoundChild {
@@ -1391,6 +1746,10 @@ impl CompoundChild {
             conditional_breakpoints: self.supports_conditional_breakpoints,
             hit_conditional_breakpoints: self.supports_hit_conditional_breakpoints,
             log_points: self.supports_log_points,
+            exception_info: self.supports_exception_info_request,
+            loaded_sources: self.supports_loaded_sources_request,
+            step_back: self.supports_step_back,
+            stepping_granularity: self.supports_stepping_granularity,
         }
     }
 
@@ -1405,6 +1764,7 @@ impl CompoundChild {
             .retain(|_, pending| !is_paused_scoped_pending(pending));
         self.pending_set_variables.clear();
         self.pending_bp_check = None;
+        self.exception_info = None;
     }
 
     fn child_counts(&self, reference: i64) -> (Option<usize>, Option<usize>) {
@@ -1483,6 +1843,12 @@ pub struct DebugState {
     pub function_breakpoints: Vec<FunctionBreakpoint>,
     pub data_breakpoints: Vec<DataBreakpoint>,
     pub exception_filters: Vec<ExceptionFilter>,
+    pub loaded_sources: Vec<DapLoadedSource>,
+    pub exception_info: Option<DapExceptionInfo>,
+    pub supports_exception_info_request: bool,
+    pub supports_loaded_sources_request: bool,
+    pub supports_step_back: bool,
+    pub supports_stepping_granularity: bool,
     pub supports_function_breakpoints: bool,
     pub supports_data_breakpoints: bool,
     supports_conditional_breakpoints: bool,
@@ -1571,6 +1937,12 @@ impl Default for DebugState {
             function_breakpoints: Vec::new(),
             data_breakpoints: Vec::new(),
             exception_filters: Vec::new(),
+            loaded_sources: Vec::new(),
+            exception_info: None,
+            supports_exception_info_request: false,
+            supports_loaded_sources_request: false,
+            supports_step_back: false,
+            supports_stepping_granularity: false,
             supports_function_breakpoints: false,
             supports_data_breakpoints: false,
             supports_conditional_breakpoints: false,
@@ -1714,6 +2086,10 @@ impl DebugState {
             conditional_breakpoints: self.supports_conditional_breakpoints,
             hit_conditional_breakpoints: self.supports_hit_conditional_breakpoints,
             log_points: self.supports_log_points,
+            exception_info: self.supports_exception_info_request,
+            loaded_sources: self.supports_loaded_sources_request,
+            step_back: self.supports_step_back,
+            stepping_granularity: self.supports_stepping_granularity,
         }
     }
 
@@ -2057,6 +2433,7 @@ impl DebugState {
             .retain(|_, pending| !is_paused_scoped_pending(pending));
         self.pending_set_variables.clear();
         self.pending_bp_check = None;
+        self.exception_info = None;
         self.reset_watch_results();
     }
 
@@ -2087,6 +2464,12 @@ impl DebugState {
         self.threads.clear();
         self.clear_pending_requests();
         self.function_condition_target = None;
+        self.loaded_sources.clear();
+        self.exception_info = None;
+        self.supports_exception_info_request = false;
+        self.supports_loaded_sources_request = false;
+        self.supports_step_back = false;
+        self.supports_stepping_granularity = false;
         self.supports_function_breakpoints = false;
         self.supports_data_breakpoints = false;
         self.supports_conditional_breakpoints = false;
@@ -5886,6 +6269,12 @@ impl Workbench {
             supports_completions_request: false,
             console_completion_triggers: vec![".".to_string()],
             exception_filters: Vec::new(),
+            supports_exception_info_request: false,
+            supports_loaded_sources_request: false,
+            supports_step_back: false,
+            supports_stepping_granularity: false,
+            loaded_sources: Vec::new(),
+            exception_info: None,
         });
         self.debug.push_output(&format!(
             "Debug adapter '{}' started for {} (compound)",
@@ -6729,6 +7118,10 @@ impl Workbench {
                         self.debug.supports_hit_conditional_breakpoints =
                             caps.hit_conditional_breakpoints;
                         self.debug.supports_log_points = caps.log_points;
+                        self.debug.supports_exception_info_request = caps.exception_info;
+                        self.debug.supports_loaded_sources_request = caps.loaded_sources;
+                        self.debug.supports_step_back = caps.step_back;
+                        self.debug.supports_stepping_granularity = caps.stepping_granularity;
                         let previous = self.debug.exception_filters.clone();
                         self.debug.exception_filters = parse_exception_filters(
                             capabilities.exception_breakpoint_filters.as_deref(),
@@ -6749,6 +7142,12 @@ impl Workbench {
                         if let Some(client) = self.debug.client.clone() {
                             let seq = client.request_typed::<dapts::request::Threads>(&());
                             self.debug.pending.insert(seq, DapPending::Threads);
+                            if self.debug.supports_loaded_sources_request {
+                                let seq = client.request_typed::<dapts::request::LoadedSources>(
+                                    &dapts::LoadedSourcesArguments,
+                                );
+                                self.debug.pending.insert(seq, DapPending::LoadedSources);
+                            }
                         }
                     }
                     DapPending::ConfigurationDone => {
@@ -6993,6 +7392,21 @@ impl Workbench {
                         let fallback = pending_data_req.unwrap_or_default();
                         self.debug_apply_data_breakpoint_info(&resp, &fallback, cx);
                     }
+                    DapPending::ExceptionInfo => {
+                        if let Some(info) = parse_dap_exception_info(&resp) {
+                            let lines = format_dap_exception_info(&info);
+                            for line in &lines {
+                                self.debug.push_output(line);
+                            }
+                            if let Some(headline) = lines.first() {
+                                self.status_message = Some(headline.clone());
+                            }
+                            self.debug.exception_info = Some(info);
+                        }
+                    }
+                    DapPending::LoadedSources => {
+                        self.debug.loaded_sources = parse_dap_loaded_sources(&resp);
+                    }
                     DapPending::Ignore
                     | DapPending::Continue
                     | DapPending::Next
@@ -7017,6 +7431,7 @@ impl Workbench {
                         .and_then(|v| v.as_str())
                         .unwrap_or("breakpoint")
                         .to_string();
+                    let is_exception = reason == "exception";
                     self.debug.pending_bp_check = None;
                     self.debug.stop_hit_ids = body
                         .get("hitBreakpointIds")
@@ -7042,6 +7457,14 @@ impl Workbench {
                             let args = dap_stack_trace_args(thread_id);
                             let seq = client.request_typed::<dapts::request::StackTrace>(&args);
                             self.debug.pending.insert(seq, DapPending::StackTrace);
+                            if is_exception && self.debug.supports_exception_info_request {
+                                let args = dapts::ExceptionInfoArguments {
+                                    thread_id: dap_thread_id(thread_id),
+                                };
+                                let seq =
+                                    client.request_typed::<dapts::request::ExceptionInfo>(&args);
+                                self.debug.pending.insert(seq, DapPending::ExceptionInfo);
+                            }
                         }
                     } else if let Some(client) = self.debug.client.clone() {
                         let seq = client.request_typed::<dapts::request::Threads>(&());
@@ -7115,8 +7538,17 @@ impl Workbench {
                         }
                     }
                 }
-                "module" | "loadedSource" | "thread" | "process" | "capabilities" | "memory"
-                | "invalidated" => {}
+                "capabilities" => {
+                    if let Ok(event) = decode_event_body::<dapts::event::Capabilities>(&body) {
+                        merge_primary_capabilities(&mut self.debug, &event.capabilities);
+                    }
+                }
+                "loadedSource" => {
+                    if let Ok(event) = decode_event_body::<dapts::event::LoadedSource>(&body) {
+                        apply_loaded_source_event(&mut self.debug.loaded_sources, event);
+                    }
+                }
+                "module" | "thread" | "process" | "memory" | "invalidated" => {}
                 _ => self.debug_forward_custom_event(&event, &body),
             },
         }
@@ -7643,6 +8075,10 @@ impl Workbench {
                         child.supports_hit_conditional_breakpoints =
                             caps.hit_conditional_breakpoints;
                         child.supports_log_points = caps.log_points;
+                        child.supports_exception_info_request = caps.exception_info;
+                        child.supports_loaded_sources_request = caps.loaded_sources;
+                        child.supports_step_back = caps.step_back;
+                        child.supports_stepping_granularity = caps.stepping_granularity;
                         let previous_filters = child.exception_filters.clone();
                         child.exception_filters = parse_exception_filters(
                             capabilities.exception_breakpoint_filters.as_deref(),
@@ -7666,7 +8102,27 @@ impl Workbench {
                             child.launch_sent = true;
                         }
                     }
-                    DapPending::Launch | DapPending::ConfigurationDone => {
+                    DapPending::Launch => {
+                        let (client, request_loaded) = {
+                            let child = &mut self.debug.compound_children[index];
+                            if child.status == DebugStatus::Starting {
+                                child.status = DebugStatus::Running;
+                            }
+                            (
+                                child.client.clone(),
+                                child.supports_loaded_sources_request,
+                            )
+                        };
+                        if request_loaded {
+                            let seq = client.request_typed::<dapts::request::LoadedSources>(
+                                &dapts::LoadedSourcesArguments,
+                            );
+                            if let Some(child) = self.debug.compound_children.get_mut(index) {
+                                child.pending.insert(seq, DapPending::LoadedSources);
+                            }
+                        }
+                    }
+                    DapPending::ConfigurationDone => {
                         let child = &mut self.debug.compound_children[index];
                         if child.status == DebugStatus::Starting {
                             child.status = DebugStatus::Running;
@@ -7932,6 +8388,28 @@ impl Workbench {
                             &resp,
                         );
                     }
+                    DapPending::ExceptionInfo => {
+                        if let Some(info) = parse_dap_exception_info(&resp) {
+                            let lines = format_dap_exception_info(&info);
+                            for line in &lines {
+                                self.debug.push_output(&format!("[{name}] {line}"));
+                            }
+                            if self.debug.selected_session == Some(index) {
+                                if let Some(headline) = lines.first() {
+                                    self.status_message = Some(format!("{name}: {headline}"));
+                                }
+                            }
+                            if let Some(child) = self.debug.compound_children.get_mut(index) {
+                                child.exception_info = Some(info);
+                            }
+                        }
+                    }
+                    DapPending::LoadedSources => {
+                        let sources = parse_dap_loaded_sources(&resp);
+                        if let Some(child) = self.debug.compound_children.get_mut(index) {
+                            child.loaded_sources = sources;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -8058,6 +8536,7 @@ impl Workbench {
                         .and_then(Value::as_str)
                         .unwrap_or("breakpoint")
                         .to_string();
+                    let is_exception = reason == "exception";
                     let desc = body
                         .get("description")
                         .and_then(Value::as_str)
@@ -8091,6 +8570,18 @@ impl Workbench {
                         let args = dap_stack_trace_args(thread_id);
                         let seq = client.request_typed::<dapts::request::StackTrace>(&args);
                         child.pending.insert(seq, DapPending::StackTrace);
+                    }
+                    if is_exception
+                        && self.debug.compound_children[index].supports_exception_info_request
+                    {
+                        let client = self.debug.compound_children[index].client.clone();
+                        let args = dapts::ExceptionInfoArguments {
+                            thread_id: dap_thread_id(thread_id),
+                        };
+                        let seq = client.request_typed::<dapts::request::ExceptionInfo>(&args);
+                        if let Some(child) = self.debug.compound_children.get_mut(index) {
+                            child.pending.insert(seq, DapPending::ExceptionInfo);
+                        }
                     }
                     if self.debug.selected_session == Some(index) {
                         self.status_message = Some(format!("{name}: {desc}"));
@@ -8159,6 +8650,25 @@ impl Workbench {
                     }
                     if self.debug.compound_stop_all {
                         self.debug_stop(cx);
+                    }
+                }
+                "capabilities" => {
+                    if let Ok(event) = decode_event_body::<dapts::event::Capabilities>(&body) {
+                        let primary_filters = self.debug.exception_filters.clone();
+                        if let Some(child) = self.debug.compound_children.get_mut(index) {
+                            merge_child_capabilities(
+                                child,
+                                &event.capabilities,
+                                &primary_filters,
+                            );
+                        }
+                    }
+                }
+                "loadedSource" => {
+                    if let Ok(event) = decode_event_body::<dapts::event::LoadedSource>(&body) {
+                        if let Some(child) = self.debug.compound_children.get_mut(index) {
+                            apply_loaded_source_event(&mut child.loaded_sources, event);
+                        }
                     }
                 }
                 _ => {}
@@ -9154,6 +9664,215 @@ mod tests {
         assert!(total <= MAX_DEBUG_OUTPUT_BYTES);
         assert!(state.output.len() <= MAX_DEBUG_OUTPUT);
         assert!(state.output.last().unwrap().starts_with("line-399-"));
+    }
+
+    #[test]
+    fn adapter_capabilities_parse_exception_info_loaded_sources_and_stepping() {
+        let caps = dapts::Capabilities {
+            supports_configuration_done_request: Some(true),
+            supports_exception_info_request: Some(true),
+            supports_loaded_sources_request: Some(true),
+            supports_step_back: Some(true),
+            supports_stepping_granularity: Some(true),
+            ..Default::default()
+        };
+        let parsed = AdapterCapabilities::from_capabilities(&caps);
+        assert!(parsed.config_done);
+        assert!(parsed.exception_info);
+        assert!(parsed.loaded_sources);
+        assert!(parsed.step_back);
+        assert!(parsed.stepping_granularity);
+        assert!(parsed.log_points, "omitted logPoints should remain enabled");
+
+        let mut state = DebugState::default();
+        state.supports_function_breakpoints = true;
+        state.supports_conditional_breakpoints = true;
+        state.console_completion_triggers = vec![".".to_string()];
+        state.exception_filters = parse_exception_filters(
+            Some(&[
+                dapts::ExceptionBreakpointsFilter {
+                    filter: "all".into(),
+                    label: "All".into(),
+                    default: Some(false),
+                    condition_description: None,
+                    description: None,
+                    supports_condition: Some(false),
+                },
+                dapts::ExceptionBreakpointsFilter {
+                    filter: "uncaught".into(),
+                    label: "Uncaught".into(),
+                    default: Some(true),
+                    condition_description: None,
+                    description: None,
+                    supports_condition: Some(false),
+                },
+            ]),
+            &[],
+            &[],
+        );
+        state.exception_filters[0].selected = true;
+        let update = dapts::Capabilities {
+            supports_exception_info_request: Some(true),
+            supports_loaded_sources_request: Some(true),
+            completion_trigger_characters: Some(vec!["[".into()]),
+            exception_breakpoint_filters: Some(vec![
+                dapts::ExceptionBreakpointsFilter {
+                    filter: "all".into(),
+                    label: "All Updated".into(),
+                    default: Some(false),
+                    condition_description: None,
+                    description: None,
+                    supports_condition: Some(true),
+                },
+                dapts::ExceptionBreakpointsFilter {
+                    filter: "raised".into(),
+                    label: "Raised".into(),
+                    default: Some(true),
+                    condition_description: None,
+                    description: None,
+                    supports_condition: Some(false),
+                },
+            ]),
+            ..Default::default()
+        };
+        merge_primary_capabilities(&mut state, &update);
+        assert!(state.supports_function_breakpoints);
+        assert!(state.supports_conditional_breakpoints);
+        assert!(state.supports_exception_info_request);
+        assert!(state.supports_loaded_sources_request);
+        assert!(!state.supports_step_back, "omitted caps must not be cleared");
+        assert_eq!(state.console_completion_triggers, vec!["[".to_string()]);
+        assert_eq!(
+            state
+                .exception_filters
+                .iter()
+                .map(|f| (f.id.as_str(), f.selected, f.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("all", true, "All Updated"), ("raised", true, "Raised")]
+        );
+    }
+
+    #[test]
+    fn exception_info_parses_and_bounds_details_for_output() {
+        let deep = "d".repeat(MAX_DEBUG_OUTPUT_LINE_BYTES * 2);
+        let body = json!({
+            "exceptionId": "MockError",
+            "description": "Mock exception description",
+            "breakMode": "always",
+            "details": {
+                "typeName": "MockError",
+                "fullTypeName": "mock.MockError",
+                "message": deep,
+                "stackTrace": "  at main (mock.py:2)\n  at helper (mock.py:4)",
+                "evaluateName": "exc",
+                "innerException": [{
+                    "typeName": "RootError",
+                    "message": "root cause",
+                    "innerException": [{
+                        "typeName": "DeepError",
+                        "message": "deep"
+                    }]
+                }]
+            }
+        });
+        let resp = DapResponse {
+            request_seq: 1,
+            command: "exceptionInfo".into(),
+            success: true,
+            message: None,
+            body,
+        };
+        let info = parse_dap_exception_info(&resp).expect("exception info");
+        assert_eq!(info.exception_id, "MockError");
+        assert_eq!(info.break_mode, "always");
+        assert_eq!(info.description.as_deref(), Some("Mock exception description"));
+        let details = info.details.as_ref().expect("details");
+        assert_eq!(details.type_name.as_deref(), Some("MockError"));
+        assert!(
+            details.message.as_deref().unwrap().len() <= MAX_DEBUG_OUTPUT_LINE_BYTES
+        );
+        assert_eq!(details.inner.len(), 1);
+        assert_eq!(details.inner[0].type_name.as_deref(), Some("RootError"));
+        assert_eq!(details.inner[0].inner.len(), 1);
+        let lines = format_dap_exception_info(&info);
+        assert!(lines[0].contains("Mock exception description"));
+        assert!(lines[0].contains("always"));
+        assert!(lines.iter().any(|line| line.contains("RootError: root cause")));
+        assert!(lines.iter().any(|line| line.contains("at helper")));
+    }
+
+    #[test]
+    fn loaded_sources_response_and_events_update_bounded_list() {
+        let resp = DapResponse {
+            request_seq: 1,
+            command: "loadedSources".into(),
+            success: true,
+            message: None,
+            body: json!({
+                "sources": [
+                    { "name": "main.py", "path": "/tmp/main.py", "origin": "app" },
+                    { "name": "generated", "sourceReference": 42, "presentationHint": "deemphasize" }
+                ]
+            }),
+        };
+        let mut sources = parse_dap_loaded_sources(&resp);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].name, "main.py");
+        assert_eq!(sources[0].path.as_deref(), Some(Path::new("/tmp/main.py")));
+        assert_eq!(sources[1].source_reference, Some(42));
+        assert_eq!(sources[1].presentation_hint.as_deref(), Some("deemphasize"));
+
+        let event = |value: Value| -> dapts::LoadedSourceEvent {
+            serde_json::from_value(value).unwrap()
+        };
+        apply_loaded_source_event(
+            &mut sources,
+            event(json!({
+                "reason": "changed",
+                "source": { "name": "main.py", "path": "/tmp/main.py", "origin": "updated" }
+            })),
+        );
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].origin.as_deref(), Some("updated"));
+        apply_loaded_source_event(
+            &mut sources,
+            event(json!({
+                "reason": "new",
+                "source": { "name": "lib.py", "path": "/tmp/lib.py" }
+            })),
+        );
+        assert_eq!(sources.len(), 3);
+        apply_loaded_source_event(
+            &mut sources,
+            event(json!({
+                "reason": "removed",
+                "source": { "name": "generated", "sourceReference": 42 }
+            })),
+        );
+        assert_eq!(sources.len(), 2);
+        assert!(sources.iter().all(|s| s.name != "generated"));
+
+        let mut bounded: Vec<DapLoadedSource> =
+            (0..MAX_LOADED_SOURCES).map(|i| DapLoadedSource {
+                name: format!("s{i}"),
+                path: Some(PathBuf::from(format!("/tmp/s{i}.py"))),
+                source_reference: None,
+                origin: None,
+                presentation_hint: None,
+            }).collect();
+        upsert_loaded_source(
+            &mut bounded,
+            DapLoadedSource {
+                name: "overflow".into(),
+                path: Some(PathBuf::from("/tmp/overflow.py")),
+                source_reference: None,
+                origin: None,
+                presentation_hint: None,
+            },
+        );
+        assert_eq!(bounded.len(), MAX_LOADED_SOURCES);
+        assert!(bounded.iter().any(|s| s.name == "overflow"));
+        assert!(bounded.iter().all(|s| s.name != "s0"));
     }
 
     #[test]

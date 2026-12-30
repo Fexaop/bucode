@@ -8695,6 +8695,202 @@ fn debugger_breakpoints_persist_across_restart_and_reload() {
 }
 
 #[test]
+fn debugger_exception_info_loaded_sources_and_capability_events() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-capabilities");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-capabilities");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_string = log_path.display().to_string();
+    let main_path = file.to_string_lossy().into_owned();
+    let launch = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [{
+            "name": "Exception Debug",
+            "type": "mock",
+            "request": "launch",
+            "program": "${file}",
+            "env": { "MOCK_DAP_LOG": log_string },
+            "stopOnException": true,
+            "loadedSources": [
+                { "name": "main.rs", "path": main_path, "origin": "original" },
+                { "name": "generated", "sourceReference": 77, "presentationHint": "deemphasize" }
+            ],
+            "loadedSourceEvents": [
+                {
+                    "reason": "changed",
+                    "source": { "name": "main.rs", "path": main_path, "origin": "updated" }
+                },
+                {
+                    "reason": "new",
+                    "source": { "name": "lib.rs", "path": main_path.replace("main.rs", "lib.rs") }
+                },
+                {
+                    "reason": "removed",
+                    "source": { "name": "generated", "sourceReference": 77 }
+                }
+            ],
+            "capabilityUpdate": {
+                "supportsExceptionInfoRequest": true,
+                "supportsLoadedSourcesRequest": true,
+                "supportsStepBack": true,
+                "supportsSteppingGranularity": true,
+                "completionTriggerCharacters": ["[", "."],
+                "exceptionBreakpointFilters": [
+                    { "filter": "all", "label": "All Exceptions", "default": false },
+                    { "filter": "raised", "label": "Raised Exceptions", "default": true }
+                ]
+            },
+            "exceptionInfo": {
+                "exceptionId": "PanicError",
+                "description": "Panic in main",
+                "breakMode": "always",
+                "details": {
+                    "typeName": "PanicError",
+                    "fullTypeName": "app.PanicError",
+                    "message": "boom occurred",
+                    "stackTrace": "  at main (main.rs:2)\n  at helper (main.rs:4)",
+                    "evaluateName": "err",
+                    "innerException": [
+                        { "typeName": "RootCause", "message": "root failure" }
+                    ]
+                }
+            }
+        }]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&launch).unwrap(),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.stop_reason.as_deref() == Some("exception")
+                && wb.debug.exception_info.is_some()
+                && wb.debug.loaded_sources.len() == 2
+                && wb
+                    .debug
+                    .exception_filters
+                    .iter()
+                    .any(|filter| filter.id == "raised" && filter.selected)
+        });
+        assert!(
+            ready,
+            "debug capabilities/events did not complete: status={:?} reason={:?} info={:?} sources={:?} filters={:?} log={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).debug.stop_reason,
+            wb(&h, cx).debug.exception_info,
+            wb(&h, cx).debug.loaded_sources,
+            wb(&h, cx).debug.exception_filters,
+            std::fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.debug.supports_exception_info_request);
+            assert!(wb.debug.supports_loaded_sources_request);
+            assert!(wb.debug.supports_step_back);
+            assert!(wb.debug.supports_stepping_granularity);
+            assert!(
+                wb.debug.supports_function_breakpoints,
+                "capabilities event omitted function breakpoints and must preserve them"
+            );
+            assert_eq!(
+                wb.debug.console_completion_triggers,
+                vec!["[".to_string(), ".".to_string()]
+            );
+            let filters = wb
+                .debug
+                .exception_filters
+                .iter()
+                .map(|f| (f.id.as_str(), f.selected))
+                .collect::<Vec<_>>();
+            assert_eq!(filters, vec![("all", false), ("raised", true)]);
+
+            let info = wb.debug.exception_info.as_ref().expect("exception info");
+            assert_eq!(info.exception_id, "PanicError");
+            assert_eq!(info.break_mode, "always");
+            assert_eq!(info.description.as_deref(), Some("Panic in main"));
+            let details = info.details.as_ref().expect("details");
+            assert_eq!(details.type_name.as_deref(), Some("PanicError"));
+            assert_eq!(details.message.as_deref(), Some("boom occurred"));
+            assert_eq!(details.inner.len(), 1);
+            assert_eq!(details.inner[0].type_name.as_deref(), Some("RootCause"));
+
+            assert_eq!(wb.debug.loaded_sources.len(), 2);
+            let main_source = wb
+                .debug
+                .loaded_sources
+                .iter()
+                .find(|source| source.name == "main.rs")
+                .expect("main source");
+            assert_eq!(main_source.origin.as_deref(), Some("updated"));
+            let lib_source = wb
+                .debug
+                .loaded_sources
+                .iter()
+                .find(|source| source.name == "lib.rs")
+                .expect("lib source");
+            assert_eq!(
+                lib_source.path.as_deref(),
+                Some(dir.join("lib.rs").as_path())
+            );
+            assert!(wb.debug.loaded_sources.iter().all(|source| source.name != "generated"));
+
+            let output = wb.debug.output.join("\n");
+            assert!(output.contains("Panic in main"), "output: {output}");
+            assert!(output.contains("PanicError: boom occurred"), "output: {output}");
+            assert!(output.contains("RootCause: root failure"), "output: {output}");
+            assert!(output.contains("at helper (main.rs:4)"), "output: {output}");
+        }
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        let has_event = |name: &str| records.iter().any(|record| record["event"] == name);
+        assert!(has_event("loadedSources"), "missing loadedSources request: {records:?}");
+        let exception_request = records
+            .iter()
+            .find(|record| record["event"] == "exceptionInfo")
+            .unwrap_or_else(|| panic!("missing exceptionInfo request: {records:?}"));
+        assert_eq!(exception_request["data"]["threadId"], 1);
+        assert!(has_event("capabilitiesEvent"));
+        assert!(has_event("loadedSourceEvent"));
+
+        let stop = cx.element_bounds(w, "debug-stop").expect("debug stop");
+        cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).debug.is_active());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn debugger_handles_reverse_run_in_terminal_and_start_debugging() {
     use bucode::workbench::{DebugStatus, PanelTab};
 
