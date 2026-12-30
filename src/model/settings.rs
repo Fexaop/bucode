@@ -43,6 +43,33 @@ impl RenderWhitespace {
     }
 }
 
+/// `editor.guides.bracketPairs`: whether vertical guides connect matching
+/// bracket pairs. VS Code accepts a bool or `"active"` (only the pair around
+/// the cursor).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BracketPairGuides {
+    #[default]
+    Off,
+    Active,
+    All,
+}
+
+impl BracketPairGuides {
+    pub fn parse(value: &Value) -> Option<Self> {
+        match value {
+            Value::Bool(true) => Some(Self::All),
+            Value::Bool(false) => Some(Self::Off),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "active" => Some(Self::Active),
+                "true" | "all" | "always" => Some(Self::All),
+                "false" | "off" | "never" => Some(Self::Off),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 /// Parse `editor.rulers`: a list of 1-based column numbers or `{ "column": N }`
 /// objects (VS Code also allows an optional `color`, which is ignored here).
 /// Invalid entries are reported and dropped; the result is deduplicated,
@@ -266,6 +293,11 @@ pub struct Settings {
     /// `editor.cursorSurroundingLines`: minimum lines kept visible above and
     /// below the cursor.
     pub cursor_surrounding_lines: u32,
+    /// `editor.guides.bracketPairs`: draw guides connecting bracket pairs.
+    pub bracket_pair_guides: BracketPairGuides,
+    /// `editor.bracketPairColorization.enabled`: color matching brackets by
+    /// nesting depth.
+    pub bracket_pair_colorization: bool,
     /// `editor.lineNumbers`: show the gutter.
     pub line_numbers: bool,
     /// `breadcrumbs.enabled`: show the breadcrumb row.
@@ -336,6 +368,8 @@ impl Default for Settings {
             render_whitespace: RenderWhitespace::None,
             scroll_beyond_last_line: true,
             cursor_surrounding_lines: 0,
+            bracket_pair_guides: BracketPairGuides::Off,
+            bracket_pair_colorization: true,
             line_numbers: true,
             breadcrumbs: true,
             status_bar_visible: true,
@@ -617,6 +651,11 @@ impl Settings {
             .and_then(RenderWhitespace::parse)
     }
 
+    /// Resolve `editor.guides.bracketPairs` for a language override.
+    pub fn language_bracket_pair_guides(&self, language_id: &str) -> Option<BracketPairGuides> {
+        BracketPairGuides::parse(self.language_value(language_id, "editor.guides.bracketPairs")?)
+    }
+
     /// Resolve a non-negative integer override for a language.
     pub fn language_u32(&self, language_id: &str, key: &str) -> Option<u32> {
         let value = self.language_value(language_id, key)?;
@@ -734,6 +773,23 @@ impl Settings {
                 None => warnings.push(
                     "editor.cursorSurroundingLines: expected a non-negative number".into(),
                 ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.guides.bracketPairs"]) {
+            match BracketPairGuides::parse(val) {
+                Some(mode) => self.bracket_pair_guides = mode,
+                None => warnings.push(
+                    "editor.guides.bracketPairs: expected bool or \"active\"".into(),
+                ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.bracketPairColorization.enabled"]) {
+            if let Some(b) = val.as_bool() {
+                self.bracket_pair_colorization = b;
+            } else {
+                warnings.push(
+                    "editor.bracketPairColorization.enabled: expected a bool".into(),
+                );
             }
         }
         if let Some(val) = Self::lookup(v, &["editor.lineNumbers", "lineNumbers", "line_numbers"]) {
@@ -962,6 +1018,14 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
     (
         "editor.cursorSurroundingLines",
         &["editor.cursorSurroundingLines"],
+    ),
+    (
+        "editor.guides.bracketPairs",
+        &["editor.guides.bracketPairs"],
+    ),
+    (
+        "editor.bracketPairColorization.enabled",
+        &["editor.bracketPairColorization.enabled"],
     ),
     (
         "editor.lineNumbers",
@@ -2376,6 +2440,63 @@ mod tests {
         assert_eq!(s.cursor_surrounding_lines, 0);
         assert!(warnings.iter().any(|w| w.contains("editor.scrollBeyondLastLine")));
         assert!(warnings.iter().any(|w| w.contains("editor.cursorSurroundingLines")));
+    }
+
+    #[test]
+    fn bracket_pair_settings_parse_vscode_forms() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.guides.bracketPairs": "active",
+                "editor.bracketPairColorization.enabled": false,
+                "[rust]": {
+                    "editor.guides.bracketPairs": true
+                }
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(s.bracket_pair_guides, BracketPairGuides::Active);
+        assert!(!s.bracket_pair_colorization);
+        assert_eq!(
+            s.language_bracket_pair_guides("rust"),
+            Some(BracketPairGuides::All)
+        );
+        assert_eq!(
+            s.language_bracket_pair_guides("RUST"),
+            Some(BracketPairGuides::All)
+        );
+        assert_eq!(s.language_bracket_pair_guides("python"), None);
+
+        for (value, mode) in [
+            (serde_json::json!(false), BracketPairGuides::Off),
+            (serde_json::json!(true), BracketPairGuides::All),
+            (serde_json::json!("active"), BracketPairGuides::Active),
+            (serde_json::json!("never"), BracketPairGuides::Off),
+        ] {
+            let mut warnings = Vec::new();
+            let s = Settings::from_value(
+                &serde_json::json!({ "editor.guides.bracketPairs": value }),
+                &mut warnings,
+            );
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(s.bracket_pair_guides, mode);
+        }
+
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.guides.bracketPairs": "sometimes",
+                "editor.bracketPairColorization.enabled": 1
+            }),
+            &mut warnings,
+        );
+        assert_eq!(s.bracket_pair_guides, BracketPairGuides::Off);
+        assert!(s.bracket_pair_colorization);
+        assert!(warnings.iter().any(|w| w.contains("editor.guides.bracketPairs")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("editor.bracketPairColorization.enabled")));
     }
 
     #[test]

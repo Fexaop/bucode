@@ -50,6 +50,12 @@ html, body {
   --find-current: rgba(81, 92, 106, 0.85);
   --find-current-border: #c8c8c8;
   --bracket-match: #888888;
+  --bracket-pair-1: #ffd700;
+  --bracket-pair-2: #da70d6;
+  --bracket-pair-3: #179fff;
+  --bracket-pair-4: #ff8c00;
+  --bracket-pair-5: #87cefa;
+  --bracket-pair-6: #adff2f;
   --indent-guide: rgba(255, 255, 255, 0.09);
   --indent-guide-active: rgba(255, 255, 255, 0.36);
   --ruler: rgba(255, 255, 255, 0.12);
@@ -1241,9 +1247,25 @@ html, body {
   pointer-events: none;
 }
 
+.editor-bracket-guides {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
 .ws {
   color: var(--whitespace);
 }
+
+.bp-0 { color: var(--bracket-pair-1); }
+.bp-1 { color: var(--bracket-pair-2); }
+.bp-2 { color: var(--bracket-pair-3); }
+.bp-3 { color: var(--bracket-pair-4); }
+.bp-4 { color: var(--bracket-pair-5); }
+.bp-5 { color: var(--bracket-pair-6); }
 
 .sel {
   position: absolute;
@@ -2160,6 +2182,12 @@ html, body {
   --find-current: rgba(255, 150, 50, 0.5);
   --find-current-border: #f38518;
   --bracket-match: #8a8a8a;
+  --bracket-pair-1: #0431fa;
+  --bracket-pair-2: #319331;
+  --bracket-pair-3: #7b3814;
+  --bracket-pair-4: #bf8803;
+  --bracket-pair-5: #8a2be2;
+  --bracket-pair-6: #008080;
   --indent-guide: rgba(0, 0, 0, 0.09);
   --indent-guide-active: rgba(0, 0, 0, 0.36);
   --ruler: rgba(0, 0, 0, 0.12);
@@ -2224,6 +2252,12 @@ html, body {
   --match-active: #ffffff;
   --find-current-border: #f38518;
   --bracket-match: #ffffff;
+  --bracket-pair-1: #ffd700;
+  --bracket-pair-2: #da70d6;
+  --bracket-pair-3: #179fff;
+  --bracket-pair-4: #ff8c00;
+  --bracket-pair-5: #87cefa;
+  --bracket-pair-6: #adff2f;
   --indent-guide: rgba(212, 212, 212, 0.3);
   --indent-guide-active: rgba(255, 255, 255, 0.8);
   --ruler: rgba(212, 212, 212, 0.4);

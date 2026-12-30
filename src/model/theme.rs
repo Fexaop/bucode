@@ -616,6 +616,12 @@ const BASE_DARK: &[(&str, &str)] = &[
     ("find-current", "rgba(81, 92, 106, 0.85)"),
     ("find-current-border", "#c8c8c8"),
     ("bracket-match", "#888888"),
+    ("bracket-pair-1", "#ffd700"),
+    ("bracket-pair-2", "#da70d6"),
+    ("bracket-pair-3", "#179fff"),
+    ("bracket-pair-4", "#ff8c00"),
+    ("bracket-pair-5", "#87cefa"),
+    ("bracket-pair-6", "#adff2f"),
     ("indent-guide", "rgba(255, 255, 255, 0.09)"),
     ("indent-guide-active", "rgba(255, 255, 255, 0.36)"),
     ("ruler", "rgba(255, 255, 255, 0.12)"),
@@ -691,6 +697,12 @@ const BASE_LIGHT: &[(&str, &str)] = &[
     ("find-current", "rgba(255, 150, 50, 0.5)"),
     ("find-current-border", "#f38518"),
     ("bracket-match", "#8a8a8a"),
+    ("bracket-pair-1", "#0431fa"),
+    ("bracket-pair-2", "#319331"),
+    ("bracket-pair-3", "#7b3814"),
+    ("bracket-pair-4", "#bf8803"),
+    ("bracket-pair-5", "#8a2be2"),
+    ("bracket-pair-6", "#008080"),
     ("indent-guide", "rgba(0, 0, 0, 0.09)"),
     ("indent-guide-active", "rgba(0, 0, 0, 0.36)"),
     ("ruler", "rgba(0, 0, 0, 0.12)"),
@@ -760,6 +772,12 @@ const BASE_HC: &[(&str, &str)] = &[
     ("match-active", "#ffffff"),
     ("find-current-border", "#f38518"),
     ("bracket-match", "#ffffff"),
+    ("bracket-pair-1", "#ffd700"),
+    ("bracket-pair-2", "#da70d6"),
+    ("bracket-pair-3", "#179fff"),
+    ("bracket-pair-4", "#ff8c00"),
+    ("bracket-pair-5", "#87cefa"),
+    ("bracket-pair-6", "#adff2f"),
     ("indent-guide", "rgba(212, 212, 212, 0.3)"),
     ("indent-guide-active", "rgba(255, 255, 255, 0.8)"),
     ("ruler", "rgba(212, 212, 212, 0.4)"),
@@ -1260,6 +1278,24 @@ fn vscode_color_var(key: &str) -> Option<&'static str> {
         "editor.findMatchBackground" | "editor.findMatchHighlightBackground" => "find-match",
         "editor.findMatchBorder" | "editor.findMatchHighlightBorder" => "find-current-border",
         "editorBracketMatch.border" => "bracket-match",
+        "editorBracketHighlight.foreground1"
+        | "editorBracketPairGuide.background1"
+        | "editorBracketPairGuide.activeBackground1" => "bracket-pair-1",
+        "editorBracketHighlight.foreground2"
+        | "editorBracketPairGuide.background2"
+        | "editorBracketPairGuide.activeBackground2" => "bracket-pair-2",
+        "editorBracketHighlight.foreground3"
+        | "editorBracketPairGuide.background3"
+        | "editorBracketPairGuide.activeBackground3" => "bracket-pair-3",
+        "editorBracketHighlight.foreground4"
+        | "editorBracketPairGuide.background4"
+        | "editorBracketPairGuide.activeBackground4" => "bracket-pair-4",
+        "editorBracketHighlight.foreground5"
+        | "editorBracketPairGuide.background5"
+        | "editorBracketPairGuide.activeBackground5" => "bracket-pair-5",
+        "editorBracketHighlight.foreground6"
+        | "editorBracketPairGuide.background6"
+        | "editorBracketPairGuide.activeBackground6" => "bracket-pair-6",
         "editorIndentGuide.background" | "editorIndentGuide.background1" => "indent-guide",
         "editorIndentGuide.activeBackground" | "editorIndentGuide.activeBackground1" => {
             "indent-guide-active"

@@ -8164,6 +8164,13 @@ impl Workbench {
             .unwrap_or(base)
     }
 
+    /// `editor.guides.bracketPairs` for a document, honoring `"[lang]"`.
+    pub fn doc_bracket_pair_guides(&self, idx: usize) -> crate::model::settings::BracketPairGuides {
+        self.doc_language_id(idx)
+            .and_then(|lang| self.settings.language_bracket_pair_guides(lang))
+            .unwrap_or(self.settings.bracket_pair_guides)
+    }
+
     /// `editor.scrollBeyondLastLine` for a document, honoring `"[lang]"`.
     pub fn doc_scroll_beyond_last_line(&self, idx: usize) -> bool {
         self.doc_bool_setting(

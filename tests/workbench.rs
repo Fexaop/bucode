@@ -27540,3 +27540,39 @@ fn minimap_click_centers_and_drag_scrolls() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bracket_guides_canvas_renders_and_respects_mode() {
+    let dir = temp_dir("bracket-guides");
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "fn main() {\n    if true {\n    }\n}\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        assert!(cx.element_bounds(w, "editor-bracket-guides").is_none());
+        h.update(cx, |wb, _, cx| {
+            wb.settings.bracket_pair_guides =
+                bucode::model::settings::BracketPairGuides::All;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-bracket-guides").is_some());
+
+        h.update(cx, |wb, _, cx| {
+            wb.settings.bracket_pair_guides =
+                bucode::model::settings::BracketPairGuides::Active;
+            cx.notify();
+        });
+        cx.draw(w);
+
+        h.update(cx, |wb, _, cx| {
+            wb.settings.bracket_pair_guides =
+                bucode::model::settings::BracketPairGuides::Off;
+            wb.settings.bracket_pair_colorization = false;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-bracket-guides").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

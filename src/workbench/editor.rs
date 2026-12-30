@@ -247,11 +247,12 @@ fn push_expanded_chunk(
     style: SpanStyle,
     id: Option<String>,
     ws: &WsRow,
+    brackets: &[(usize, usize)],
 ) {
     if e <= s {
         return;
     }
-    if !ws.active() {
+    if !ws.active() && brackets.is_empty() {
         let (expanded, next) = expand_tabs_with_width(&text[s..e], *disp);
         *disp = next;
         spans.push(styled_span(style, expanded, id));
@@ -294,7 +295,27 @@ fn push_expanded_chunk(
                 let content = std::mem::take(&mut marker);
                 spans.push(styled_span(SpanStyle::class("ws"), content, None));
             }
-            normal.push(ch);
+            let bracket_color = if brackets.is_empty() {
+                None
+            } else {
+                brackets
+                    .binary_search_by_key(&this_byte, |&(b, _)| b)
+                    .ok()
+                    .map(|i| brackets[i].1)
+            };
+            if let Some(color) = bracket_color {
+                if !normal.is_empty() {
+                    let content = std::mem::take(&mut normal);
+                    spans.push(styled_span(style, content, id.take()));
+                }
+                spans.push(styled_span(
+                    SpanStyle::class(BRACKET_PAIR_CLASSES[color % 6]),
+                    ch.to_string(),
+                    None,
+                ));
+            } else {
+                normal.push(ch);
+            }
             cur_disp += 1;
         }
     }
@@ -309,6 +330,159 @@ fn push_expanded_chunk(
         ));
     }
     *disp = cur_disp;
+}
+
+const BRACKET_PAIR_CLASSES: [&str; 6] =
+    ["bp-0", "bp-1", "bp-2", "bp-3", "bp-4", "bp-5"];
+
+/// Bracket-pair colors 1..6 from the active theme with per-kind fallbacks.
+fn bracket_pair_colors(theme: &ColorTheme) -> [Rgba; 6] {
+    let fallback: [Rgba; 6] = match theme.kind {
+        Theme::Light => [
+            rgb(0x0431fa),
+            rgb(0x319331),
+            rgb(0x7b3814),
+            rgb(0xbf8803),
+            rgb(0x8a2be2),
+            rgb(0x008080),
+        ],
+        Theme::HighContrast => [
+            rgb(0xffd700),
+            rgb(0xda70d6),
+            rgb(0x179fff),
+            rgb(0xff8c00),
+            rgb(0x87cefa),
+            rgb(0xadff2f),
+        ],
+        _ => [
+            rgb(0xffd700),
+            rgb(0xda70d6),
+            rgb(0x179fff),
+            rgb(0xff8c00),
+            rgb(0x87cefa),
+            rgb(0xadff2f),
+        ],
+    };
+    let mut out = fallback;
+    for (i, slot) in out.iter_mut().enumerate() {
+        if let Some(c) = theme
+            .vars
+            .get(&format!("bracket-pair-{}", i + 1))
+            .and_then(|s| parse_color(s))
+        {
+            *slot = c;
+        }
+    }
+    out
+}
+
+const BRACKET_LOOKBACK_LINES: usize = 200;
+const BRACKET_SCAN_CHAR_LIMIT: usize = 150_000;
+
+/// One matching bracket pair spanning lines, for guide rendering.
+struct BracketPairSpan {
+    open_line: usize,
+    open_col: usize,
+    close_line: usize,
+    close_col: usize,
+    color: usize,
+}
+
+/// Bracket pairs discovered in a bounded line window around the viewport.
+#[derive(Default)]
+struct BracketAnalysis {
+    /// Visible line -> sorted `(byte_offset, color_index)` for bracket chars.
+    colors: HashMap<usize, Vec<(usize, usize)>>,
+    pairs: Vec<BracketPairSpan>,
+}
+
+/// Scan a bounded window of lines around `[first_line, last_line]` with a
+/// single stack, collecting bracket colors for visible chars and guide spans
+/// for pairs intersecting the viewport. Bounded in both lines and chars so a
+/// huge file cannot stall a frame.
+fn analyze_brackets(
+    doc: &TextDocument,
+    first_line: usize,
+    last_line: usize,
+    want_colors: bool,
+    want_guides: bool,
+) -> BracketAnalysis {
+    let mut out = BracketAnalysis::default();
+    if !want_colors && !want_guides {
+        return out;
+    }
+    let line_count = doc.line_count();
+    if line_count == 0 {
+        return out;
+    }
+    let start_line = first_line.saturating_sub(BRACKET_LOOKBACK_LINES);
+    let end_line = (last_line + BRACKET_LOOKBACK_LINES).min(line_count - 1);
+    let mut stack: Vec<(usize, usize, char, usize)> = Vec::new();
+    let mut scanned = 0usize;
+    let mut exhausted = false;
+    for line_idx in start_line..=end_line {
+        if exhausted {
+            break;
+        }
+        let text = doc.line(line_idx);
+        for (col, (byte, ch)) in text.char_indices().enumerate() {
+            scanned += 1;
+            if scanned > BRACKET_SCAN_CHAR_LIMIT {
+                exhausted = true;
+                break;
+            }
+            if col >= 4096 {
+                break;
+            }
+            let open_color = match ch {
+                '(' | '[' | '{' => Some(stack.len() % 6),
+                _ => None,
+            };
+            if let Some(color) = open_color {
+                if want_colors && line_idx >= first_line && line_idx <= last_line {
+                    out.colors
+                        .entry(line_idx)
+                        .or_default()
+                        .push((byte, color));
+                }
+                stack.push((line_idx, col, ch, color));
+            } else if matches!(ch, ')' | ']' | '}') {
+                let open = match ch {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                if let Some(&(ol, oc, och, color)) = stack.last() {
+                    if och == open {
+                        stack.pop();
+                        if want_colors && line_idx >= first_line && line_idx <= last_line {
+                            out.colors
+                                .entry(line_idx)
+                                .or_default()
+                                .push((byte, color));
+                        }
+                        if want_guides
+                            && ol < line_idx
+                            && ol <= last_line
+                            && line_idx >= first_line
+                        {
+                            out.pairs.push(BracketPairSpan {
+                                open_line: ol,
+                                open_col: oc,
+                                close_line: line_idx,
+                                close_col: col,
+                                color,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for cols in out.colors.values_mut() {
+        cols.sort_unstable_by_key(|&(b, _)| b);
+    }
+    out
 }
 
 /// Display column of raw column `col` measured from the start of the row
@@ -3825,6 +3999,20 @@ impl Workbench {
         }
         let first_line = rows.first().map(|r| r.line).unwrap_or(0);
         let last_line = rows.last().map(|r| r.line).unwrap_or(0);
+        let bracket_guide_mode = self.doc_bracket_pair_guides(idx);
+        let bracket_color_on = self.doc_bool_setting(
+            idx,
+            "editor.bracketPairColorization.enabled",
+            self.settings.bracket_pair_colorization,
+        );
+        let bracket_info = analyze_brackets(
+            &self.docs[idx].doc,
+            first_line,
+            last_line,
+            bracket_color_on,
+            bracket_guide_mode != crate::model::settings::BracketPairGuides::Off,
+        );
+        let bracket_row_empty: [(usize, usize); 0] = [];
         // Find matches first: `find_matches_for` mutably borrows the open
         // document cache. Then borrow the per-line provider overlays (built
         // once when LSP responses arrive) for the rest of the frame.
@@ -4036,6 +4224,74 @@ impl Workbench {
                     })
                     .id(guide_id)
                     .class("editor-guides"),
+                );
+            }
+        }
+
+        // Bracket-pair guides connecting matching pairs across lines. Pairs are
+        // computed once for the bounded viewport window and drawn on one canvas.
+        if bracket_guide_mode != crate::model::settings::BracketPairGuides::Off
+            && !bracket_info.pairs.is_empty()
+        {
+            let colors = bracket_pair_colors(&self.active_color_theme);
+            let active_only =
+                bracket_guide_mode == crate::model::settings::BracketPairGuides::Active;
+            let mut segments: Vec<(f32, f32, f32, Rgba)> = Vec::new();
+            for pair in &bracket_info.pairs {
+                let contains_cursor = (pair.open_line, pair.open_col) <= (cursor.line, cursor.col)
+                    && (cursor.line, cursor.col) <= (pair.close_line, pair.close_col);
+                if active_only && !contains_cursor {
+                    continue;
+                }
+                let open_row = match &wrap {
+                    Some(w) => w
+                        .row_of_position(pair.open_line, pair.open_col)
+                        .map(|(r, _)| r)
+                        .unwrap_or(pair.open_line),
+                    None => pair.open_line,
+                };
+                let close_row = match &wrap {
+                    Some(w) => w
+                        .row_of_position(pair.close_line, pair.close_col)
+                        .map(|(r, _)| r)
+                        .unwrap_or(pair.close_line),
+                    None => pair.close_line,
+                };
+                let y0 = (open_row as f32 * LINE_H - scroll_y).max(0.0);
+                let y1 = ((close_row + 1) as f32 * LINE_H - scroll_y).min(vp_h);
+                if y1 <= 0.0 || y0 >= vp_h || y1 <= y0 {
+                    continue;
+                }
+                let open_text = self.docs[idx].doc.line(pair.open_line);
+                let disp = display_col(&open_text, pair.open_col);
+                let x = gutter_w + TEXT_PAD + disp as f32 * char_w - scroll_x;
+                if x < gutter_w - 0.5 || x > vp_w {
+                    continue;
+                }
+                let base = colors[pair.color % 6];
+                let color = if contains_cursor {
+                    base.opacity(0.95)
+                } else {
+                    base.opacity(0.45)
+                };
+                segments.push((x, y0, y1, color));
+            }
+            if !segments.is_empty() {
+                let guide_id = group_scoped_id("editor-bracket-guides", group);
+                layers.push(
+                    canvas(move |bounds, painter| {
+                        for &(gx, gy0, gy1, color) in &segments {
+                            painter.fill(
+                                Bounds {
+                                    origin: point(bounds.origin.x + gx, bounds.origin.y + gy0),
+                                    size: size(1.0, gy1 - gy0),
+                                },
+                                color,
+                            );
+                        }
+                    })
+                    .id(guide_id)
+                    .class("editor-bracket-guides"),
                 );
             }
         }
@@ -4504,6 +4760,11 @@ impl Workbench {
                 &extra_selection_ranges,
                 render_whitespace,
             );
+            let bracket_row = bracket_info
+                .colors
+                .get(&rv.line)
+                .map(Vec::as_slice)
+                .unwrap_or(&bracket_row_empty);
             let tokens = self.docs[idx].doc.highlight_line_ref(rv.line);
             let semantic = semantic_by_line
                 .get(&rv.line)
@@ -4592,6 +4853,7 @@ impl Workbench {
                         style.unwrap_or(SpanStyle::INHERIT),
                         None,
                         &ws_row,
+                        bracket_row,
                     );
                 };
                 let mut run_style: Option<SpanStyle> = None;
@@ -4644,6 +4906,7 @@ impl Workbench {
                         run.style,
                         id,
                         &ws_row,
+                        bracket_row,
                     );
                 }
             } else {
@@ -4710,6 +4973,7 @@ impl Workbench {
                         style,
                         id,
                         &ws_row,
+                        bracket_row,
                     );
                 }
                 while hint_ptr < row_hints.len() && row_hints[hint_ptr].0 <= end_byte {
@@ -5729,6 +5993,49 @@ mod tests {
         assert_eq!(active_indent_guide_col(4), Some(0));
         assert_eq!(active_indent_guide_col(8), Some(4));
         assert_eq!(active_indent_guide_col(12), Some(8));
+    }
+
+    #[test]
+    fn bracket_analysis_collects_colors_and_cross_line_pairs() {
+        let doc = TextDocument::from_text(None, "fn main() {\n    if x {\n    }\n}\n");
+        let info = analyze_brackets(&doc, 0, 3, true, true);
+        assert_eq!(info.pairs.len(), 2, "expected outer and inner brace pairs");
+        let inner = info
+            .pairs
+            .iter()
+            .find(|p| p.open_line == 1)
+            .expect("inner pair");
+        assert_eq!((inner.open_line, inner.close_line), (1, 2));
+        assert_eq!(inner.color, 1);
+        let outer = info
+            .pairs
+            .iter()
+            .find(|p| p.open_line == 0)
+            .expect("outer pair");
+        assert_eq!((outer.open_line, outer.close_line), (0, 3));
+        assert_eq!(outer.color, 0);
+
+        // Same-line pairs get colors but never a guide.
+        let line0 = info.colors.get(&0).expect("line 0 bracket colors");
+        assert!(line0.len() >= 3, "paren pair and opening brace colored");
+        for pair in &info.pairs {
+            assert!(pair.open_line < pair.close_line);
+        }
+        // Closing braces take the color of their matching opener.
+        assert!(info.colors[&2].iter().any(|&(_, c)| c == 1));
+        assert!(info.colors[&3].iter().any(|&(_, c)| c == 0));
+
+        // Bounded line window: a pair whose lines are far from the viewport
+        // contributes no guides, and no colors when disabled.
+        let doc = TextDocument::from_text(None, "{\n}\n");
+        let colors_only = analyze_brackets(&doc, 0, 1, true, false);
+        assert!(colors_only.pairs.is_empty());
+        assert_eq!(colors_only.colors.len(), 2);
+        let guides_only = analyze_brackets(&doc, 0, 1, false, true);
+        assert!(guides_only.colors.is_empty());
+        assert_eq!(guides_only.pairs.len(), 1);
+        let none = analyze_brackets(&doc, 0, 1, false, false);
+        assert!(none.colors.is_empty() && none.pairs.is_empty());
     }
 
     #[test]
