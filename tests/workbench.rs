@@ -11595,6 +11595,60 @@ fn folding_navigation_goto_parent_previous_and_next() {
 }
 
 #[test]
+fn manual_folding_ranges_create_from_selection_and_remove() {
+    let dir = temp_dir("manual-fold");
+    let file = dir.join("main.rs");
+    std::fs::write(
+        &file,
+        "fn a() {\n    let x = 1;\n    let y = 2;\n}\nfn b() {}\n",
+    )
+    .unwrap();
+    let cfg = temp_config("manual-fold");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            wb.refresh_active_wrap();
+            wb.active_doc_mut()
+                .unwrap()
+                .doc
+                .set_selection(Position::new(1, 0), Position::new(4, 0));
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.createFoldingRangeFromSelection", window, cx);
+        });
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].manual_fold_ranges, vec![(1, 3)]);
+            assert!(wb.docs[0].fold_ranges.contains(&(1, 3)));
+            assert!(wb.docs[0].folds.contains(&1));
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(1, 0));
+            assert_eq!(wb.active_row_count(), 4);
+        }
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            wb.active_doc_mut()
+                .unwrap()
+                .doc
+                .set_cursor(Position::new(2, 0), false);
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.removeManualFoldingRanges", window, cx);
+        });
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].manual_fold_ranges.is_empty());
+            assert!(!wb.docs[0].fold_ranges.contains(&(1, 3)));
+            assert!(!wb.docs[0].folds.contains(&1));
+            assert_eq!(wb.active_row_count(), 6);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn folding_commands_fold_unfold_levels_recursive_and_all_except() {
     let dir = temp_dir("fold-cmds");
     let file = dir.join("main.rs");

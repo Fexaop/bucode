@@ -223,6 +223,7 @@ impl OpenDoc {
             wrap_key: None,
             fold_ranges: Vec::new(),
             fold_ranges_version: None,
+            manual_fold_ranges: Vec::new(),
             extension_folds: None,
             ext_folds_requested_version: None,
             semantic_tokens: None,
@@ -294,6 +295,7 @@ impl OpenDoc {
         self.wrap_key = None;
         self.fold_ranges.clear();
         self.fold_ranges_version = None;
+        self.manual_fold_ranges.clear();
         self.extension_folds = None;
         self.ext_folds_requested_version = None;
         self.semantic_tokens = None;
@@ -866,6 +868,8 @@ pub struct OpenDoc {
     /// Fold ranges `(start, end)` (inclusive hidden end) detected for this doc.
     pub fold_ranges: Vec<(usize, usize)>,
     fold_ranges_version: Option<u64>,
+    /// User-defined folding ranges created from editor selections.
+    pub manual_fold_ranges: Vec<(usize, usize)>,
     /// Folding ranges returned by an extension provider for a document version.
     extension_folds: Option<(u64, Vec<(usize, usize)>)>,
     ext_folds_requested_version: Option<u64>,
@@ -950,6 +954,42 @@ fn fold_edit_preserves_ranges(lang: Language, changes: &[DocumentChange]) -> boo
             && !has_fold_syntax(&change.removed)
             && !has_fold_syntax(&change.inserted)
     })
+}
+
+/// Apply line-count deltas from pending document edits to user-defined fold
+/// ranges, then clamp them into the document.
+fn shift_manual_folds(
+    ranges: &mut Vec<(usize, usize)>,
+    changes: &[DocumentChange],
+    line_count: usize,
+) {
+    let newline_count = |text: &str| text.bytes().filter(|&b| b == b'\n').count() as isize;
+    for change in changes {
+        let delta = newline_count(&change.inserted) - newline_count(&change.removed);
+        if delta == 0 {
+            continue;
+        }
+        for (start, end) in ranges.iter_mut() {
+            let start_pos = Position::new(*start, 0);
+            let change_starts_inside = change.start >= start_pos
+                && change.start.line <= *end;
+            if change.end <= start_pos {
+                // Edit entirely before this range shifts it.
+                *start = (*start as isize + delta).max(0) as usize;
+                *end = (*end as isize + delta).max(*start as isize) as usize;
+            } else if change_starts_inside || change.start < start_pos {
+                // Edit touches the range: adjust the end by the line delta.
+                *end = (*end as isize + delta).max(*start as isize) as usize;
+            }
+        }
+    }
+    ranges.retain_mut(|(start, end)| {
+        if *start >= line_count {
+            return false;
+        }
+        *end = (*end).min(line_count.saturating_sub(1));
+        *end > *start
+    });
 }
 
 /// Sort, dedupe and merge fold ranges so each start line maps to the widest
@@ -7347,6 +7387,8 @@ impl Workbench {
             "editor.goto_parent_fold" => self.goto_parent_fold(),
             "editor.goto_previous_fold" => self.goto_previous_fold(),
             "editor.goto_next_fold" => self.goto_next_fold(),
+            "editor.create_manual_fold" => self.create_manual_fold_from_selection(),
+            "editor.remove_manual_folds" => self.remove_manual_folding_ranges(),
             "expandLineSelection" => self.expand_line_selection(),
             "editor.expand_selection_range" => self.expand_selection_range(cx),
             "editor.shrink_selection_range" => self.shrink_selection_range(cx),
@@ -7972,6 +8014,18 @@ impl Workbench {
                 } else {
                     Vec::new()
                 };
+                let line_count = self.docs[idx].doc.line_count();
+                if too_large {
+                    self.docs[idx].manual_fold_ranges.clear();
+                } else {
+                    let open = &mut self.docs[idx];
+                    shift_manual_folds(
+                        &mut open.manual_fold_ranges,
+                        open.doc.changes(),
+                        line_count,
+                    );
+                }
+                let manual_ranges = self.docs[idx].manual_fold_ranges.clone();
                 let ranges = if too_large {
                     Vec::new()
                 } else {
@@ -7980,6 +8034,7 @@ impl Workbench {
                         base.extend(ranges);
                     }
                     base.extend(provider_ranges);
+                    base.extend(manual_ranges);
                     merge_fold_ranges(base)
                 };
                 let open = &mut self.docs[idx];
@@ -8322,6 +8377,136 @@ impl Workbench {
         let Some((_, regions)) = self.active_fold_regions() else { return };
         let target = line.and_then(|line| next_fold_line(&regions, line));
         self.goto_fold_target(target);
+    }
+
+    /// Create collapsed user-defined fold ranges from non-empty selections.
+    /// A selection ending at column 0 excludes that trailing line, matching
+    /// VS Code's Create Folding Range from Selection.
+    pub fn create_manual_fold_from_selection(&mut self) {
+        let Some(idx) = self.active else { return };
+        let mut selections: Vec<Selection> = Vec::new();
+        {
+            let Some(open) = self.docs.get(idx) else { return };
+            let primary = open.doc.selection;
+            if !primary.is_empty() {
+                selections.push(primary);
+            }
+            for selection in &open.extra_selections {
+                if !selection.is_empty() {
+                    selections.push(*selection);
+                }
+            }
+        }
+        if selections.is_empty() {
+            return;
+        }
+        let mut added: Vec<(usize, usize)> = Vec::new();
+        let mut collapsed_starts: Vec<Position> = Vec::new();
+        for selection in selections {
+            let (start, end) = selection.normalized();
+            let mut end_line = end.line;
+            if end.col == 0 && end_line > start.line {
+                end_line -= 1;
+            }
+            if end_line > start.line {
+                added.push((start.line, end_line));
+                collapsed_starts.push(Position::new(start.line, 0));
+            }
+        }
+        if added.is_empty() {
+            return;
+        }
+        added.sort_unstable();
+        let open = &mut self.docs[idx];
+        for (start, end) in added {
+            if let Some(existing) = open.manual_fold_ranges.iter_mut().find(|r| r.0 == start) {
+                existing.1 = existing.1.max(end);
+            } else if !open.manual_fold_ranges.iter().any(|r| r.0 == start) {
+                open.manual_fold_ranges.push((start, end));
+            }
+            open.folds.insert(start);
+        }
+        open.manual_fold_ranges.sort_unstable();
+        // Collapse each originating selection to the start of its new range.
+        let primary_start = collapsed_starts[0];
+        if !collapsed_starts.is_empty() {
+            open.doc.set_selection(primary_start, primary_start);
+            open.extra_selections.clear();
+            open.extra_cursors.retain(|p| *p != primary_start);
+        }
+        open.fold_ranges_version = None;
+        open.wrap_key = None;
+        self.finish_fold_change(idx);
+    }
+
+    /// Remove manual folding ranges: empty selections target the containing
+    /// manual range (or all manual ranges when none contains the cursor),
+    /// while non-empty selections remove intersecting manual ranges.
+    pub fn remove_manual_folding_ranges(&mut self) {
+        let Some(idx) = self.active else { return };
+        let mut selections: Vec<Selection> = Vec::new();
+        {
+            let Some(open) = self.docs.get(idx) else { return };
+            selections.push(open.doc.selection);
+            selections.extend(open.extra_selections.iter().copied());
+        }
+        let open = &mut self.docs[idx];
+        if open.manual_fold_ranges.is_empty() {
+            return;
+        }
+        let mut remove_all = false;
+        let mut remove_ranges: Vec<(usize, usize)> = Vec::new();
+        for selection in selections {
+            let (start, end) = selection.normalized();
+            if start == end {
+                let line = start.line;
+                if let Some(range) = open
+                    .manual_fold_ranges
+                    .iter()
+                    .filter(|(s, e)| *s <= line && line <= *e)
+                    .min_by_key(|(s, e)| e.saturating_sub(*s))
+                {
+                    if !remove_ranges.contains(range) {
+                        remove_ranges.push(*range);
+                    }
+                } else {
+                    remove_all = true;
+                }
+            } else {
+                let mut end_line = end.line;
+                if end.col == 0 && end_line > start.line {
+                    end_line -= 1;
+                }
+                for range in &open.manual_fold_ranges {
+                    if range.0 <= end_line && start.line <= range.1 {
+                        if !remove_ranges.contains(range) {
+                            remove_ranges.push(*range);
+                        }
+                    }
+                }
+            }
+        }
+        let before = open.manual_fold_ranges.len();
+        let removed_ranges: Vec<(usize, usize)> = if remove_all {
+            open.manual_fold_ranges.clone()
+        } else {
+            remove_ranges
+        };
+        if remove_all {
+            open.manual_fold_ranges.clear();
+        } else {
+            open.manual_fold_ranges
+                .retain(|range| !removed_ranges.contains(range));
+        }
+        if open.manual_fold_ranges.len() == before {
+            return;
+        }
+        for range in &removed_ranges {
+            open.folds.remove(&range.0);
+        }
+        open.fold_ranges_version = None;
+        open.wrap_key = None;
+        self.finish_fold_change(idx);
     }
 
     /// Fold the innermost range at each cursor, or its nearest expanded parent

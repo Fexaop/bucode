@@ -568,6 +568,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "editor.create_manual_fold",
+        title: "Create Folding Range from Selection",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+,"),
+    },
+    Command {
+        id: "editor.remove_manual_folds",
+        title: "Remove Manual Folding Ranges",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+."),
+    },
+    Command {
         id: "editor.action.insertCursorAbove",
         title: "Add Cursor Above",
         group: CommandGroup::Selection,
@@ -1547,6 +1559,8 @@ pub fn canonical_command_id(id: &str) -> &str {
         "editor.gotoParentFold" => "editor.goto_parent_fold",
         "editor.gotoPreviousFold" => "editor.goto_previous_fold",
         "editor.gotoNextFold" => "editor.goto_next_fold",
+        "editor.createFoldingRangeFromSelection" => "editor.create_manual_fold",
+        "editor.removeManualFoldingRanges" => "editor.remove_manual_folds",
 
         // Find and replace
         "actions.find" => "edit.find",
@@ -1676,6 +1690,8 @@ mod tests {
             ("editor.toggleFold", "editor.toggle_fold"),
             ("editor.foldRecursively", "editor.fold_recursively"),
             ("editor.foldLevel7", "editor.fold_level_7"),
+            ("editor.createFoldingRangeFromSelection", "editor.create_manual_fold"),
+            ("editor.removeManualFoldingRanges", "editor.remove_manual_folds"),
         ];
         for (alias, expected) in aliases {
             assert_eq!(canonical_command_id(alias), expected, "alias {alias}");
