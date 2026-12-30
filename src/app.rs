@@ -6,6 +6,10 @@ use std::path::PathBuf;
 use blenderui::prelude::*;
 
 use crate::model::uri::{UriTarget, parse_uri};
+use crate::services::single_instance::{
+    HandoffDiff, HandoffGoto, HandoffMerge, HandoffOutcome, HandoffRequest, SingleInstanceListener,
+    bind_listener, resolve_cli_path, socket_path, try_handoff,
+};
 use crate::workbench::Workbench;
 
 pub const APP_NAME: &str = "bucode";
@@ -297,6 +301,86 @@ pub fn parse_cli() -> Cli {
     }
 }
 
+fn handoff_request_from_cli(cli: &Cli, cwd: &std::path::Path) -> HandoffRequest {
+    let absolutize = |path: &std::path::Path| resolve_cli_path(cwd, path);
+    let uris = cli
+        .uris
+        .iter()
+        .map(|target| match target {
+            UriTarget::File { path, line, column } => UriTarget::File {
+                path: absolutize(path),
+                line: *line,
+                column: *column,
+            },
+            other => other.clone(),
+        })
+        .collect();
+    HandoffRequest {
+        paths: cli_startup_paths(cli)
+            .iter()
+            .map(|path| absolutize(path))
+            .collect(),
+        goto: cli.goto_target.as_ref().map(|goto| HandoffGoto {
+            path: absolutize(&goto.path),
+            line: goto.line,
+            column: goto.column,
+        }),
+        uris,
+        diff: cli.diff.as_ref().map(|diff| HandoffDiff {
+            left: absolutize(&diff.left),
+            right: absolutize(&diff.right),
+        }),
+        merge: cli.merge.as_ref().map(|merge| HandoffMerge {
+            path1: absolutize(&merge.path1),
+            path2: absolutize(&merge.path2),
+            base: absolutize(&merge.base),
+            result: absolutize(&merge.result),
+        }),
+        wait: cli.wait,
+    }
+}
+
+enum InstanceClaim {
+    /// The request was delivered to an existing primary (and awaited with
+    /// `--wait` when requested).
+    HandedOff,
+    /// This process owns the window; the listener is present unless another
+    /// instance already owns the socket (e.g. `--new-window`).
+    Primary(Option<SingleInstanceListener>),
+}
+
+/// Return a bound primary listener, or hand off to an already-running
+/// instance. A `--new-window` invocation never hands off; it only becomes the
+/// primary listener when no other instance owns the socket.
+fn claim_single_instance(
+    cli: &Cli,
+    socket: &std::path::Path,
+) -> Result<InstanceClaim, String> {
+    if cli.new_window {
+        return bind_listener(socket)
+            .map(|listener| InstanceClaim::Primary(listener))
+            .map_err(|err| err.to_string());
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let request = handoff_request_from_cli(cli, &cwd);
+    match try_handoff(socket, &request)? {
+        HandoffOutcome::Delivered => return Ok(InstanceClaim::HandedOff),
+        HandoffOutcome::NoServer => {}
+    }
+    match bind_listener(socket).map_err(|err| err.to_string())? {
+        Some(listener) => Ok(InstanceClaim::Primary(Some(listener))),
+        None => {
+            // Another process bound between our connect attempt and bind.
+            match try_handoff(socket, &request)? {
+                HandoffOutcome::Delivered => Ok(InstanceClaim::HandedOff),
+                HandoffOutcome::NoServer => bind_listener(socket)
+                    .map(|listener| InstanceClaim::Primary(listener))
+                    .map_err(|err| err.to_string()),
+            }
+        }
+    }
+}
+
 pub fn print_help() {
     println!(
         "{APP_NAME} {VERSION} — a native code editor built on BUI
@@ -311,8 +395,8 @@ USAGE:
     bucode --merge PATH1 PATH2 BASE RESULT
                                   three-way merge into RESULT
     bucode --wait | -w            wait for the opened files to be closed
-    bucode --new-window | -n      force a new window
-    bucode --reuse-window | -r    reuse an existing window
+    bucode --new-window | -n      force a new window (do not hand off)
+    bucode --reuse-window | -r    reuse an existing window if one is running
     bucode --user-data-dir DIR    store user config and state in DIR
     bucode --extensions-dir DIR   load and install extensions from DIR
     bucode --disable-extensions   disable all installed extensions
@@ -483,6 +567,27 @@ pub fn run() {
         println!("{APP_NAME} {VERSION}");
         return;
     }
+    if cli.status {
+        print_status(&cli);
+        return;
+    }
+    let mut listener = None;
+    let mut handed_off = false;
+    if cli.screenshot.is_none() {
+        let config_dir = effective_config_dir(&cli)
+            .unwrap_or_else(crate::model::settings::config_dir);
+        let socket = socket_path(&config_dir);
+        match claim_single_instance(&cli, &socket) {
+            Ok(InstanceClaim::Primary(bound)) => listener = bound,
+            Ok(InstanceClaim::HandedOff) => handed_off = true,
+            Err(err) => {
+                eprintln!("{APP_NAME}: single-instance handoff unavailable: {err}");
+            }
+        }
+    }
+    if handed_off {
+        return;
+    }
     // bucode's stylesheet defines every class it uses; Tailwind's utility
     // scanner only adds startup/first-use cost.
     blenderui::set_tailwind(false);
@@ -494,10 +599,6 @@ pub fn run() {
     load_fonts();
     if let Some(out) = cli.screenshot.clone() {
         screenshot_mode(&cli, &out);
-        return;
-    }
-    if cli.status {
-        print_status(&cli);
         return;
     }
     let initial = initial_path(&cli);
@@ -521,7 +622,7 @@ pub fn run() {
         let merge_cli = merge_cli.clone();
         let extensions_dir = extensions_dir.clone();
         let disabled_extensions = disabled_extensions.clone();
-        let _ = cx.open_window(opts, |_, cx| {
+        let handle = cx.open_window(opts, |_, cx| {
             cx.new(|cx| {
                 let mut wb = Workbench::new_with_config(initial.as_deref(), config);
                 wb.extensions_dir = extensions_dir;
@@ -549,6 +650,11 @@ pub fn run() {
                 wb
             })
         });
+        if let (Ok(handle), Some(bound)) = (handle, listener) {
+            let _ = handle.update(cx, |wb, _window, cx| {
+                wb.attach_single_instance_listener(bound, cx);
+            });
+        }
     });
 }
 
@@ -1295,5 +1401,38 @@ mod tests {
         assert!(parse(&["--goto", "no-line"]).unwrap_err().contains("PATH:LINE"));
         assert!(parse(&["--user-data-dir"]).unwrap_err().contains("DIR"));
         assert!(parse(&["--profile="]).unwrap_err().contains("NAME"));
+    }
+
+    #[test]
+    fn handoff_request_resolves_relative_cli_paths() {
+        let cli = parse(&[
+            "--goto",
+            "src/main.rs:12:3",
+            "--diff",
+            "old.rs",
+            "new.rs",
+            "--user-data-dir",
+            "/tmp/bucode-profile",
+        ])
+        .unwrap();
+        let request = handoff_request_from_cli(&cli, std::path::Path::new("/work/project"));
+        assert_eq!(
+            request.goto,
+            Some(HandoffGoto {
+                path: PathBuf::from("/work/project/src/main.rs"),
+                line: 12,
+                column: Some(3),
+            })
+        );
+        assert_eq!(
+            request.diff,
+            Some(HandoffDiff {
+                left: PathBuf::from("/work/project/old.rs"),
+                right: PathBuf::from("/work/project/new.rs"),
+            })
+        );
+        assert!(request.paths.is_empty());
+        assert!(!request.wait);
+        assert!(request.validate().is_ok());
     }
 }

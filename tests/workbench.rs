@@ -27429,3 +27429,68 @@ exports.deactivate = function () {};
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn single_instance_handoff_opens_file_and_wait_blocks_until_closed() {
+    let dir = temp_dir("handoff");
+    let file = dir.join("incoming.rs");
+    std::fs::write(&file, "fn incoming() {}\n").unwrap();
+    let socket = dir.join("instance.sock");
+    Application::headless().run(|cx| {
+        let h = open(cx, None);
+        let w = h.id;
+        let listener =
+            bucode::services::single_instance::bind_listener(&socket)
+                .unwrap()
+                .expect("bind single-instance listener");
+        h.update(cx, |wb, _, cx| {
+            wb.attach_single_instance_listener(listener, cx);
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let socket_for_client = socket.clone();
+        let file_for_client = file.clone();
+        let client = std::thread::spawn(move || {
+            let request = bucode::services::single_instance::HandoffRequest {
+                paths: vec![file_for_client],
+                wait: true,
+                ..Default::default()
+            };
+            let result =
+                bucode::services::single_instance::try_handoff(&socket_for_client, &request);
+            let _ = tx.send(result);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            cx.run_pending();
+            cx.draw(w);
+            let opened = wb(&h, cx)
+                .active_doc()
+                .and_then(|open| open.doc.path.as_ref())
+                .is_some_and(|path| path.ends_with("incoming.rs"));
+            if opened {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "handoff was not applied to the window"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            rx.try_recv().is_err(),
+            "--wait must stay blocked while the handed-off document is open"
+        );
+        cx.simulate_key_with(w, "", "w", true, false);
+        cx.run_pending();
+        cx.draw(w);
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("--wait completes after closing the document");
+        assert_eq!(
+            result.unwrap(),
+            bucode::services::single_instance::HandoffOutcome::Delivered
+        );
+        client.join().unwrap();
+    });
+}

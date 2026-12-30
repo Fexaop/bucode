@@ -54,6 +54,7 @@ One crate, three layers, plus process glue:
 | `src/services/vsix.rs` | VSIX extraction, install, update and removal under `<config>/extensions`. |
 | `src/services/pty.rs` | portable-pty sessions: spawn shell, reader thread, resize, write, close. |
 | `src/services/watcher.rs` | Recursive `notify` watcher with debounce/generation guard, callback with changed paths. |
+| `src/services/single_instance.rs` | Bounded Unix-socket single-instance CLI handoff (paths/URIs/diff/merge plus `--wait` completion), UI-thread dispatch, listener cleanup. |
 | `src/services/persist.rs` | Debounced session writer. |
 | `src/services/exthost.rs` | Bun extension host supervisor: extract embedded host/shim, spawn `bun`, newline-delimited JSON messages, lazy/implicit activation, edit acks, language/config/chat/task/terminal/webview/custom-editor/remote-FS event wiring, shutdown. |
 | `src/services/exthost/host.js` | Embedded extension host: scans extension dirs, reads `package.json`, loads modules, manages activation and the RPC loop; provider registries for languages, tasks, terminals/profiles, webview views/panels, custom editors, FS/content providers, chat/LM, and language-configuration stacks. |
@@ -73,7 +74,7 @@ One crate, three layers, plus process glue:
 | `src/workbench/titlebar.rs` | Client-side title bar, menus (title + dropdown layer), window controls. |
 | `src/workbench/statusbar.rs` | Status bar (git branch, messages, cursor, language, extension items). |
 | `src/workbench/theme.css` | Dark Modern / Light / High Contrast stylesheet via CSS variables. |
-| `src/app.rs` | CLI parsing (`code`-compatible flags, startup paths/goto, profile/extension-dir overrides), fonts, native window, headless screenshot mode. |
+| `src/app.rs` | CLI parsing (`code`-compatible flags, startup paths/goto, profile/extension-dir overrides), single-instance claim/handoff, fonts, native window, headless screenshot mode. |
 | `src/bin/largefile-bench.rs` | Large-file rope/highlight/find/save micro-benchmark binary. |
 | `src/bin/scroll-bench.rs` | Scroll-frame rendering micro-benchmark binary. |
 | `tests/workbench.rs` | Headless end-to-end tests driving the real window and events. |

@@ -25,6 +25,7 @@ mod panel;
 mod problems;
 mod settings;
 mod sidebar;
+mod single_instance;
 mod statusbar;
 mod text_input;
 mod themes;
@@ -77,6 +78,7 @@ use crate::services::DebouncedWriter;
 use crate::services::lsp::{CompletionItem, Diagnostic, LspClient, SignatureHelpData};
 use crate::services::marketplace::MarketplaceExtension;
 use crate::services::pty::TerminalSession;
+use crate::services::single_instance::SingleInstanceHandle;
 use crate::services::exthost::{
     CommandContribution, ExtQuickPickItem, ExtTreeItem, ExtensionHost, ExtensionInfo,
     ViewContainerContribution, ViewContribution,
@@ -2919,6 +2921,10 @@ pub struct Workbench {
     /// `vscode://`/`command:` deep links queued during startup or from UI and
     /// applied on the next render frame.
     pub(super) pending_uris: Vec<crate::model::uri::UriTarget>,
+    /// Pending `--wait` CLI handoffs, completed when their docs/views close.
+    handoff_waits: Vec<single_instance::PendingHandoff>,
+    /// The primary-instance handoff listener owned by this window.
+    single_instance: Option<SingleInstanceHandle>,
     /// Dynamic context keys set by extensions through `setContext`.
     pub ext_context_keys: HashMap<String, Value>,
     pub ext_progress: BTreeMap<i64, ExtProgressState>,
@@ -3251,6 +3257,8 @@ impl Workbench {
             focused_view: None,
             pending_view_command: None,
             pending_uris: Vec::new(),
+            handoff_waits: Vec::new(),
+            single_instance: None,
             ext_view_menu: None,
             ext_context_keys: HashMap::new(),
             ext_progress: BTreeMap::new(),
@@ -11188,6 +11196,7 @@ impl Render for Workbench {
             self.execute_command_with_args(&command, &args, window, cx);
         }
         self.flush_pending_uris(window, cx);
+        self.poll_handoff_waits();
         self.sync_inline_completion_activity();
         self.flush_inline_completion_request();
         self.flush_pending_completion(cx);
@@ -11414,6 +11423,10 @@ impl Render for Workbench {
 
 impl Drop for Workbench {
     fn drop(&mut self) {
+        if let Some(mut listener) = self.single_instance.take() {
+            listener.shutdown();
+        }
+        self.handoff_waits.clear();
         if let Some(mut scheduler) = self.autosave_scheduler.take() {
             scheduler.shutdown();
         }

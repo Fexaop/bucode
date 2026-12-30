@@ -9,6 +9,7 @@ pub mod lsp;
 pub mod marketplace;
 pub mod persist;
 pub mod pty;
+pub mod single_instance;
 pub mod vsix;
 
 pub use persist::DebouncedWriter;

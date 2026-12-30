@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const MAX_URI_BYTES: usize = 8192;
@@ -14,7 +15,7 @@ pub const MAX_COMMAND_ID_BYTES: usize = 256;
 pub const MAX_COMMAND_ARGS: usize = 64;
 
 /// A supported VS Code deep link or command URI.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum UriTarget {
     File {
         path: PathBuf,

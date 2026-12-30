@@ -358,7 +358,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Linux/X11 primary target | implemented | Development and benchmark target. |
 | macOS / Windows | partial | Compiles/experimental; native menus, dialogs, and window controls unverified. |
 | Native dirty-close prompt | gap | blenderui 0.6.0 `on_window_closed` fires after closure; needs workaround. |
-| `code`-compatible CLI flags | partial | Multiple files, `--goto`, `--diff`, `--merge` (opens the diff/merge editors), `--user-data-dir`, `--profile`, `--extensions-dir`, `--disable-extensions`/`--disable-extension`, and `--status` work; `--wait`/`--new-window`/`--reuse-window` parse but single-instance window handoff is still a gap. |
+| `code`-compatible CLI flags | partial | Multiple files, `--goto`, `--diff`, `--merge` (opens the diff/merge editors), `--user-data-dir`, `--profile`, `--extensions-dir`, `--disable-extensions`/`--disable-extension`, and `--status` work. Single-instance Unix-socket handoff per effective user-data-dir delivers files, folders, URIs, goto, diff/merge, and `--wait` completion; `--new-window` opens an independent window/server and `--reuse-window` hands off when possible. Extension-management CLI flags remain with the extension track. |
 | URI / deep-link handling | partial | Bounded `vscode://file`, `vscode://settings`, `vscode://command`, and `command:` URI parsing/dispatch for CLI arguments and workbench deep links; OS protocol registration and other `vscode://` targets remain gaps. |
 | Accessibility and localization | gap | No AT-SPI/screen-reader layer or core localization infrastructure yet. |
 | Packaging / auto-update / crash logs | gap | Release binary footprint is tracked, but distribution/update surfaces are not built. |
