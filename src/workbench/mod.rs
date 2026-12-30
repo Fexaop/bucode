@@ -2892,6 +2892,9 @@ pub struct Workbench {
     ext_install_counter: u64,
     pub ext_views: Vec<ViewContribution>,
     pub ext_view_containers: Vec<ViewContainerContribution>,
+    /// Explicit user collapse toggles for contributed views; absent entries
+    /// use the manifest `visibility` and built-in container defaults.
+    pub ext_view_collapsed: HashMap<String, bool>,
     /// Registered custom glyphs keyed by extension id and icon id.
     ext_custom_icons: icons::CustomIconMap,
     pub ext_sidebar_container: String,
@@ -3225,6 +3228,7 @@ impl Workbench {
             ext_install_counter: 0,
             ext_views: Vec::new(),
             ext_view_containers: Vec::new(),
+            ext_view_collapsed: HashMap::new(),
             ext_custom_icons: HashMap::new(),
             ext_sidebar_container: String::new(),
             ext_panel_container: None,

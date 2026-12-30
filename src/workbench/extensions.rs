@@ -2400,6 +2400,7 @@ impl Workbench {
         self.ext_status_items.clear();
         self.ext_views.clear();
         self.ext_view_containers.clear();
+        self.ext_view_collapsed.clear();
         self.ext_custom_icons.clear();
         self.ext_sidebar_container.clear();
         self.ext_panel_container = None;
@@ -2771,6 +2772,7 @@ impl Workbench {
             for view in &ext.views {
                 if (view.kind == "tree" || view.kind == "webview")
                     && when_ok(&view.when)
+                    && view.visibility.as_deref() != Some("hidden")
                 {
                     let id = view.id.trim();
                     if !id.is_empty() && seen_view_ids.insert(id.to_string()) {
@@ -7021,6 +7023,30 @@ impl Workbench {
         Some(wrap)
     }
 
+    /// Initial collapsed state for a contributed view. VS Code collapses all
+    /// views contributed to the built-in explorer, scm, and debug containers
+    /// regardless of their manifest `visibility`.
+    fn ext_view_initial_collapsed(view: &ViewContribution) -> bool {
+        matches!(view.container.as_str(), "explorer" | "scm" | "debug")
+            || view.visibility.as_deref() == Some("collapsed")
+    }
+
+    fn toggle_ext_view_collapsed(&mut self, view_id: &str, cx: &mut Context<Self>) {
+        let default_collapsed = self
+            .ext_views
+            .iter()
+            .find(|view| view.id == view_id)
+            .is_some_and(Self::ext_view_initial_collapsed);
+        let collapsed = self
+            .ext_view_collapsed
+            .get(view_id)
+            .copied()
+            .unwrap_or(default_collapsed);
+        self.ext_view_collapsed
+            .insert(view_id.to_string(), !collapsed);
+        cx.notify();
+    }
+
     fn render_ext_view_section(
         &mut self,
         view_id: &str,
@@ -7029,6 +7055,7 @@ impl Workbench {
         icon_name: Option<String>,
         extension: Option<String>,
         is_webview: bool,
+        collapsed: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut ctx = self.key_context();
@@ -7055,13 +7082,20 @@ impl Workbench {
             title_row = title_row.child(div().class("ext-view-title-icon").child(icon_el));
         }
         title_row = title_row.child(span().class("ext-view-title-label").child(view_name));
+        let toggle_view = view_id.to_string();
+        let chevron = if collapsed {
+            icons::CHEVRON_RIGHT
+        } else {
+            icons::CHEVRON_DOWN
+        };
         let mut header = div()
+            .id(format!("ext-view-header-{view_id}"))
             .class("section-header ext-view-header")
-            .child(
-                div()
-                    .class("chevron")
-                    .child(icons::icon(icons::CHEVRON_DOWN)),
-            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_ext_view_collapsed(&toggle_view, cx);
+            }))
+            .child(div().class("chevron").child(icons::icon(chevron)))
             .child(title_row);
         if !inline_nodes.is_empty() || !overflow_nodes.is_empty() {
             let mut action_row = div().class("ext-view-actions");
@@ -7156,17 +7190,24 @@ impl Workbench {
             }
             header = header.child(action_row);
         }
-        let body = if is_webview {
-            self.ensure_ext_webview_view(view_id);
-            self.render_webview_view(view_id, cx)
-        } else {
-            self.render_ext_tree_view(view_id, cx)
-        };
-        div()
+        let mut section = div()
             .id(format!("ext-view-{view_id}"))
-            .class("ext-view-section")
-            .child(header)
-            .child(body)
+            .class(if collapsed {
+                "ext-view-section collapsed"
+            } else {
+                "ext-view-section"
+            })
+            .child(header);
+        if !collapsed {
+            let body = if is_webview {
+                self.ensure_ext_webview_view(view_id);
+                self.render_webview_view(view_id, cx)
+            } else {
+                self.render_ext_tree_view(view_id, cx)
+            };
+            section = section.child(body);
+        }
+        section
     }
 
     pub(crate) fn render_ext_container_views(
@@ -7182,6 +7223,11 @@ impl Workbench {
             {
                 continue;
             }
+            let collapsed = self
+                .ext_view_collapsed
+                .get(&view.id)
+                .copied()
+                .unwrap_or_else(|| Self::ext_view_initial_collapsed(view));
             let view_id = view.id.clone();
             let view_name = view.name.clone();
             let icon = view.icon.clone();
@@ -7195,6 +7241,7 @@ impl Workbench {
                 icon_name,
                 extension,
                 is_webview,
+                collapsed,
                 cx,
             ));
         }
@@ -10776,6 +10823,94 @@ mod tests {
         let unknown = node("alt.unknown");
         assert_eq!(unknown.label, "alt.unknown");
         assert!(unknown.short_label.is_none());
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn extension_views_hide_default_hidden_and_collapse_builtin_and_collapsed_views() {
+        let (mut wb, cfg) = test_workbench("view-visibility");
+        let mut visible = view_fixture("acme.visible", "acme.container");
+        visible.visibility = Some("visible".into());
+        visible.contextual_title = Some("Visible Context".into());
+        visible.initial_size = Some(2.0);
+        visible.group = Some("details@1".into());
+        visible.remote_name = Some(crate::services::exthost::ViewRemoteName::One(
+            "ssh-remote".into(),
+        ));
+        visible.accessibility_help_content = Some("Visible help".into());
+        let mut hidden = view_fixture("acme.hidden", "acme.container");
+        hidden.visibility = Some("hidden".into());
+        let mut collapsed = view_fixture("acme.collapsed", "acme.container");
+        collapsed.visibility = Some("collapsed".into());
+        let mut hidden_only = view_fixture("acme.hiddenOnlyView", "acme.hiddenOnly");
+        hidden_only.visibility = Some("hidden".into());
+        let explorer = view_fixture("acme.explorerView", "explorer");
+        let scm = view_fixture("acme.scmView", "scm");
+        let debug = view_fixture("acme.debugView", "debug");
+        let ext = extension_fixture(
+            "acme.visibility",
+            vec![
+                container_fixture("acme.container", "Acme"),
+                container_fixture("acme.hiddenOnly", "Hidden Only"),
+            ],
+            vec![
+                visible,
+                hidden,
+                collapsed,
+                hidden_only,
+                explorer,
+                scm,
+                debug,
+            ],
+        );
+        wb.on_exthost_ready(vec![ext], Vec::new());
+
+        let ids: Vec<&str> = wb.ext_views.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "acme.visible",
+                "acme.collapsed",
+                "acme.explorerView",
+                "acme.scmView",
+                "acme.debugView",
+            ]
+        );
+        // A container with only hidden views is not exposed.
+        assert_eq!(wb.ext_view_containers.len(), 1);
+        assert_eq!(wb.ext_view_containers[0].id, "acme.container");
+
+        let visible = wb
+            .ext_views
+            .iter()
+            .find(|view| view.id == "acme.visible")
+            .unwrap();
+        assert_eq!(visible.contextual_title.as_deref(), Some("Visible Context"));
+        assert_eq!(visible.initial_size, Some(2.0));
+        assert_eq!(visible.group.as_deref(), Some("details@1"));
+        assert_eq!(
+            visible.remote_name,
+            Some(crate::services::exthost::ViewRemoteName::One(
+                "ssh-remote".into()
+            ))
+        );
+        assert_eq!(
+            visible.accessibility_help_content.as_deref(),
+            Some("Visible help")
+        );
+        assert!(!Workbench::ext_view_initial_collapsed(visible));
+        assert!(Workbench::ext_view_initial_collapsed(
+            wb.ext_views
+                .iter()
+                .find(|view| view.id == "acme.collapsed")
+                .unwrap()
+        ));
+        for id in ["acme.explorerView", "acme.scmView", "acme.debugView"] {
+            let view = wb.ext_views.iter().find(|view| view.id == id).unwrap();
+            assert!(Workbench::ext_view_initial_collapsed(view));
+        }
 
         drop(wb);
         let _ = std::fs::remove_dir_all(&cfg);

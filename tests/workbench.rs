@@ -16109,7 +16109,17 @@ fn extension_tree_views_and_webview_panel_message_passing() {
                         { "id": "demo.explorer", "name": "Demo Explorer" }
                     ],
                     "demo": [
-                        { "id": "demo.main", "name": "Demo Main" },
+                        {
+                            "id": "demo.main",
+                            "name": "Demo Main",
+                            "contextualTitle": "Main Context",
+                            "initialSize": 2,
+                            "group": "main@1",
+                            "remoteName": "ssh-remote",
+                            "accessibilityHelpContent": "Main help"
+                        },
+                        { "id": "demo.collapsed", "name": "Collapsed View", "visibility": "collapsed" },
+                        { "id": "demo.hiddenByDefault", "name": "Hidden By Default", "visibility": "hidden" },
                         { "id": "demo.hidden", "name": "Hidden View", "when": "demo.flagEnabled" }
                     ]
                 }
@@ -16157,6 +16167,12 @@ exports.activate = function (context) {
     treeDataProvider: {
       getTreeItem: (element) => element,
       getChildren: (element) => element ? [] : [new vscode.TreeItem('Main Root', vscode.TreeItemCollapsibleState.None)],
+    },
+  }));
+  context.subscriptions.push(vscode.window.createTreeView('demo.collapsed', {
+    treeDataProvider: {
+      getTreeItem: (element) => element,
+      getChildren: (element) => element ? [] : [new vscode.TreeItem('Collapsed Root', vscode.TreeItemCollapsibleState.None)],
     },
   }));
   context.subscriptions.push(vscode.commands.registerCommand('demo.treePing', (arg) => {
@@ -16232,13 +16248,45 @@ exports.activate = function (context) {
                 .expect("demo container");
             assert_eq!(container.title, "Demo");
             assert!(wb.ext_views.iter().any(|v| v.id == "demo.explorer" && v.container == "explorer"));
-            assert!(wb.ext_views.iter().any(|v| v.id == "demo.main" && v.container == "demo"));
+            let main = wb
+                .ext_views
+                .iter()
+                .find(|v| v.id == "demo.main" && v.container == "demo")
+                .expect("demo.main view");
+            assert_eq!(main.contextual_title.as_deref(), Some("Main Context"));
+            assert_eq!(main.initial_size, Some(2.0));
+            assert_eq!(main.group.as_deref(), Some("main@1"));
+            assert_eq!(
+                main.remote_name,
+                Some(bucode::services::exthost::ViewRemoteName::One(
+                    "ssh-remote".to_string()
+                ))
+            );
+            assert_eq!(main.accessibility_help_content.as_deref(), Some("Main help"));
             assert!(
                 !wb.ext_views.iter().any(|v| v.id == "demo.hidden"),
                 "context-gated views should stay hidden while their when clause is false"
             );
+            assert!(
+                !wb.ext_views.iter().any(|v| v.id == "demo.hiddenByDefault"),
+                "visibility: hidden views should be omitted from containers"
+            );
         }
-        // Explorer contributed view renders in the sidebar and loads roots lazily.
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "ext-view-demo.explorer").is_some());
+        assert!(cx.element_bounds(w, "ext-tree-demo.explorer").is_none());
+        let explorer_header = cx
+            .element_bounds(w, "ext-view-header-demo.explorer")
+            .expect("explorer contributed view header");
+        cx.simulate_click(
+            w,
+            explorer_header.origin.x + 30.0,
+            explorer_header.origin.y + 10.0,
+        );
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).ext_view_collapsed.get("demo.explorer"), Some(&false));
+        // Explorer contributed views start collapsed like VS Code and load
+        // roots lazily once expanded.
         let loaded = pump_ext(cx, w, |cx| {
             let wb = wb(&h, cx);
             wb.ext_tree
@@ -16525,6 +16573,45 @@ exports.activate = function (context) {
             .element_bounds(w, &format!("ext-tree-item-demo.main-{main_handle}"))
             .is_some());
 
+        // visibility: hidden views never mount elements; collapsed views load
+        // their body only after expanding the header and toggle back on click.
+        assert!(cx.element_bounds(w, "ext-view-demo.hiddenByDefault").is_none());
+        assert!(cx.element_bounds(w, "ext-view-demo.collapsed").is_some());
+        assert!(cx.element_bounds(w, "ext-tree-demo.collapsed").is_none());
+        assert!(!wb(&h, cx)
+            .ext_tree
+            .get("demo.collapsed")
+            .is_some_and(|s| s.requested));
+        let collapsed_header = cx
+            .element_bounds(w, "ext-view-header-demo.collapsed")
+            .expect("collapsed view header");
+        cx.simulate_click(
+            w,
+            collapsed_header.origin.x + 30.0,
+            collapsed_header.origin.y + 10.0,
+        );
+        cx.draw(w);
+        let collapsed_loaded = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .ext_tree
+                .get("demo.collapsed")
+                .is_some_and(|s| s.roots.len() == 1 && s.roots[0].label == "Collapsed Root")
+        });
+        cx.draw(w);
+        assert!(collapsed_loaded, "collapsed view did not load after expanding");
+        assert!(cx.element_bounds(w, "ext-tree-demo.collapsed").is_some());
+        let collapsed_header = cx
+            .element_bounds(w, "ext-view-header-demo.collapsed")
+            .expect("expanded view header");
+        cx.simulate_click(
+            w,
+            collapsed_header.origin.x + 30.0,
+            collapsed_header.origin.y + 10.0,
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "ext-tree-demo.collapsed").is_none());
+        assert_eq!(wb(&h, cx).ext_view_collapsed.get("demo.collapsed"), Some(&true));
+
         // Open the webview through an extension command.
         let host = wb(&h, cx).exthost.clone().expect("host");
         assert!(host.execute_command("demo.openWebview", 77));
@@ -16702,7 +16789,23 @@ exports.activate = function () {
         });
         assert!(ready, "webview views/container were not discovered");
 
-        // Explorer webview view resolves lazily when the sidebar renders it.
+        // Explorer webview views start collapsed; expanding resolves the
+        // provider lazily when the sidebar renders its body.
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "webview-view-demo.explorerView").is_none());
+        assert!(wb(&h, cx)
+            .ext_webview_views
+            .get("demo.explorerView")
+            .is_none());
+        let explorer_header = cx
+            .element_bounds(w, "ext-view-header-demo.explorerView")
+            .expect("explorer webview view header");
+        cx.simulate_click(
+            w,
+            explorer_header.origin.x + 30.0,
+            explorer_header.origin.y + 10.0,
+        );
+        cx.draw(w);
         let resolved = pump_ext(cx, w, |cx| {
             wb(&h, cx)
                 .ext_webview_views

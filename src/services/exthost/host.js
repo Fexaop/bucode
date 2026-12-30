@@ -3751,6 +3751,12 @@ function localizeManifest(manifest, extensionDir, raw) {
             if (!Array.isArray(list)) continue;
             for (const item of list) {
               if (item && typeof item.name === 'string') item.name = localize(item.name);
+              if (item && typeof item.contextualTitle === 'string') {
+                item.contextualTitle = localize(item.contextualTitle);
+              }
+              if (item && typeof item.accessibilityHelpContent === 'string') {
+                item.accessibilityHelpContent = localize(item.accessibilityHelpContent);
+              }
             }
           }
         }
@@ -4501,6 +4507,35 @@ function discoverExtensions() {
             if (viewIcon.iconName) view.iconName = viewIcon.iconName;
             if (typeof item.when === 'string' && item.when.trim()) {
               view.when = item.when.trim();
+            }
+            if (
+              typeof item.visibility === 'string' &&
+              ['visible', 'hidden', 'collapsed'].includes(item.visibility.trim())
+            ) {
+              view.visibility = item.visibility.trim();
+            }
+            if (typeof item.contextualTitle === 'string' && item.contextualTitle.trim()) {
+              view.contextualTitle = item.contextualTitle.trim();
+            }
+            if (typeof item.initialSize === 'number' && Number.isFinite(item.initialSize)) {
+              view.initialSize = item.initialSize;
+            }
+            if (typeof item.group === 'string' && item.group.trim()) {
+              view.group = item.group.trim();
+            }
+            if (typeof item.remoteName === 'string' && item.remoteName.trim()) {
+              view.remoteName = item.remoteName.trim();
+            } else if (Array.isArray(item.remoteName)) {
+              const remoteNames = item.remoteName
+                .filter((name) => typeof name === 'string' && name.trim())
+                .map((name) => name.trim());
+              if (remoteNames.length > 0) view.remoteName = remoteNames;
+            }
+            if (
+              typeof item.accessibilityHelpContent === 'string' &&
+              item.accessibilityHelpContent.trim()
+            ) {
+              view.accessibilityHelpContent = item.accessibilityHelpContent;
             }
             views.push(view);
           }

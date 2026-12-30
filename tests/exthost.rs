@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use bucode::services::exthost::{
     ActiveEditorSnapshot, CommandContribution, ExtDebugBreakpoint, ExtDebugSession, ExtEdit,
     ExtFileOperation, ExtHostEvent, ExtHostMessage, ExtPosition, ExtSelection, ExtTextChange,
-    ExtWorkspaceTextEdit, ExtensionHost, ExtensionHostOptions, ExtensionInfo,
+    ExtWorkspaceTextEdit, ExtensionHost, ExtensionHostOptions, ExtensionInfo, ViewRemoteName,
 };
 use serde_json::{Value, json};
 
@@ -2410,10 +2410,24 @@ exports.activate = function (context) {
                 },
                 "views": {
                     "explorer": [
-                        { "id": "demo.explorer", "name": "Demo Explorer" }
+                        {
+                            "id": "demo.explorer",
+                            "name": "Demo Explorer",
+                            "visibility": "collapsed",
+                            "contextualTitle": "Demo Context",
+                            "initialSize": 24,
+                            "group": "navigation@1",
+                            "remoteName": ["ssh-remote", "dev-container"],
+                            "accessibilityHelpContent": "Accessibility **help**"
+                        }
                     ],
                     "demo": [
-                        { "id": "demo.main", "name": "Demo Main" }
+                        {
+                            "id": "demo.main",
+                            "name": "Demo Main",
+                            "visibility": "visible",
+                            "remoteName": "codespaces"
+                        }
                     ]
                 }
             }
@@ -2448,12 +2462,35 @@ exports.activate = function (context) {
     assert_eq!(explorer_view.container, "explorer");
     assert_eq!(explorer_view.name, "Demo Explorer");
     assert_eq!(explorer_view.kind, "tree");
+    assert_eq!(explorer_view.visibility.as_deref(), Some("collapsed"));
+    assert_eq!(
+        explorer_view.contextual_title.as_deref(),
+        Some("Demo Context")
+    );
+    assert_eq!(explorer_view.initial_size, Some(24.0));
+    assert_eq!(explorer_view.group.as_deref(), Some("navigation@1"));
+    assert_eq!(
+        explorer_view.remote_name,
+        Some(ViewRemoteName::Many(vec![
+            "ssh-remote".to_string(),
+            "dev-container".to_string()
+        ]))
+    );
+    assert_eq!(
+        explorer_view.accessibility_help_content.as_deref(),
+        Some("Accessibility **help**")
+    );
     let custom_view = ext
         .views
         .iter()
         .find(|v| v.id == "demo.main")
         .expect("custom view");
     assert_eq!(custom_view.container, "demo");
+    assert_eq!(custom_view.visibility.as_deref(), Some("visible"));
+    assert_eq!(
+        custom_view.remote_name,
+        Some(ViewRemoteName::One("codespaces".to_string()))
+    );
 
     // Requesting tree children lazily activates the extension via onView and
     // serializes TreeItem fields.
@@ -10017,7 +10054,17 @@ fn command_contribution_metadata() {
                         "callbackName": "metaCallback"
                     },
                     { "command": "meta.plain", "title": "Plain" }
-                ]
+                ],
+                "views": {
+                    "meta": [
+                        {
+                            "id": "meta.view",
+                            "name": "%viewName%",
+                            "contextualTitle": "%viewContext%",
+                            "accessibilityHelpContent": "%viewHelp%"
+                        }
+                    ]
+                }
             }
         }),
         "extension.js",
@@ -10029,7 +10076,10 @@ fn command_contribution_metadata() {
             "title": "Localized Title",
             "shortTitle": "Localized Short",
             "category": "Localized Category",
-            "description": "Localized Description"
+            "description": "Localized Description",
+            "viewName": "Localized View",
+            "viewContext": "Localized Context",
+            "viewHelp": "Localized Help"
         }))
         .unwrap(),
     )
@@ -10072,6 +10122,18 @@ fn command_contribution_metadata() {
     assert_eq!(plain.when, None);
     assert_eq!(plain.description, None);
     assert_eq!(plain.callback_name, None);
+
+    let view = extensions[0]
+        .views
+        .iter()
+        .find(|view| view.id == "meta.view")
+        .expect("meta.view contribution");
+    assert_eq!(view.name, "Localized View");
+    assert_eq!(view.contextual_title.as_deref(), Some("Localized Context"));
+    assert_eq!(
+        view.accessibility_help_content.as_deref(),
+        Some("Localized Help")
+    );
 
     assert_eq!(h.shutdown_and_wait(timeout), Some(0));
 }

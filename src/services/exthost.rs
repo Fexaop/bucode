@@ -236,7 +236,7 @@ impl ExtensionHostOptions {
 }
 
 /// One discovered extension manifest.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtensionInfo {
     #[serde(default)]
@@ -458,8 +458,16 @@ pub struct CustomEditorContribution {
     pub extension: Option<String>,
 }
 
+/// `remoteName` accepts either one remote authority or a list of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ViewRemoteName {
+    One(String),
+    Many(Vec<String>),
+}
+
 /// One contributed view (`contributes.views.<container>`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewContribution {
     #[serde(default)]
@@ -479,6 +487,24 @@ pub struct ViewContribution {
     pub icon_name: Option<String>,
     #[serde(default)]
     pub when: Option<String>,
+    /// Initial visibility (`visible`, `hidden`, or `collapsed`).
+    #[serde(default)]
+    pub visibility: Option<String>,
+    /// Title used when the view is moved out of its original container.
+    #[serde(default)]
+    pub contextual_title: Option<String>,
+    /// Initial flex size respected only for views in their own container.
+    #[serde(default)]
+    pub initial_size: Option<f64>,
+    /// Ordering group used by containers with a view order delegate.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Remote authorities the view belongs to.
+    #[serde(default)]
+    pub remote_name: Option<ViewRemoteName>,
+    /// Proposed-API accessibility help markdown.
+    #[serde(default)]
+    pub accessibility_help_content: Option<String>,
     #[serde(default)]
     pub extension: Option<String>,
 }
