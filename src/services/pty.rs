@@ -68,7 +68,7 @@ impl TerminalSpec {
 
 /// Split a shell setting such as `"/bin/bash -l"` into argv, honoring simple
 /// single/double quotes and backslash escapes.
-fn split_command_line(input: &str) -> Vec<String> {
+pub fn split_command_line(input: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;

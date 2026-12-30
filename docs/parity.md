@@ -41,7 +41,7 @@ Every ID in `src/model/commands.rs` (`COMMANDS`) is listed below by group.
 **Extensions** — `extensions.install_vsix`
 **Preferences** — `preferences.open_settings`, `preferences.open_settings_ui`, `preferences.open_workspace_settings`, `preferences.open_keybindings_ui`, `preferences.open_keybindings`, `preferences.color_theme`, `preferences.icon_theme`
 **Source control** — `git.refresh`, `git.fetch`, `git.pull`, `git.push`, `git.stash`, `git.stash_apply`, `git.stash_pop`, `git.stash_drop`, `git.create_branch`, `git.checkout`, `git.merge`, `git.merge_abort`, `git.rebase`, `git.rebase_continue`, `git.rebase_skip`, `git.rebase_abort`
-**Terminal** — `terminal.toggle`, `terminal.new`
+**Terminal** — `terminal.toggle`, `terminal.new`, `terminal.new_with_profile`, `terminal.select_default_profile`
 **Diff** — `diff.compare_saved`, `diff.compare_clipboard`, `diff.next_hunk`, `diff.prev_hunk`, `diff.accept_left`, `diff.accept_right`, `diff.swap_sides`, `diff.toggle_inline`, `diff.close`
 **Merge** — `merge.next_conflict`, `merge.prev_conflict`, `merge.accept_current`, `merge.accept_incoming`, `merge.accept_both`, `merge.accept_base`, `merge.accept_all_current`, `merge.accept_all_incoming`, `merge.toggle_base`, `merge.complete`, `merge.save`, `merge.close`
 **Help** — `help.about`
@@ -116,6 +116,8 @@ keybindings, menus, and extension command references.
 | `workbench.action.showAboutDialog` | `help.about` | implemented |
 | `workbench.action.terminal.toggleTerminal` | `terminal.toggle` | implemented |
 | `workbench.action.terminal.new` | `terminal.new` | implemented |
+| `workbench.action.terminal.newWithProfile` | `terminal.new_with_profile` | implemented |
+| `workbench.action.terminal.selectDefaultShell` | `terminal.select_default_profile` | implemented |
 | `workbench.files.action.compareWithSaved` | `diff.compare_saved` | implemented |
 | `workbench.files.action.compareWithClipboard` | `diff.compare_clipboard` | implemented |
 | `workbench.action.compareEditor.nextChange` | `diff.next_hunk` | implemented |
@@ -282,6 +284,12 @@ scope's `"[lang]"` block (with a removable language chip).
 | `bucode.searchExclude` | `search.exclude` | `[]` | user, workspace | implemented |
 | `explorer.incrementalNaming` | — | `"simple"` | user, workspace | implemented |
 | `bucode.terminalShell` | `terminal.integrated.shell` | unset | user, workspace | implemented |
+| `terminal.integrated.profiles.linux` | — | `{}` | user, workspace | implemented |
+| `terminal.integrated.profiles.osx` | — | `{}` | user, workspace | implemented |
+| `terminal.integrated.profiles.windows` | — | `{}` | user, workspace | implemented |
+| `terminal.integrated.defaultProfile.linux` | — | unset | user, workspace | implemented |
+| `terminal.integrated.defaultProfile.osx` | — | unset | user, workspace | implemented |
+| `terminal.integrated.defaultProfile.windows` | — | unset | user, workspace | implemented |
 | `bucode.lspServers` | `lspServers` | `{}` | user, workspace | implemented |
 | `bucode.debugAdapters` | `debugAdapters` | `{}` | user, workspace | implemented |
 
@@ -334,7 +342,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Output channels | partial | Separate bounded per-channel buffers with selector, extension append/clear/show selection, clear, text filter, severity threshold, timestamps; per-channel filter persistence, lock/word-wrap, and channel list management gaps. |
 | Source control | partial | Core git CLI flows: statuses, staging, commit, branches, branch create/checkout/merge/rebase with continue/skip/abort and in-progress operation state, stash push/apply/pop/drop (indexed), diff preview, SCM menus and `Git:` palette commands; partial staging, multi-repo, and conflict editor integration gaps. |
 | Debug | partial | Primary session plus compounds, breakpoints, variables, watch, console, exceptionInfo/loadedSources and capabilities events; remaining reverse requests and settings UI gaps. |
-| Terminal | partial | PTY-backed VT100, tabs via task/extension terminals; profiles, splits, reflow/search, mouse reporting gaps. |
+| Terminal | partial | PTY-backed VT100, tabs via task/extension terminals, platform `profiles.*`/`defaultProfile.*` settings with profile picker and default-profile persistence; splits, reflow/search, mouse reporting gaps. |
 | Tasks | partial | `tasks.json` with per-task platform overrides, local `problemMatcher` declarations/inline/built-in catalogs producing Problems diagnostics, extension matchers, custom execution; `applyTo`/search-location matcher modes and extension task dependency composition gaps. |
 | Testing / Comments / Notebooks | gap | Core UI surfaces and extension contracts still to be built. |
 | Chat | partial | Built-in participant UI and context; full agent/tool/extension LM integration depends on extension track. |

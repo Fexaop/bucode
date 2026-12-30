@@ -568,6 +568,68 @@ impl Workbench {
                     }
                 }
             }
+            PaletteMode::TerminalProfiles | PaletteMode::TerminalDefaultProfile => {
+                let select_default = mode == PaletteMode::TerminalDefaultProfile;
+                let default_name = self.settings.terminal_default_profile.clone();
+                let mut entries: Vec<(String, String, PalettePayload)> = Vec::new();
+                let mut fallback_detail = self.shell_label_for_default();
+                if default_name.is_none() {
+                    fallback_detail.push_str(" · Default");
+                }
+                entries.push((
+                    "Default Shell".to_string(),
+                    fallback_detail,
+                    if select_default {
+                        PalettePayload::TerminalDefaultProfile(None)
+                    } else {
+                        PalettePayload::TerminalProfile(None)
+                    },
+                ));
+                for profile in self.settings.terminal_profiles.values() {
+                    let mut detail = profile.description();
+                    if default_name
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&profile.name))
+                    {
+                        detail.push_str(" · Default");
+                    }
+                    entries.push((
+                        profile.name.clone(),
+                        detail,
+                        if select_default {
+                            PalettePayload::TerminalDefaultProfile(Some(profile.name.clone()))
+                        } else {
+                            PalettePayload::TerminalProfile(Some(profile.name.clone()))
+                        },
+                    ));
+                }
+                for (label, detail, payload) in entries {
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
             PaletteMode::Branches | PaletteMode::MergeBranch | PaletteMode::RebaseBranch => {
                 let current = self.git_status.branch.clone();
                 for branch in &self.git_branches {
@@ -1053,6 +1115,14 @@ impl Workbench {
                 }
                 PalettePayload::File(path) => {
                     self.load_file(&path);
+                }
+                PalettePayload::TerminalProfile(name) => {
+                    self.start_terminal_with_profile(name.as_deref(), cx);
+                    return;
+                }
+                PalettePayload::TerminalDefaultProfile(name) => {
+                    self.set_default_terminal_profile(name.as_deref(), cx);
+                    return;
                 }
                 PalettePayload::Branch(branch) => {
                     self.run_git_action(super::git::GitAction::Checkout(branch), cx);
@@ -1985,6 +2055,8 @@ impl Workbench {
         let placeholder = match state.mode {
             PaletteMode::Command => "Type the name of a command to run.".to_string(),
             PaletteMode::QuickOpen => "Search files by name".to_string(),
+            PaletteMode::TerminalProfiles => "Select a terminal profile".to_string(),
+            PaletteMode::TerminalDefaultProfile => "Select the default terminal profile".to_string(),
             PaletteMode::Branches => "Switch to a branch".to_string(),
             PaletteMode::MergeBranch => "Select a branch to merge into the current branch".to_string(),
             PaletteMode::RebaseBranch => "Select a branch to rebase the current branch onto".to_string(),

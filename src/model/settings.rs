@@ -125,6 +125,54 @@ impl Theme {
     pub const ALL: [Theme; 3] = [Theme::Dark, Theme::Light, Theme::HighContrast];
 }
 
+/// One integrated terminal profile from
+/// `terminal.integrated.profiles.<platform>`. A profile with no explicit
+/// `path` inherits the configured/default shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalProfile {
+    pub name: String,
+    pub path: Option<String>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<String>,
+}
+
+impl TerminalProfile {
+    /// Short path/program description for pickers and settings rows.
+    pub fn description(&self) -> String {
+        self.path.clone().unwrap_or_else(|| "$SHELL".to_string())
+    }
+}
+
+/// VS Code platform suffix used by terminal profile/default-profile keys.
+pub fn terminal_platform_suffix() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "osx"
+    } else {
+        "linux"
+    }
+}
+
+/// Canonical key for the current platform's terminal profile map.
+pub fn terminal_profiles_setting_key() -> &'static str {
+    match terminal_platform_suffix() {
+        "windows" => "terminal.integrated.profiles.windows",
+        "osx" => "terminal.integrated.profiles.osx",
+        _ => "terminal.integrated.profiles.linux",
+    }
+}
+
+/// Canonical key for the current platform's default terminal profile.
+pub fn terminal_default_profile_setting_key() -> &'static str {
+    match terminal_platform_suffix() {
+        "windows" => "terminal.integrated.defaultProfile.windows",
+        "osx" => "terminal.integrated.defaultProfile.osx",
+        _ => "terminal.integrated.defaultProfile.linux",
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// Base theme class (dark / light / high contrast).
@@ -176,6 +224,11 @@ pub struct Settings {
     pub explorer_incremental_naming: IncrementalNaming,
     /// Shell used by the integrated terminal (`bucode.terminalShell`).
     pub terminal_shell: Option<String>,
+    /// Terminal profiles configured for the current platform
+    /// (`terminal.integrated.profiles.<platform>`).
+    pub terminal_profiles: BTreeMap<String, TerminalProfile>,
+    /// Configured default terminal profile name for the current platform.
+    pub terminal_default_profile: Option<String>,
     /// Language id -> server command (`bucode.lspServers`), e.g.
     /// `{"rust": ["rust-analyzer"]}`. Empty means auto-detect.
     pub lsp_servers: BTreeMap<String, Vec<String>>,
@@ -212,6 +265,8 @@ impl Default for Settings {
             search_exclude: Vec::new(),
             explorer_incremental_naming: IncrementalNaming::Simple,
             terminal_shell: None,
+            terminal_profiles: BTreeMap::new(),
+            terminal_default_profile: None,
             lsp_servers: BTreeMap::new(),
             debug_adapters: BTreeMap::new(),
             language_overrides: BTreeMap::new(),
@@ -634,6 +689,23 @@ impl Settings {
                 }
             }
         }
+        if let Some(val) = v.get(terminal_profiles_setting_key()) {
+            self.terminal_profiles =
+                parse_terminal_profiles(val, terminal_profiles_setting_key(), warnings);
+        }
+        if let Some(val) = v.get(terminal_default_profile_setting_key()) {
+            match val.as_str() {
+                Some(name) if !name.trim().is_empty() => {
+                    self.terminal_default_profile = Some(name.trim().to_string());
+                }
+                Some(_) => self.terminal_default_profile = None,
+                None if val.is_null() => self.terminal_default_profile = None,
+                None => warnings.push(format!(
+                    "{}: expected a string profile name",
+                    terminal_default_profile_setting_key()
+                )),
+            }
+        }
         if let Some(val) = Self::lookup(v, &["bucode.lspServers", "lspServers"]) {
             if let Some(obj) = val.as_object() {
                 for (lang, cmd) in obj {
@@ -668,6 +740,28 @@ impl Settings {
                 }
             }
         }
+    }
+
+    /// Look up a configured terminal profile by name (exact, then
+    /// case-insensitive).
+    pub fn terminal_profile(&self, name: &str) -> Option<&TerminalProfile> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        self.terminal_profiles.get(name).or_else(|| {
+            self.terminal_profiles
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, profile)| profile)
+        })
+    }
+
+    /// The configured default terminal profile, if its name resolves.
+    pub fn default_terminal_profile(&self) -> Option<&TerminalProfile> {
+        self.terminal_default_profile
+            .as_deref()
+            .and_then(|name| self.terminal_profile(name))
     }
 
     /// Whether the titlebar menu bar is shown. VS Code hides it in compact,
@@ -747,6 +841,30 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
         "bucode.terminalShell",
         &["bucode.terminalShell", "terminal.integrated.shell"],
     ),
+    (
+        "terminal.integrated.profiles.linux",
+        &["terminal.integrated.profiles.linux"],
+    ),
+    (
+        "terminal.integrated.profiles.osx",
+        &["terminal.integrated.profiles.osx"],
+    ),
+    (
+        "terminal.integrated.profiles.windows",
+        &["terminal.integrated.profiles.windows"],
+    ),
+    (
+        "terminal.integrated.defaultProfile.linux",
+        &["terminal.integrated.defaultProfile.linux"],
+    ),
+    (
+        "terminal.integrated.defaultProfile.osx",
+        &["terminal.integrated.defaultProfile.osx"],
+    ),
+    (
+        "terminal.integrated.defaultProfile.windows",
+        &["terminal.integrated.defaultProfile.windows"],
+    ),
     ("bucode.lspServers", &["bucode.lspServers", "lspServers"]),
     (
         "bucode.debugAdapters",
@@ -780,6 +898,82 @@ fn normalize_alias_keys(value: &mut Value) {
             obj.insert(canonical.to_string(), chosen);
         }
     }
+}
+
+/// Parse a `terminal.integrated.profiles.*` object into typed profiles.
+fn parse_terminal_profiles(
+    v: &Value,
+    key: &str,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<String, TerminalProfile> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = v.as_object() else {
+        warnings.push(format!("{key}: expected an object"));
+        return out;
+    };
+    for (name, raw) in obj {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if raw.is_null() {
+            // VS Code uses null to remove a built-in profile.
+            out.remove(name);
+            continue;
+        }
+        let Some(entry) = raw.as_object() else {
+            warnings.push(format!("{key}.{name}: expected an object"));
+            continue;
+        };
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(str::to_string);
+        let args = match entry.get("args") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect(),
+            Some(Value::String(raw)) => crate::services::pty::split_command_line(raw),
+            Some(Value::Null) | None => Vec::new(),
+            Some(_) => {
+                warnings.push(format!("{key}.{name}.args: expected string or string[]"));
+                Vec::new()
+            }
+        };
+        let env = match entry.get("env") {
+            Some(Value::Object(map)) => map
+                .iter()
+                .filter_map(|(env_key, value)| {
+                    value.as_str().map(|text| (env_key.clone(), text.to_string()))
+                })
+                .collect(),
+            Some(Value::Null) | None => BTreeMap::new(),
+            Some(_) => {
+                warnings.push(format!("{key}.{name}.env: expected an object"));
+                BTreeMap::new()
+            }
+        };
+        let cwd = entry
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_string);
+        out.insert(
+            name.to_string(),
+            TerminalProfile {
+                name: name.to_string(),
+                path,
+                args,
+                env,
+                cwd,
+            },
+        );
+    }
+    out
 }
 
 /// A list of strings, or a VS Code style `{ "pattern": true }` object.
@@ -1311,6 +1505,39 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&cfg);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_terminal_profiles_and_default_profile() {
+        let cfg = temp_dir("term-profiles");
+        std::fs::create_dir_all(cfg.join("User")).unwrap();
+        let profiles_key = terminal_profiles_setting_key();
+        let default_key = terminal_default_profile_setting_key();
+        let text = format!(
+            r#"{{
+                "{profiles_key}": {{
+                    "bash": {{ "path": "/bin/bash", "args": ["-l", "-i"], "env": {{ "TERM_PROFILE": "bash" }}, "cwd": "${{workspaceFolder}}/sub" }},
+                    "plain": {{ "args": "-l --noprofile" }},
+                    "removed": null
+                }},
+                "{default_key}": "bash"
+            }}"#
+        );
+        std::fs::write(cfg.join("User/settings.json"), text).unwrap();
+        let (s, warnings) = Settings::load(&cfg, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(s.terminal_default_profile.as_deref(), Some("bash"));
+        assert_eq!(s.default_terminal_profile().map(|p| p.name.as_str()), Some("bash"));
+        let bash = s.terminal_profile("BASH").expect("case-insensitive lookup");
+        assert_eq!(bash.path.as_deref(), Some("/bin/bash"));
+        assert_eq!(bash.args, vec!["-l".to_string(), "-i".to_string()]);
+        assert_eq!(bash.env["TERM_PROFILE"], "bash");
+        assert_eq!(bash.cwd.as_deref(), Some("${workspaceFolder}/sub"));
+        let plain = s.terminal_profile("plain").unwrap();
+        assert!(plain.path.is_none());
+        assert_eq!(plain.args, vec!["-l".to_string(), "--noprofile".to_string()]);
+        assert!(s.terminal_profile("removed").is_none());
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 
     #[test]

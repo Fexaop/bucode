@@ -7,6 +7,7 @@ use std::sync::Arc;
 use blenderui::prelude::*;
 
 use crate::model::document::{Position, char_col_from_utf16};
+use crate::model::settings::TerminalProfile;
 use crate::model::task::{TaskProblem, TaskProblemMatcherSet};
 use crate::model::terminal::{Cell, TermColor, TerminalModel};
 use crate::services::lsp::{Diagnostic, LspPosition, LspRange};
@@ -138,13 +139,110 @@ impl Workbench {
         }) {
             return;
         }
-        let spec = TerminalSpec::shell(
-            self.settings.terminal_shell.as_deref(),
+        let profile = self.settings.default_terminal_profile().cloned();
+        let profile_name = profile.as_ref().map(|p| p.name.clone());
+        let rows = self.terminal_rows_hint();
+        let cols = self.terminal_cols_hint();
+        let spec = self.spec_for_terminal_profile(
+            profile.as_ref(),
             self.workspace.root.clone(),
-            self.terminal_rows_hint(),
-            self.terminal_cols_hint(),
+            rows,
+            cols,
         );
         self.start_terminal_spec(spec, cx);
+        self.terminal_profile_name = profile_name;
+    }
+
+    /// Build a terminal spec from a configured profile (or the default shell
+    /// when `profile` is `None`), substituting `${workspaceFolder}` in cwd.
+    fn spec_for_terminal_profile(
+        &self,
+        profile: Option<&TerminalProfile>,
+        cwd: Option<PathBuf>,
+        rows: u16,
+        cols: u16,
+    ) -> TerminalSpec {
+        let shell = profile
+            .and_then(|p| p.path.as_deref())
+            .or(self.settings.terminal_shell.as_deref());
+        let mut spec = TerminalSpec::shell(shell, cwd.clone(), rows, cols);
+        let Some(profile) = profile else {
+            return spec;
+        };
+        spec.command.extend(profile.args.iter().cloned());
+        for (key, value) in &profile.env {
+            spec.env.push((key.clone(), value.clone()));
+        }
+        if let Some(raw_cwd) = &profile.cwd {
+            let root = self.workspace.root.as_deref();
+            let substituted = match root {
+                Some(root) => raw_cwd.replace("${workspaceFolder}", &root.to_string_lossy()),
+                None => raw_cwd.clone(),
+            };
+            let expanded = super::expand_home(&substituted);
+            spec.cwd = Some(if expanded.is_absolute() {
+                expanded
+            } else if let Some(root) = root {
+                root.join(expanded)
+            } else {
+                expanded
+            });
+        }
+        spec
+    }
+
+    /// Start a new primary terminal using a named profile, or the fallback
+    /// shell when `name` is `None`.
+    pub(super) fn start_terminal_with_profile(
+        &mut self,
+        name: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let profile = name
+            .and_then(|name| self.settings.terminal_profile(name))
+            .cloned();
+        let profile_name = profile.as_ref().map(|p| p.name.clone());
+        let rows = self.terminal_rows_hint();
+        let cols = self.terminal_cols_hint();
+        let spec = self.spec_for_terminal_profile(
+            profile.as_ref(),
+            self.workspace.root.clone(),
+            rows,
+            cols,
+        );
+        self.panel_visible = true;
+        self.panel_tab = PanelTab::Terminal;
+        self.focus = FocusArea::Terminal;
+        self.start_terminal_spec(spec, cx);
+        self.terminal_profile_name = profile_name;
+        if let Some(name) = self.terminal_profile_name.as_deref() {
+            self.status_message = Some(format!("Started terminal profile: {name}"));
+        }
+        cx.notify();
+    }
+
+    /// Persist the default terminal profile selection (or clear it for the
+    /// built-in default shell).
+    pub(super) fn set_default_terminal_profile(
+        &mut self,
+        name: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = crate::model::settings::terminal_default_profile_setting_key();
+        let saved = match name {
+            Some(name) => {
+                self.persist_user_setting(key, serde_json::Value::String(name.to_string()))
+            }
+            None => self.persist_remove_user_setting(key),
+        };
+        if saved {
+            self.settings.terminal_default_profile = name.map(str::to_string);
+            self.status_message = Some(match name {
+                Some(name) => format!("Default terminal profile: {name}"),
+                None => "Default terminal profile: Default Shell".to_string(),
+            });
+        }
+        cx.notify();
     }
 
     pub(super) fn restart_terminal(&mut self, cx: &mut Context<Self>) {
@@ -327,6 +425,7 @@ impl Workbench {
         self.task_problem_matcher = None;
         self.ext_terminal_id = None;
         self.ext_terminal_name = None;
+        self.terminal_profile_name = None;
         if let Some(view) = self.terminal.take() {
             if let Some(session) = view.session {
                 session.kill();
@@ -634,6 +733,7 @@ impl Workbench {
             }
             self.ext_terminal_id = None;
             self.ext_terminal_name = None;
+            self.terminal_profile_name = None;
             if !self.ext_terminals.is_empty() {
                 let next = self.ext_terminals.remove(0);
                 self.terminal = Some(next.view);
@@ -692,6 +792,7 @@ impl Workbench {
         self.terminal = Some(next.view);
         self.ext_terminal_id = Some(next.id);
         self.ext_terminal_name = Some(next.name);
+        self.terminal_profile_name = None;
         self.task_execution_id = None;
         self.task_label = None;
         self.task_is_background = false;
@@ -1402,6 +1503,7 @@ impl Workbench {
         }
         self.ext_terminal_id = None;
         self.ext_terminal_name = None;
+        self.terminal_profile_name = None;
     }
 
     fn on_extra_ext_terminal_event(
@@ -1672,6 +1774,7 @@ impl Workbench {
         }
         self.ext_terminal_id = None;
         self.ext_terminal_name = None;
+        self.terminal_profile_name = None;
     }
 
     // ---- terminal input -----------------------------------------------------
@@ -1822,6 +1925,10 @@ impl Workbench {
             self.write_terminal_input(&bytes);
         }
         cx.notify();
+    }
+
+    pub(super) fn shell_label_for_default(&self) -> String {
+        self.terminal_shell_label()
     }
 
     fn terminal_shell_label(&self) -> String {
@@ -2031,6 +2138,7 @@ impl Workbench {
         let terminal_tab_label = self
             .ext_terminal_name
             .clone()
+            .or_else(|| self.terminal_profile_name.clone())
             .unwrap_or_else(|| self.terminal_shell_label());
         header = header
             .child(tab_btn(
@@ -2806,6 +2914,7 @@ impl Workbench {
                 .ext_terminal_name
                 .clone()
                 .or_else(|| self.task_label.clone())
+                .or_else(|| self.terminal_profile_name.clone())
                 .unwrap_or_else(|| self.terminal_shell_label());
             let mut tabs = div()
                 .id("task-terminal-tabs")

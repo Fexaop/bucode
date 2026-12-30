@@ -871,6 +871,46 @@ impl Workbench {
                 cx,
             )));
         }
+        let default_profile_key = crate::model::settings::terminal_default_profile_setting_key();
+        if row_matches(
+            "Default Terminal Profile",
+            "The default terminal profile used by the integrated terminal.",
+            default_profile_key,
+        ) {
+            let modified = modified_for(default_profile_key);
+            let label = s
+                .terminal_default_profile
+                .clone()
+                .unwrap_or_else(|| "Default Shell".to_string());
+            let row = div()
+                .id("settings-row-terminal-default-profile")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_palette(PaletteMode::TerminalDefaultProfile);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Default Terminal Profile", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("The default terminal profile used by the integrated terminal."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                default_profile_key,
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(label))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
+        }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(
                 div().class("settings-category-title").child("Terminal"),

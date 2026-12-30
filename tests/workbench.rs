@@ -12594,6 +12594,129 @@ fn installed_vscode_theme_and_icon_extension_folders_work_directly() {
 }
 
 #[test]
+#[cfg(unix)]
+fn terminal_profiles_start_default_pick_profile_and_persist_default() {
+    let dir = temp_dir("term-profiles");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("term-profiles");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let profiles_key = bucode::model::settings::terminal_profiles_setting_key();
+    let default_key = bucode::model::settings::terminal_default_profile_setting_key();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(
+            r#"{{
+                "{profiles_key}": {{
+                    "plain": {{
+                        "path": "/bin/sh",
+                        "args": ["-c", "printf 'PROFILE_PLAIN:%s:%s\\n' \"$PROFILE_MARK\" \"$(basename \"$PWD\")\"; sleep 2"],
+                        "env": {{ "PROFILE_MARK": "plain" }},
+                        "cwd": "${{workspaceFolder}}/sub"
+                    }},
+                    "alt": {{
+                        "path": "/bin/sh",
+                        "args": ["-c", "printf 'PROFILE_ALT:%s\\n' \"$PROFILE_MARK\"; sleep 2"],
+                        "env": {{ "PROFILE_MARK": "alt" }}
+                    }}
+                }},
+                "{default_key}": "plain"
+            }}"#
+        ),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert_eq!(
+            wb(&h, cx).settings.default_terminal_profile().map(|p| p.name.as_str()),
+            Some("plain")
+        );
+
+        // Default profile applies when the primary terminal starts.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("terminal.toggle", window, cx);
+        })
+        .unwrap();
+        cx.draw(w);
+        let default_ok = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.all_text().contains("PROFILE_PLAIN:plain:sub"))
+        });
+        assert!(
+            default_ok,
+            "default terminal profile did not run: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        assert_eq!(wb(&h, cx).terminal_profile_name.as_deref(), Some("plain"));
+
+        // The profile picker starts the selected profile.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("terminal.new_with_profile", window, cx);
+        })
+        .unwrap();
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Palette(state)
+                if state.mode == PaletteMode::TerminalProfiles && state.items.len() == 3
+        ));
+        type_str(cx, w, "alt");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let alt_ok = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.all_text().contains("PROFILE_ALT:alt"))
+        });
+        assert!(
+            alt_ok,
+            "profile picker did not start alt profile: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        assert_eq!(wb(&h, cx).terminal_profile_name.as_deref(), Some("alt"));
+
+        // Selecting a default profile persists the platform setting.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("terminal.select_default_profile", window, cx);
+        })
+        .unwrap();
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Palette(state) if state.mode == PaletteMode::TerminalDefaultProfile
+        ));
+        type_str(cx, w, "alt");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).settings.terminal_default_profile.as_deref(),
+            Some("alt")
+        );
+        let saved = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(
+            saved.contains(&format!("\"{default_key}\": \"alt\"")),
+            "{saved}"
+        );
+
+        // Selecting the built-in default shell clears the setting.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("terminal.select_default_profile", window, cx);
+        })
+        .unwrap();
+        type_str(cx, w, "default shell");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).settings.terminal_default_profile, None);
+        let cleared = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(!cleared.contains(default_key), "{cleared}");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn terminal_ctrl_backtick_default_shell_accepts_typing() {
     let dir = temp_dir("term-default-shell");
     let file = dir.join("a.txt");

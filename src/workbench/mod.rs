@@ -1230,6 +1230,8 @@ pub fn compute_max_line_cols(doc: &TextDocument) -> usize {
 pub enum PaletteMode {
     Command,
     QuickOpen,
+    TerminalProfiles,
+    TerminalDefaultProfile,
     Branches,
     MergeBranch,
     RebaseBranch,
@@ -1344,6 +1346,8 @@ pub(super) struct HierarchyPending {
 pub enum PalettePayload {
     Command(&'static str),
     File(PathBuf),
+    TerminalProfile(Option<String>),
+    TerminalDefaultProfile(Option<String>),
     Branch(String),
     MergeBranch(String),
     RebaseBranch(String),
@@ -2801,6 +2805,8 @@ pub struct Workbench {
     pub panel_h_restore: f32,
     pub panel_tab: PanelTab,
     pub terminal: Option<TerminalView>,
+    /// Name of the configured terminal profile backing the primary terminal.
+    pub terminal_profile_name: Option<String>,
     pub ext_terminal_id: Option<String>,
     pub ext_terminal_name: Option<String>,
     pub ext_terminals: Vec<ExtTerminal>,
@@ -3141,6 +3147,7 @@ impl Workbench {
             panel_h_restore: PANEL_H,
             panel_tab: PanelTab::Output,
             terminal: None,
+            terminal_profile_name: None,
             ext_terminal_id: None,
             ext_terminal_name: None,
             ext_terminals: Vec::new(),
@@ -7392,6 +7399,12 @@ impl Workbench {
                 self.restart_terminal(cx);
                 self.focus = FocusArea::Terminal;
             }
+            "terminal.new_with_profile" => {
+                self.open_palette(PaletteMode::TerminalProfiles);
+            }
+            "terminal.select_default_profile" => {
+                self.open_palette(PaletteMode::TerminalDefaultProfile);
+            }
             "view.explorer" => {
                 self.sidebar = SidebarView::Explorer;
                 self.sidebar_visible = true;
@@ -9843,6 +9856,25 @@ impl Workbench {
     /// palette toggles that flip a single display or save preference.
     pub(super) fn persist_user_setting(&mut self, key: &str, value: Value) -> bool {
         match crate::model::settings::write_user_setting(&self.config_dir, key, value) {
+            Ok(()) => {
+                if let Some(host) = &self.exthost {
+                    host.update_settings(crate::model::settings::raw_settings(
+                        &self.config_dir,
+                        self.workspace.root.as_deref(),
+                    ));
+                }
+                true
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Setting update failed: {err}"));
+                false
+            }
+        }
+    }
+
+    /// Remove one user setting and refresh the extension host snapshot.
+    pub(super) fn persist_remove_user_setting(&mut self, key: &str) -> bool {
+        match crate::model::settings::delete_user_setting(&self.config_dir, key) {
             Ok(()) => {
                 if let Some(host) = &self.exthost {
                     host.update_settings(crate::model::settings::raw_settings(
