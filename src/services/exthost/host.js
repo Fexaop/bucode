@@ -50,53 +50,12 @@ if (!process.env.VSCODE_NLS_CONFIG) {
 const HOST_DIR =
   import.meta.dir || nodePath.dirname(decodeURIComponent(new URL(import.meta.url).pathname));
 const SHIM_PATH = nodePath.join(HOST_DIR, 'vscode-shim.js');
-
-// Some extensions (e.g. custom CSS) locate VS Code's workbench HTML through
-// `globalThis._VSCODE_FILE_ROOT` / `env.appRoot`. Provide a stable virtual
-// installation root backed by writable user storage.
-let virtualAppRoot = null;
-function ensureVirtualAppRoot() {
-  if (virtualAppRoot) return virtualAppRoot;
-  const base = state.storageDir || HOST_DIR;
-  const root = nodePath.join(base, 'vscode-app');
-  virtualAppRoot = root;
-  globalThis._VSCODE_FILE_ROOT = root;
-  try {
-    const workbenchDir = nodePath.join(root, 'vs', 'code', 'electron-browser', 'workbench');
-    fs.mkdirSync(workbenchDir, { recursive: true });
-    const htmlPath = nodePath.join(workbenchDir, 'workbench.html');
-    if (!fs.existsSync(htmlPath)) {
-      fs.writeFileSync(
-        htmlPath,
-        '<!DOCTYPE html>\n<html><head><meta charset="UTF-8"></head><body></body></html>\n'
-      );
-    }
-    const productPath = nodePath.join(root, 'product.json');
-    if (!fs.existsSync(productPath)) {
-      const sourceProduct = nodePath.join(HOST_DIR, 'product.json');
-      try {
-        fs.copyFileSync(sourceProduct, productPath);
-      } catch (_err) {
-        fs.writeFileSync(
-          productPath,
-          JSON.stringify(
-            {
-              nameShort: 'bucode',
-              nameLong: 'bucode',
-              applicationName: 'bucode',
-              version: '1.151.0',
-            },
-            null,
-            2
-          )
-        );
-      }
-    }
-  } catch (_err) {
-    // Best-effort virtual install root; extensions can still activate without it.
-  }
-  return root;
-}
+// Private VS Code-shaped app root staged by src/services/exthost.rs. Only
+// these bucode-owned placeholder files are exposed to extensions as the app
+// installation, never a real VS Code install.
+const APP_ROOT = nodePath.join(HOST_DIR, 'app');
+const APP_OUT = nodePath.join(APP_ROOT, 'out');
+globalThis._VSCODE_FILE_ROOT = APP_OUT;
 
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 const nodeUtil = require('node:util');
@@ -2786,7 +2745,7 @@ const bridge = {
     let language = String(rawLang).split('.')[0].replace('_', '-') || 'en';
     if (language === 'C' || language === 'POSIX') language = 'en';
     return {
-      appRoot: ensureVirtualAppRoot(),
+      appRoot: APP_ROOT,
       language,
       uriScheme: 'bucode',
       machineId: state.machineId,
@@ -6213,7 +6172,6 @@ function handleInit(msg) {
       : [];
   state.workspaceRoot = typeof msg.workspaceRoot === 'string' && msg.workspaceRoot ? msg.workspaceRoot : null;
   state.storageDir = typeof msg.storageDir === 'string' && msg.storageDir ? msg.storageDir : null;
-  ensureVirtualAppRoot();
   state.confirmedSettings = sanitizeSettingsObject(msg.settings);
   state.settings = cloneSettings(state.confirmedSettings);
   if (typeof msg.themeKind === 'string' && msg.themeKind) state.themeKind = msg.themeKind;

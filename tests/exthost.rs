@@ -871,8 +871,8 @@ fn host_spawn_disables_bun_runtime_auto_install() {
         "host must spawn bun with --no-install; argv: {args:?}"
     );
     assert!(
-        args.iter().any(|arg| arg.ends_with("host.js")),
-        "host.js must still be passed after --no-install; argv: {args:?}"
+        args.iter().any(|arg| arg.ends_with("app/out/bootstrap-fork.js")),
+        "the staged bootstrap entrypoint must be passed after --no-install; argv: {args:?}"
     );
 
     assert_eq!(h.shutdown_and_wait(timeout), Some(0));
