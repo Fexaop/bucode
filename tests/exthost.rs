@@ -9133,7 +9133,10 @@ exports.activate = function () {
                     "name": "assistant",
                     "fullName": "Acme Assistant",
                     "description": "Chat fixture",
+                    "isDefault": true,
                     "isSticky": true,
+                    "locations": ["panel", "editor", " ", 42],
+                    "modes": ["ask"],
                     "commands": [{
                         "name": "explain",
                         "title": "Explain",
@@ -9159,6 +9162,9 @@ exports.activate = function () {
     assert_eq!(participant.full_name, "Acme Assistant");
     assert_eq!(participant.description, "Chat fixture");
     assert!(participant.is_sticky);
+    assert!(participant.is_default);
+    assert_eq!(participant.locations, vec!["panel", "editor"]);
+    assert_eq!(participant.modes, vec!["ask"]);
     assert_eq!(participant.commands.len(), 1);
     assert_eq!(participant.commands[0].name, "explain");
     assert_eq!(participant.commands[0].title, "Explain");

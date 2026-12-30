@@ -829,6 +829,42 @@ pub struct ChatParticipantEntry {
     pub extension: Option<String>,
     pub extension_name: String,
     pub commands: Vec<String>,
+    pub is_default: bool,
+    pub locations: Vec<String>,
+    pub modes: Vec<String>,
+}
+
+impl ChatParticipantEntry {
+    /// VS Code defaults a participant with no `locations` to the chat panel;
+    /// unknown raw locations also map to the panel.
+    pub fn supports_location(&self, location: &str) -> bool {
+        if self.locations.is_empty() {
+            return location.eq_ignore_ascii_case("panel");
+        }
+        self.locations.iter().any(|raw| {
+            let normalized = match raw.trim().to_ascii_lowercase().as_str() {
+                "editor" => "editor",
+                "terminal" => "terminal",
+                "notebook" => "notebook",
+                _ => "panel",
+            };
+            normalized.eq_ignore_ascii_case(location)
+        })
+    }
+
+    /// Explicit `modes` restrict the participant to those chat modes.
+    /// Without `modes`, default participants answer in Ask mode while other
+    /// participants are available in every mode.
+    pub fn supports_mode(&self, mode: ChatMode) -> bool {
+        if self.modes.is_empty() {
+            return !self.is_default || mode == ChatMode::Ask;
+        }
+        self.modes.iter().any(|raw| {
+            let raw = raw.trim();
+            raw.eq_ignore_ascii_case(mode.key())
+                || (mode == ChatMode::Edit && raw.eq_ignore_ascii_case("editing"))
+        })
+    }
 }
 
 fn chat_participant_dedupe_key(participant: &ChatParticipantEntry) -> (String, String) {
@@ -901,6 +937,12 @@ fn chat_default_participant_id(participants: &[ChatParticipantEntry]) -> String 
     if let Some(participant) = participants
         .iter()
         .find(|participant| participant.id.eq_ignore_ascii_case("github.copilot.default"))
+    {
+        return participant.id.clone();
+    }
+    if let Some(participant) = participants
+        .iter()
+        .find(|participant| participant.is_default && participant.supports_mode(ChatMode::Ask))
     {
         return participant.id.clone();
     }
@@ -1073,15 +1115,39 @@ fn chat_participant_for_mode(
             .find(|p| pred(&p.id.to_ascii_lowercase()))
             .map(|p| p.id.clone())
     };
+    let by_mode = || {
+        participants
+            .iter()
+            .find(|participant| participant.supports_mode(mode))
+            .map(|participant| participant.id.clone())
+    };
     match mode {
         ChatMode::Ask => find(&|id| id == "github.copilot.default")
-            .or_else(|| find(&|id| id.ends_with(".default"))),
+            .or_else(|| find(&|id| id.ends_with(".default")))
+            .or_else(by_mode),
         ChatMode::Edit => find(&|id| id == "github.copilot.editingsession2")
             .or_else(|| find(&|id| id == "github.copilot.editingsession"))
-            .or_else(|| find(&|id| id.contains("editingsession"))),
+            .or_else(|| find(&|id| id.contains("editingsession")))
+            .or_else(by_mode),
         ChatMode::Agent => find(&|id| id == "github.copilot.editsagent")
-            .or_else(|| find(&|id| id.contains("editsagent"))),
+            .or_else(|| find(&|id| id.contains("editsagent")))
+            .or_else(by_mode),
     }
+}
+
+/// Mode implied by a participant's declared `modes`, falling back to the
+/// Copilot participant id convention.
+fn chat_mode_for_participant(participant: &ChatParticipantEntry) -> ChatMode {
+    for mode in ChatMode::ALL {
+        if participant
+            .modes
+            .iter()
+            .any(|raw| raw.trim().eq_ignore_ascii_case(mode.key()))
+        {
+            return mode;
+        }
+    }
+    chat_mode_from_participant(&participant.id)
 }
 
 fn chat_session_title_from_messages(messages: &[ChatMessage]) -> String {
@@ -1154,6 +1220,7 @@ fn render_chat_toolbar(
             participant.description.clone()
         };
         let id = participant.id.clone();
+        let mode = chat_mode_for_participant(participant);
         let glyph = chat_participant_glyph(participant);
         let class = if active {
             "chat-participant-chip active"
@@ -1168,7 +1235,7 @@ fn render_chat_toolbar(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.chat_mode = chat_mode_from_participant(&id);
+                    this.chat_mode = mode;
                     this.chat_participant = Some(id.clone());
                     this.chat_participant_menu_open = false;
                     this.focus = FocusArea::Chat;
@@ -1317,6 +1384,7 @@ fn render_chat_participant_menu(
             let variant = chat_participant_variant(participant);
             let glyph = chat_participant_glyph(participant);
             let id = participant.id.clone();
+            let mode = chat_mode_for_participant(participant);
 
             let mut top = div()
                 .class("chat-menu-row-top")
@@ -1344,7 +1412,7 @@ fn render_chat_participant_menu(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.chat_mode = chat_mode_from_participant(&id);
+                        this.chat_mode = mode;
                         this.chat_participant = Some(id.clone());
                         this.chat_participant_menu_open = false;
                         this.focus = FocusArea::Chat;
@@ -2073,6 +2141,15 @@ fn render_md_inline(inline: &MdInline, cx: &mut Context<Workbench>) -> Div {
 
 impl Workbench {
     pub fn chat_participants(&self) -> Vec<ChatParticipantEntry> {
+        self.chat_participants_for_location("panel")
+    }
+
+    /// Participants that can run in editor inline chat (`locations: ["editor"]`).
+    pub fn chat_inline_participants(&self) -> Vec<ChatParticipantEntry> {
+        self.chat_participants_for_location("editor")
+    }
+
+    fn chat_participants_for_location(&self, location: &str) -> Vec<ChatParticipantEntry> {
         let mut out = Vec::new();
         for ext in self.extensions.iter().filter(|ext| ext.enabled) {
             let extension_name = if !ext.display_name.trim().is_empty() {
@@ -2105,7 +2182,7 @@ impl Workbench {
                     .or_else(|| {
                         (!ext.id.trim().is_empty()).then(|| ext.id.clone())
                     });
-                out.push(ChatParticipantEntry {
+                let entry = ChatParticipantEntry {
                     id: participant.id.clone(),
                     name,
                     full_name,
@@ -2117,7 +2194,13 @@ impl Workbench {
                         .iter()
                         .map(|command| command.name.clone())
                         .collect(),
-                });
+                    is_default: participant.is_default,
+                    locations: participant.locations.clone(),
+                    modes: participant.modes.clone(),
+                };
+                if entry.supports_location(location) {
+                    out.push(entry);
+                }
             }
         }
         out
@@ -2266,7 +2349,7 @@ impl Workbench {
                     participant.id.eq_ignore_ascii_case(mode_name)
                         || participant.name.eq_ignore_ascii_case(mode_name)
                 }) {
-                    self.chat_mode = chat_mode_from_participant(&participant.id);
+                    self.chat_mode = chat_mode_for_participant(participant);
                     self.chat_participant = Some(participant.id.clone());
                 }
             }
@@ -3761,6 +3844,9 @@ mod tests {
             extension: extension.map(str::to_string),
             extension_name: extension_name.to_string(),
             commands: Vec::new(),
+            is_default: false,
+            locations: Vec::new(),
+            modes: Vec::new(),
         }
     }
 
@@ -4176,7 +4262,79 @@ fn main() {}
             extension: Some("github.copilot-chat".to_string()),
             extension_name: "GitHub Copilot Chat".to_string(),
             commands: Vec::new(),
+            is_default: false,
+            locations: Vec::new(),
+            modes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn chat_participant_locations_and_modes_filter_locations_and_modes() {
+        let mut ask = participant("acme.lm.ask");
+        ask.is_default = true;
+        ask.locations = vec!["panel".to_string()];
+        ask.modes = vec!["ask".to_string()];
+        let mut edit = participant("acme.lm.edit");
+        edit.is_default = true;
+        edit.locations = vec!["panel".to_string()];
+        edit.modes = vec!["edit".to_string()];
+        let mut inline = participant("acme.lm.inline");
+        inline.is_default = true;
+        inline.locations = vec!["editor".to_string()];
+        inline.modes = vec!["generate".to_string()];
+        let mut terminal = participant("acme.lm.terminal");
+        terminal.locations = vec!["terminal".to_string()];
+        let mut both = participant("acme.lm.both");
+        both.locations = vec!["panel".to_string(), "editor".to_string()];
+
+        assert!(ask.supports_location("panel"));
+        assert!(!ask.supports_location("editor"));
+        assert!(inline.supports_location("editor"));
+        assert!(!inline.supports_location("panel"));
+        assert!(!terminal.supports_location("panel"));
+        assert!(both.supports_location("panel"));
+        assert!(both.supports_location("editor"));
+        // Missing locations default to the panel; unknown raw locations map to
+        // the panel like VS Code's ChatAgentLocation.fromRaw.
+        let mut default_location = participant("acme.lm.default-location");
+        assert!(default_location.supports_location("panel"));
+        assert!(!default_location.supports_location("editor"));
+        default_location.locations = vec!["unknown".to_string()];
+        assert!(default_location.supports_location("panel"));
+
+        assert!(ask.supports_mode(ChatMode::Ask));
+        assert!(!ask.supports_mode(ChatMode::Edit));
+        assert!(edit.supports_mode(ChatMode::Edit));
+        assert!(!edit.supports_mode(ChatMode::Agent));
+        let mut non_default = participant("acme.lm.non-default");
+        assert!(non_default.supports_mode(ChatMode::Agent));
+        non_default.is_default = true;
+        assert!(non_default.supports_mode(ChatMode::Ask));
+        assert!(!non_default.supports_mode(ChatMode::Agent));
+        non_default.modes = vec!["agent".to_string()];
+        assert!(non_default.supports_mode(ChatMode::Agent));
+        assert!(!non_default.supports_mode(ChatMode::Ask));
+
+        let participants = vec![ask, edit, inline, terminal, both];
+        assert_eq!(
+            chat_participant_for_mode(ChatMode::Ask, &participants).as_deref(),
+            Some("acme.lm.ask")
+        );
+        assert_eq!(
+            chat_participant_for_mode(ChatMode::Edit, &participants).as_deref(),
+            Some("acme.lm.edit")
+        );
+        let panel_only = vec![participant("acme.lm.untyped")];
+        assert_eq!(
+            chat_participant_for_mode(ChatMode::Agent, &panel_only).as_deref(),
+            Some("acme.lm.untyped")
+        );
+        let mut agent_participant = participant("acme.lm.custom");
+        agent_participant.modes = vec!["agent".to_string()];
+        assert_eq!(
+            chat_mode_for_participant(&agent_participant),
+            ChatMode::Agent
+        );
     }
 
     #[test]

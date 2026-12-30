@@ -4619,6 +4619,20 @@ function discoverExtensions() {
           if (!pid) continue;
           const name =
             typeof item.name === 'string' && item.name.trim() ? item.name.trim() : pid;
+          const readParticipantList = (value) => {
+            const out = [];
+            if (!Array.isArray(value)) return out;
+            for (const raw of value) {
+              if (typeof raw !== 'string') continue;
+              const trimmed = raw.trim();
+              if (!trimmed || trimmed.length > 64) continue;
+              if (!out.includes(trimmed)) out.push(trimmed);
+              if (out.length >= 16) break;
+            }
+            return out;
+          };
+          const locations = readParticipantList(item.locations);
+          const modes = readParticipantList(item.modes);
           const participant = {
             id: pid,
             name,
@@ -4628,8 +4642,11 @@ function discoverExtensions() {
                 : name,
             description: typeof item.description === 'string' ? item.description : '',
             isSticky: Boolean(item.isSticky),
+            isDefault: Boolean(item.isDefault),
             extension: id,
           };
+          if (locations.length) participant.locations = locations;
+          if (modes.length) participant.modes = modes;
           if (Array.isArray(item.commands)) {
             const commands = [];
             for (const rawCommand of item.commands) {

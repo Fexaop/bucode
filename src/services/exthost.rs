@@ -645,6 +645,14 @@ pub struct ChatParticipantContribution {
     #[serde(default)]
     pub is_sticky: bool,
     #[serde(default)]
+    pub is_default: bool,
+    /// Participant locations (`panel`, `editor`, `terminal`, `notebook`).
+    #[serde(default)]
+    pub locations: Vec<String>,
+    /// Default chat modes (`ask`, `edit`, `agent`) supported by the participant.
+    #[serde(default)]
+    pub modes: Vec<String>,
+    #[serde(default)]
     pub commands: Vec<ChatParticipantCommand>,
     #[serde(default)]
     pub extension: Option<String>,

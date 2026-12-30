@@ -20720,6 +20720,17 @@ fn extension_chat_participants_stream_followups_and_cancel() {
                         "name": "other",
                         "fullName": "Other Participant",
                         "description": "Second participant"
+                    },
+                    {
+                        "id": "acme.chat-ui.inline",
+                        "name": "inline",
+                        "fullName": "Inline Editor Participant",
+                        "description": "Editor-only participant",
+                        "locations": ["editor"],
+                        "modes": ["edit"],
+                        "commands": [
+                            { "name": "generate", "title": "Generate" }
+                        ]
                     }
                 ]
             }
@@ -20793,6 +20804,21 @@ exports.activate = function () {
         assert!(cx.element_bounds(w, "chat-sidebar-body").is_some());
         assert!(cx.element_bounds(w, "chat-input-row").is_some());
         let participants = wb(&h, cx).chat_participants();
+        assert!(
+            !participants.iter().any(|p| p.id == "acme.chat-ui.inline"),
+            "editor-only participant must not appear in the panel picker"
+        );
+        let inline = wb(&h, cx).chat_inline_participants();
+        assert!(
+            inline.iter().any(|p| p.id == "acme.chat-ui.inline"),
+            "editor-location participant must be available for inline chat"
+        );
+        assert!(
+            !inline
+                .iter()
+                .any(|p| p.id == "acme.chat-ui.helper"),
+            "panel participant must not appear as an inline participant"
+        );
         let helper_idx = participants
             .iter()
             .position(|p| p.id == "acme.chat-ui.helper")
