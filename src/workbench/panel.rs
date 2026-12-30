@@ -474,6 +474,7 @@ impl Workbench {
                     selection_head: None,
                     selecting: false,
                     menu_pos: None,
+                    focus_reported: false,
                 });
             }
             Err(e) => {
@@ -491,6 +492,7 @@ impl Workbench {
                     selection_head: None,
                     selecting: false,
                     menu_pos: None,
+                    focus_reported: false,
                 });
             }
         }
@@ -524,6 +526,7 @@ impl Workbench {
             selection_head: None,
             selecting: false,
             menu_pos: None,
+            focus_reported: false,
         };
         if self.ext_terminal_id.is_some() || self.task_execution_id.is_some() {
             self.ext_terminals.push(ExtTerminal { id, name, view });
@@ -600,6 +603,7 @@ impl Workbench {
                     selection_head: None,
                     selecting: false,
                     menu_pos: None,
+                    focus_reported: false,
                 },
             });
             cx.notify();
@@ -1043,6 +1047,7 @@ impl Workbench {
                 selection_head: None,
                 selecting: false,
                 menu_pos: None,
+                focus_reported: false,
             },
         });
         if self.task_terminals.len() > 8 {
@@ -1102,6 +1107,7 @@ impl Workbench {
             selection_head: None,
             selecting: false,
             menu_pos: None,
+            focus_reported: false,
         });
     }
 
@@ -1573,6 +1579,28 @@ impl Workbench {
             }
         }
         cx.notify();
+    }
+
+    /// Report DECSET 1004 focus changes to the primary terminal's child.
+    /// Called from the workbench render pass so every focus transition is
+    /// observed without instrumenting each focus assignment site.
+    pub(super) fn sync_terminal_focus_reporting(&mut self) {
+        let report = {
+            let Some(view) = self.terminal.as_mut() else {
+                return;
+            };
+            let focused = self.focus == FocusArea::Terminal;
+            if !view.model.focus_reporting() {
+                view.focus_reported = false;
+                return;
+            }
+            if view.focus_reported == focused {
+                return;
+            }
+            view.focus_reported = focused;
+            focused
+        };
+        self.write_terminal_input(if report { b"\x1b[I" } else { b"\x1b[O" });
     }
 
     fn terminal_mouse_report(&mut self, event: TerminalMouseEvent) -> bool {
