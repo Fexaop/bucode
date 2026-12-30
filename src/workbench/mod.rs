@@ -2330,6 +2330,8 @@ pub struct TerminalView {
     pub selecting: bool,
     /// Right-click context menu position relative to the terminal element.
     pub menu_pos: Option<(f32, f32)>,
+    /// Last focus-in/out state reported to the application (DECSET 1004).
+    pub focus_reported: bool,
 }
 
 /// A concurrent extension terminal beyond the primary visible terminal.
@@ -11077,6 +11079,7 @@ impl Render for Workbench {
         let win_w = vs.width.0.max(320.0);
         let win_h = vs.height.0.max(240.0);
         self.schedule_first_paint(cx);
+        self.sync_terminal_focus_reporting();
         // Never render a deferred placeholder: hydrate the active tab now
         // (restored active files are normally loaded before the first frame).
         while let Some(idx) = self.active {

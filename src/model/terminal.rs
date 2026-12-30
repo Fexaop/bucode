@@ -138,6 +138,8 @@ pub struct TerminalModel {
     mouse_move: bool,
     /// DECSET 1006 SGR extended mouse coordinates.
     mouse_sgr: bool,
+    /// DECSET 1004 focus in/out reporting.
+    focus_reporting: bool,
     parser: vte::Parser,
     filter_state: FeedFilterState,
     osc_payload_len: usize,
@@ -177,6 +179,7 @@ impl Clone for TerminalModel {
             mouse_drag: self.mouse_drag,
             mouse_move: self.mouse_move,
             mouse_sgr: self.mouse_sgr,
+            focus_reporting: self.focus_reporting,
             parser: vte::Parser::new(),
             filter_state: FeedFilterState::Normal,
             osc_payload_len: 0,
@@ -204,6 +207,7 @@ impl std::fmt::Debug for TerminalModel {
             .field("mouse_drag", &self.mouse_drag)
             .field("mouse_move", &self.mouse_move)
             .field("mouse_sgr", &self.mouse_sgr)
+            .field("focus_reporting", &self.focus_reporting)
             .finish_non_exhaustive()
     }
 }
@@ -232,6 +236,7 @@ impl TerminalModel {
             mouse_drag: false,
             mouse_move: false,
             mouse_sgr: false,
+            focus_reporting: false,
             parser: vte::Parser::new(),
             filter_state: FeedFilterState::Normal,
             osc_payload_len: 0,
@@ -277,6 +282,10 @@ impl TerminalModel {
 
     pub fn mouse_sgr(&self) -> bool {
         self.mouse_sgr
+    }
+
+    pub fn focus_reporting(&self) -> bool {
+        self.focus_reporting
     }
 
     /// Encode a terminal mouse event as xterm mouse-report bytes. Returns
@@ -840,6 +849,7 @@ impl TerminalModel {
                         1000 => self.mouse_click = enabled,
                         1002 => self.mouse_drag = enabled,
                         1003 => self.mouse_move = enabled,
+                        1004 => self.focus_reporting = enabled,
                         1006 => self.mouse_sgr = enabled,
                         2004 => self.bracketed_paste = enabled,
                         _ => {}
@@ -1572,5 +1582,17 @@ mod tests {
             ctrl: false,
         };
         assert_eq!(copy.encode_mouse_event(far).unwrap(), b"\x1b[<0;4095;4095M");
+    }
+
+    #[test]
+    fn focus_reporting_follows_decset_1004_and_survives_clone() {
+        let mut t = TerminalModel::new(2, 10);
+        assert!(!t.focus_reporting());
+        t.feed(b"\x1b[?1004h");
+        assert!(t.focus_reporting());
+        let copy = t.clone();
+        assert!(copy.focus_reporting());
+        t.feed(b"\x1b[?1004l");
+        assert!(!t.focus_reporting());
     }
 }

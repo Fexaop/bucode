@@ -12985,6 +12985,69 @@ printf '%s' "$line" | od -An -tx1 | tr -d ' \n'"#;
 }
 
 #[test]
+#[cfg(unix)]
+fn terminal_focus_reporting_sends_in_and_out_transitions() {
+    let dir = temp_dir("term-focus");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("term-focus");
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let script = r#"stty -echo
+printf 'FOCUS_READY\033[?1004h'
+IFS= read -r line
+printf '%s' "$line" | od -An -tx1 | tr -d ' \n'"#;
+        h.update(cx, |wb, _, cx| {
+            wb.start_terminal_command(
+                vec!["/bin/sh".into(), "-c".into(), script.into()],
+                Some(dir.clone()),
+                cx,
+            );
+        })
+        .unwrap();
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal.as_ref().is_some_and(|t| {
+                t.model.screen_text().contains("FOCUS_READY") && t.model.focus_reporting()
+            })
+        });
+        assert!(
+            ready,
+            "terminal did not enable focus reporting: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        cx.draw(w);
+        // Hide the panel (focus Editor) and show it again (focus Terminal).
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("terminal.toggle", window, cx);
+        })
+        .unwrap();
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).focus, bucode::workbench::FocusArea::Editor);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("terminal.toggle", window, cx);
+        })
+        .unwrap();
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).focus, bucode::workbench::FocusArea::Terminal);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let expected = "1b5b491b5b4f1b5b49";
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.all_text().contains(expected))
+        });
+        assert!(
+            got,
+            "focus reports missing; expected {expected}; screen: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+    });
+}
+
+#[test]
 fn terminal_ctrl_backtick_default_shell_accepts_typing() {
     let dir = temp_dir("term-default-shell");
     let file = dir.join("a.txt");
