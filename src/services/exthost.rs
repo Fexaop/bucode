@@ -676,6 +676,25 @@ pub struct ActiveEditorSnapshot {
     pub selection: Option<ExtSelection>,
 }
 
+/// Editor context attached to an in-editor chat request. `text` is the full
+/// document text; `version` matches the editor's document version; ranges use
+/// 0-based lines and UTF-16 character units.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtChatEditorContext {
+    pub path: PathBuf,
+    #[serde(default = "plaintext")]
+    pub language_id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default = "initial_version")]
+    pub version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<ExtSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole_range: Option<ExtRange>,
+}
+
 fn plaintext() -> String {
     "plaintext".to_string()
 }
@@ -1157,6 +1176,15 @@ LanguageRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<String>,
         prompt: String,
+        /// VS Code ChatLocation: 1 = Panel, 4 = Editor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<u8>,
+        #[serde(
+            default,
+            rename = "editorContext",
+            skip_serializing_if = "Option::is_none"
+        )]
+        editor_context: Option<ExtChatEditorContext>,
     },
     /// Cancel an in-flight chat request.
     #[serde(rename = "chatCancel")]
@@ -2418,6 +2446,27 @@ impl ExtensionHost {
             participant: participant.to_string(),
             command: command.map(str::to_string),
             prompt: prompt.to_string(),
+            location: None,
+            editor_context: None,
+        })
+    }
+
+    /// Invoke a registered chat participant with editor request context.
+    pub fn send_chat_request_in_editor(
+        &self,
+        id: i64,
+        participant: &str,
+        command: Option<&str>,
+        prompt: &str,
+        editor_context: ExtChatEditorContext,
+    ) -> bool {
+        self.send(ExtHostMessage::ChatRequest {
+            id,
+            participant: participant.to_string(),
+            command: command.map(str::to_string),
+            prompt: prompt.to_string(),
+            location: Some(4),
+            editor_context: Some(editor_context),
         })
     }
 
@@ -5024,6 +5073,80 @@ mod tests {
         assert_eq!(active["editor"]["languageId"], "rust");
         assert_eq!(active["editor"]["text"], "fn main() {}");
         assert_eq!(active["editor"]["version"], 1);
+    }
+
+    #[test]
+    fn serializes_chat_request_editor_context() {
+        let context = ExtChatEditorContext {
+            path: PathBuf::from("/tmp/inline.rs"),
+            language_id: "rust".into(),
+            text: "fn main() {}\n".into(),
+            version: 7,
+            selection: Some(ExtSelection::new(
+                ExtPosition::new(1, 4),
+                ExtPosition::new(2, 8),
+            )),
+            whole_range: Some(ExtRange {
+                start: ExtPosition::new(0, 0),
+                end: ExtPosition::new(2, 9),
+            }),
+        };
+
+        // In-editor request carries location 4 and camelCase editor context.
+        let editor = serde_json::to_value(ExtHostMessage::ChatRequest {
+            id: 3,
+            participant: "copilot".into(),
+            command: Some("inline".into()),
+            prompt: "fix it".into(),
+            location: Some(4),
+            editor_context: Some(context.clone()),
+        })
+        .unwrap();
+        assert_eq!(editor["type"], "chatRequest");
+        assert_eq!(editor["location"], 4);
+        let ctx = &editor["editorContext"];
+        assert_eq!(ctx["path"], "/tmp/inline.rs");
+        assert_eq!(ctx["languageId"], "rust");
+        assert_eq!(ctx["text"], "fn main() {}\n");
+        assert_eq!(ctx["version"], 7);
+        assert_eq!(ctx["selection"]["anchor"]["line"], 1);
+        assert_eq!(ctx["selection"]["anchor"]["character"], 4);
+        assert_eq!(ctx["selection"]["active"]["line"], 2);
+        assert_eq!(ctx["selection"]["active"]["character"], 8);
+        assert_eq!(ctx["wholeRange"]["start"]["line"], 0);
+        assert_eq!(ctx["wholeRange"]["start"]["character"], 0);
+        assert_eq!(ctx["wholeRange"]["end"]["line"], 2);
+        assert_eq!(ctx["wholeRange"]["end"]["character"], 9);
+
+        // Panel request keeps location and editorContext omitted for
+        // byte-compatible panel messages.
+        let panel = serde_json::to_value(ExtHostMessage::ChatRequest {
+            id: 4,
+            participant: "copilot".into(),
+            command: None,
+            prompt: "hello".into(),
+            location: None,
+            editor_context: None,
+        })
+        .unwrap();
+        assert_eq!(panel["type"], "chatRequest");
+        assert_eq!(panel["prompt"], "hello");
+        assert!(panel.get("location").is_none());
+        assert!(panel.get("editorContext").is_none());
+        assert!(panel.get("command").is_none());
+
+        // Context round-trips through serde_json.
+        let encoded = serde_json::to_string(&context).unwrap();
+        let decoded: ExtChatEditorContext = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, context);
+        // Optional fields may be omitted when absent, and defaults apply.
+        let minimal: ExtChatEditorContext =
+            serde_json::from_str(r#"{"path":"/tmp/min.txt"}"#).unwrap();
+        assert_eq!(minimal.language_id, "plaintext");
+        assert_eq!(minimal.version, 1);
+        assert_eq!(minimal.text, "");
+        assert_eq!(minimal.selection, None);
+        assert_eq!(minimal.whole_range, None);
     }
 
     #[test]
