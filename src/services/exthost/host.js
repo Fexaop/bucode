@@ -5058,7 +5058,7 @@ function deactivateExtension(ext) {
     timer = setTimeout(() => resolve(undefined), 900);
     if (timer && typeof timer.unref === 'function') timer.unref();
   });
-  return Promise.race([Promise.resolve().then(() => deactivateFn()), timeout])
+  return Promise.race([Promise.resolve().then(() => deactivateFn(ext.context)), timeout])
     .catch((err) => {
       const message = `[${ext.id}] deactivate failed: ${err && err.stack ? err.stack : err}`;
       if (hostShuttingDown) logShutdownError(message);

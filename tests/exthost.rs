@@ -9683,3 +9683,77 @@ fn command_contribution_metadata() {
 
     assert_eq!(h.shutdown_and_wait(timeout), Some(0));
 }
+
+#[test]
+fn deactivate_receives_extension_context_and_disposes_subscriptions() {
+    let root = temp_root("deactivate-context");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let marker = root.join("deactivated.txt");
+    let source = r#"
+const vscode = require('vscode');
+const fs = require('fs');
+let saved;
+let disposed = false;
+exports.activate = function (context) {
+  saved = context;
+  context.subscriptions.push({ dispose() { disposed = true; } });
+  vscode.commands.registerCommand('lifecycle.ping', () => 'pong');
+};
+exports.deactivate = async function (context) {
+  if (!context || context !== saved || !Array.isArray(context.subscriptions)) {
+    throw new Error('deactivate did not receive the activation context');
+  }
+  for (const item of context.subscriptions) {
+    if (item && typeof item.dispose === 'function') item.dispose();
+  }
+  context.subscriptions.length = 0;
+  fs.writeFileSync(process.env.DEACTIVATE_MARKER, disposed ? 'disposed' : 'missing-dispose');
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "lifecycle",
+        &json!({
+            "name": "lifecycle",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:lifecycle.ping"],
+            "contributes": {
+                "commands": [{ "command": "lifecycle.ping", "title": "Ping" }]
+            }
+        }),
+        "extension.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        env: vec![(
+            "DEACTIVATE_MARKER".to_string(),
+            marker.to_string_lossy().into_owned(),
+        )],
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    let (ok, error, result) = execute_command_result(&mut h, "lifecycle.ping", 92, timeout);
+    assert!(ok, "error: {error:?}");
+    assert_eq!(result, Some(json!("pong")));
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let text = fs::read_to_string(&marker).expect("deactivate should run with context");
+    assert_eq!(text, "disposed");
+    for event in &h.events {
+        if let ExtHostEvent::Log { message } = event {
+            assert!(
+                !message.contains("deactivate failed"),
+                "unexpected deactivate error: {message}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
