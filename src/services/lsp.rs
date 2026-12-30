@@ -143,6 +143,7 @@ pub struct ServerCapabilities {
     pub document_link: bool,
     pub document_color: bool,
     pub selection_range: bool,
+    pub linked_editing: bool,
     pub folding_range: bool,
     pub semantic_tokens: SemanticTokensCapability,
     pub inlay_hint: bool,
@@ -176,6 +177,7 @@ impl Default for ServerCapabilities {
             document_link: true,
             document_color: true,
             selection_range: true,
+            linked_editing: true,
             folding_range: true,
             semantic_tokens: SemanticTokensCapability::default(),
             inlay_hint: true,
@@ -569,6 +571,15 @@ impl ServerCapabilities {
                     lsp_types::FoldingRangeProviderCapability::Simple(false)
                 )
             });
+        out.linked_editing = typed
+            .linked_editing_range_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(
+                    provider,
+                    lsp_types::LinkedEditingRangeServerCapabilities::Simple(false)
+                )
+            });
         out.semantic_tokens = semantic_tokens_capability(
             map.and_then(|map| map.get("semanticTokensProvider")),
         );
@@ -678,6 +689,16 @@ impl ServerCapabilities {
                     )
                 },
             );
+        out.linked_editing =
+            typed_bool_capability::<lsp_types::LinkedEditingRangeServerCapabilities>(
+                map.get("linkedEditingRangeProvider"),
+                |provider| {
+                    !matches!(
+                        provider,
+                        lsp_types::LinkedEditingRangeServerCapabilities::Simple(false)
+                    )
+                },
+            );
         out.semantic_tokens = semantic_tokens_capability(map.get("semanticTokensProvider"));
         out.inlay_hint = typed_bool_capability::<lsp_types::OneOf<bool, lsp_types::InlayHintServerCapabilities>>(
             map.get("inlayHintProvider"),
@@ -758,6 +779,11 @@ pub enum LspRequestTag {
     SelectionRange {
         path: PathBuf,
         pos: LspPosition,
+        version: u64,
+    },
+    LinkedEditingRange {
+        path: PathBuf,
+        pos: Position,
         version: u64,
     },
     WorkspaceSymbol {
@@ -2350,6 +2376,35 @@ pub fn parse_selection_ranges(result: &Value) -> Vec<Vec<LspRange>> {
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedEditingRanges {
+    pub ranges: Vec<LspRange>,
+    pub word_pattern: Option<String>,
+}
+
+pub const MAX_LINKED_EDITING_RANGES: usize = 64;
+
+pub fn parse_linked_editing_ranges(result: &Value) -> Option<LinkedEditingRanges> {
+    if !result.is_object() {
+        return None;
+    }
+    let parsed = deserialize_lsp::<lsp_types::LinkedEditingRanges>(result)?;
+    let ranges = parsed
+        .ranges
+        .into_iter()
+        .filter(|range| range.start <= range.end)
+        .take(MAX_LINKED_EDITING_RANGES)
+        .collect::<Vec<_>>();
+    if ranges.is_empty() {
+        return None;
+    }
+    let word_pattern = parsed.word_pattern.filter(|pattern| !pattern.is_empty());
+    Some(LinkedEditingRanges {
+        ranges,
+        word_pattern,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ColorValue {
     pub red: f32,
@@ -3193,6 +3248,9 @@ fn initialize_params(spec: &ServerSpec) -> lsp_types::InitializeParams {
                 version_support: Some(false),
                 ..Default::default()
             }),
+            linked_editing_range: Some(lsp_types::LinkedEditingRangeClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
             ..Default::default()
         }),
         ..Default::default()
@@ -3575,6 +3633,134 @@ mod tests {
         assert!(!disabled.inlay_hint_resolve);
         assert!(!disabled.code_lens);
         assert!(!disabled.code_lens_resolve);
+    }
+
+    #[test]
+    fn linked_editing_capability_and_client_params() {
+        assert!(ServerCapabilities::default().linked_editing);
+        assert!(ServerCapabilities::parse(Some(&json!({}))).linked_editing);
+        assert!(
+            ServerCapabilities::parse(Some(&json!({"linkedEditingRangeProvider": true})))
+                .linked_editing
+        );
+        assert!(
+            ServerCapabilities::parse(Some(&json!({
+                "linkedEditingRangeProvider": {"workDoneProgress": true}
+            })))
+            .linked_editing
+        );
+
+        let typed_false = ServerCapabilities::parse(Some(&json!({
+            "linkedEditingRangeProvider": false
+        })));
+        assert!(!typed_false.linked_editing);
+
+        let raw_false = ServerCapabilities::parse(Some(&json!({
+            "hoverProvider": "invalid-for-typed-parse",
+            "linkedEditingRangeProvider": false
+        })));
+        assert!(!raw_false.linked_editing);
+
+        let raw_true = ServerCapabilities::parse(Some(&json!({
+            "hoverProvider": "invalid-for-typed-parse",
+            "linkedEditingRangeProvider": {"workDoneProgress": true}
+        })));
+        assert!(raw_true.linked_editing);
+
+        let spec = ServerSpec {
+            language_id: "rust".into(),
+            command: vec!["mock-lsp".into()],
+            root: None,
+        };
+        let params = initialize_params(&spec);
+        let text_document = params.capabilities.text_document.as_ref().unwrap();
+        let linked = text_document.linked_editing_range.as_ref().unwrap();
+        assert_eq!(linked.dynamic_registration, Some(false));
+        let value = serde_json::to_value(&params).unwrap();
+        assert_eq!(
+            value["capabilities"]["textDocument"]["linkedEditingRange"]["dynamicRegistration"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn parses_linked_editing_ranges() {
+        let with_pattern = parse_linked_editing_ranges(&json!({
+            "ranges": [
+                {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 7}},
+                {"start": {"line": 2, "character": 1}, "end": {"line": 2, "character": 4}}
+            ],
+            "wordPattern": " [A-Za-z_]+ "
+        }))
+        .unwrap();
+        assert_eq!(with_pattern.ranges.len(), 2);
+        assert_eq!(
+            with_pattern.ranges[0],
+            LspRange {
+                start: LspPosition { line: 0, character: 4 },
+                end: LspPosition { line: 0, character: 7 },
+            }
+        );
+        assert_eq!(with_pattern.ranges[1].start.line, 2);
+        assert_eq!(with_pattern.word_pattern.as_deref(), Some(" [A-Za-z_]+ "));
+
+        let without_pattern = parse_linked_editing_ranges(&json!({
+            "ranges": [
+                {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 2}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(without_pattern.ranges.len(), 1);
+        assert_eq!(without_pattern.word_pattern, None);
+
+        let empty_pattern = parse_linked_editing_ranges(&json!({
+            "ranges": [
+                {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 2}}
+            ],
+            "wordPattern": ""
+        }))
+        .unwrap();
+        assert_eq!(empty_pattern.word_pattern, None);
+
+        assert!(parse_linked_editing_ranges(&Value::Null).is_none());
+        assert!(parse_linked_editing_ranges(&json!([])).is_none());
+        assert!(parse_linked_editing_ranges(&json!({})).is_none());
+        assert!(parse_linked_editing_ranges(&json!({"ranges": []})).is_none());
+        assert!(parse_linked_editing_ranges(&json!({
+            "ranges": [
+                {"start": {"line": 2, "character": 5}, "end": {"line": 2, "character": 1}}
+            ]
+        }))
+        .is_none());
+        assert!(parse_linked_editing_ranges(&json!({"ranges": ["invalid"]})).is_none());
+
+        let filtered = parse_linked_editing_ranges(&json!({
+            "ranges": [
+                {"start": {"line": 4, "character": 2}, "end": {"line": 4, "character": 1}},
+                {"start": {"line": 1, "character": 3}, "end": {"line": 1, "character": 6}},
+                {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(filtered.ranges.len(), 2);
+        assert_eq!(filtered.ranges[0].start, LspPosition { line: 1, character: 3 });
+        assert_eq!(filtered.ranges[1].start, LspPosition { line: 0, character: 0 });
+
+        let many: Vec<Value> = (0..MAX_LINKED_EDITING_RANGES + 8)
+            .map(|i| {
+                json!({
+                    "start": {"line": i, "character": 0},
+                    "end": {"line": i, "character": 2}
+                })
+            })
+            .collect();
+        let truncated = parse_linked_editing_ranges(&json!({"ranges": many})).unwrap();
+        assert_eq!(truncated.ranges.len(), MAX_LINKED_EDITING_RANGES);
+        assert_eq!(truncated.ranges[0].start.line, 0);
+        assert_eq!(
+            truncated.ranges[MAX_LINKED_EDITING_RANGES - 1].start.line as usize,
+            MAX_LINKED_EDITING_RANGES - 1
+        );
     }
 
     #[test]
