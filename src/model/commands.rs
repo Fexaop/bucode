@@ -14,6 +14,8 @@ pub enum CommandGroup {
     Extensions,
     Preferences,
     Workspaces,
+    Diff,
+    Merge,
     Help,
 }
 
@@ -40,6 +42,8 @@ impl Command {
             CommandGroup::Extensions => "Extensions",
             CommandGroup::Preferences => "Preferences",
             CommandGroup::Workspaces => "Workspaces",
+            CommandGroup::Diff => "Diff",
+            CommandGroup::Merge => "Merge",
             CommandGroup::Help => "Help",
         };
         format!("{cat}: {}", self.title)
@@ -1122,6 +1126,132 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+`"),
     },
     Command {
+        id: "diff.compare_saved",
+        title: "Compare Active File with Saved",
+        group: CommandGroup::Diff,
+        keybinding: None,
+    },
+    Command {
+        id: "diff.compare_clipboard",
+        title: "Compare Active File with Clipboard",
+        group: CommandGroup::Diff,
+        keybinding: None,
+    },
+    Command {
+        id: "diff.next_hunk",
+        title: "Next Difference",
+        group: CommandGroup::Diff,
+        keybinding: None,
+    },
+    Command {
+        id: "diff.prev_hunk",
+        title: "Previous Difference",
+        group: CommandGroup::Diff,
+        keybinding: None,
+    },
+    Command {
+        id: "diff.accept_left",
+        title: "Apply Left Change to Right",
+        group: CommandGroup::Diff,
+        keybinding: None,
+    },
+    Command {
+        id: "diff.accept_right",
+        title: "Apply Right Change to Left",
+        group: CommandGroup::Diff,
+        keybinding: None,
+    },
+    Command {
+        id: "diff.swap_sides",
+        title: "Swap Diff Sides",
+        group: CommandGroup::Diff,
+        keybinding: None,
+    },
+    Command {
+        id: "diff.toggle_inline",
+        title: "Toggle Inline View",
+        group: CommandGroup::Diff,
+        keybinding: None,
+    },
+    Command {
+        id: "diff.close",
+        title: "Close Diff Editor",
+        group: CommandGroup::Diff,
+        keybinding: None,
+    },
+    Command {
+        id: "merge.next_conflict",
+        title: "Go to Next Conflict",
+        group: CommandGroup::Merge,
+        keybinding: None,
+    },
+    Command {
+        id: "merge.prev_conflict",
+        title: "Go to Previous Conflict",
+        group: CommandGroup::Merge,
+        keybinding: None,
+    },
+    Command {
+        id: "merge.accept_current",
+        title: "Accept Current Change",
+        group: CommandGroup::Merge,
+        keybinding: None,
+    },
+    Command {
+        id: "merge.accept_incoming",
+        title: "Accept Incoming Change",
+        group: CommandGroup::Merge,
+        keybinding: None,
+    },
+    Command {
+        id: "merge.accept_both",
+        title: "Accept Both Changes",
+        group: CommandGroup::Merge,
+        keybinding: None,
+    },
+    Command {
+        id: "merge.accept_base",
+        title: "Accept Base",
+        group: CommandGroup::Merge,
+        keybinding: None,
+    },
+    Command {
+        id: "merge.accept_all_current",
+        title: "Accept All Current Changes",
+        group: CommandGroup::Merge,
+        keybinding: None,
+    },
+    Command {
+        id: "merge.accept_all_incoming",
+        title: "Accept All Incoming Changes",
+        group: CommandGroup::Merge,
+        keybinding: None,
+    },
+    Command {
+        id: "merge.toggle_base",
+        title: "Toggle Base Comparison",
+        group: CommandGroup::Merge,
+        keybinding: None,
+    },
+    Command {
+        id: "merge.complete",
+        title: "Complete Merge",
+        group: CommandGroup::Merge,
+        keybinding: None,
+    },
+    Command {
+        id: "merge.save",
+        title: "Save Merge Result",
+        group: CommandGroup::Merge,
+        keybinding: None,
+    },
+    Command {
+        id: "merge.close",
+        title: "Close Merge Editor",
+        group: CommandGroup::Merge,
+        keybinding: None,
+    },
+    Command {
         id: "help.about",
         title: "About bucode",
         group: CommandGroup::Help,
@@ -1221,6 +1351,29 @@ pub fn canonical_command_id(id: &str) -> &str {
         // Terminal
         "workbench.action.terminal.toggleTerminal" => "terminal.toggle",
         "workbench.action.terminal.new" => "terminal.new",
+
+        // Diff and merge editors
+        "workbench.files.action.compareWithSaved" => "diff.compare_saved",
+        "workbench.files.action.compareWithClipboard" => "diff.compare_clipboard",
+        "workbench.action.compareEditor.nextChange" => "diff.next_hunk",
+        "workbench.action.compareEditor.previousChange" => "diff.prev_hunk",
+        "workbench.action.compareEditor.swapSides" => "diff.swap_sides",
+        "workbench.action.compareEditor.toggleInlineView"
+        | "workbench.action.compareEditor.toggleInlineDiff" => "diff.toggle_inline",
+        "merge-conflict.next" | "merge-conflict.nextConflict" => "merge.next_conflict",
+        "merge-conflict.previous" | "merge-conflict.previousConflict" => "merge.prev_conflict",
+        "merge-conflict.accept.current" | "merge-conflict.accept.currentChange" => {
+            "merge.accept_current"
+        }
+        "merge-conflict.accept.incoming" | "merge-conflict.accept.incomingChange" => {
+            "merge.accept_incoming"
+        }
+        "merge-conflict.accept.both" | "merge-conflict.accept.bothChanges" => "merge.accept_both",
+        "merge-conflict.accept.base" => "merge.accept_base",
+        "merge-conflict.accept.all-current" => "merge.accept_all_current",
+        "merge-conflict.accept.all-incoming" => "merge.accept_all_incoming",
+        "merge-conflict.compare" => "merge.toggle_base",
+        "merge-conflict.complete" => "merge.complete",
 
         // Debug
         "workbench.action.debug.start" => "run.start",

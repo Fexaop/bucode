@@ -46,6 +46,8 @@ impl Workbench {
         self.keybindings_open = false;
         self.keybinding_recording = None;
         self.active_webview = None;
+        self.diff_editor = None;
+        self.merge_editor = None;
         self.focus = FocusArea::Settings;
         cx.notify();
     }

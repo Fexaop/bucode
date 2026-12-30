@@ -324,6 +324,9 @@ impl Workbench {
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         this.settings_open = false;
+                        this.keybindings_open = false;
+                        this.diff_editor = None;
+                        this.merge_editor = None;
                         this.focus = FocusArea::Explorer;
                         this.activate_doc(idx);
                         cx.notify();

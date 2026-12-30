@@ -8,6 +8,7 @@
 mod chat;
 mod cursor_undo;
 mod debug;
+mod diff;
 mod editor;
 mod extensions;
 mod git;
@@ -36,6 +37,7 @@ use std::rc::Rc;
 
 use blenderui::prelude::*;
 
+pub use diff::{DiffEditorState, MergeEditorState};
 pub use keybindings::KeybindingRecording;
 pub use notifications::{
     EXTENSION_NOTIFICATION_SOURCE, NotificationCenter, NotificationFilter, NotificationRecord,
@@ -136,6 +138,8 @@ pub enum FocusArea {
     ScmInput,
     Settings,
     Keybindings,
+    Diff,
+    Merge,
     ExtensionsSearch,
 }
 
@@ -2681,6 +2685,10 @@ pub struct Workbench {
     pub keybindings_query: String,
     pub keybinding_recording: Option<KeybindingRecording>,
 
+    /// Side-by-side/inline diff and three-way merge editor tabs.
+    pub diff_editor: Option<DiffEditorState>,
+    pub merge_editor: Option<MergeEditorState>,
+
     pub geom: Geom,
     pub char_w: f32,
     pub char_measured: bool,
@@ -2983,6 +2991,8 @@ impl Workbench {
             keybindings_open: false,
             keybindings_query: String::new(),
             keybinding_recording: None,
+            diff_editor: None,
+            merge_editor: None,
             geom: Geom::default(),
             char_w: DEFAULT_CHAR_W,
             char_measured: false,
@@ -3413,6 +3423,8 @@ impl Workbench {
                 self.settings_open = false;
                 self.keybindings_open = false;
                 self.keybinding_recording = None;
+                self.diff_editor = None;
+                self.merge_editor = None;
                 self.note_split_active();
                 self.focus = FocusArea::Editor;
                 self.find.index = 0;
@@ -3428,6 +3440,8 @@ impl Workbench {
                 self.settings_open = false;
                 self.keybindings_open = false;
                 self.keybinding_recording = None;
+                self.diff_editor = None;
+                self.merge_editor = None;
                 self.note_split_active();
                 self.focus = FocusArea::Editor;
                 self.find.index = 0;
@@ -3457,6 +3471,8 @@ impl Workbench {
         self.settings_open = false;
         self.keybindings_open = false;
         self.keybinding_recording = None;
+        self.diff_editor = None;
+        self.merge_editor = None;
         self.note_split_active();
         self.focus = FocusArea::Editor;
         self.schedule_session_save();
@@ -3526,6 +3542,8 @@ impl Workbench {
         self.settings_open = false;
         self.keybindings_open = false;
         self.keybinding_recording = None;
+        self.diff_editor = None;
+        self.merge_editor = None;
         self.active_webview = Some(panel_id.to_string());
         self.focus = FocusArea::Editor;
     }
@@ -4215,6 +4233,8 @@ impl Workbench {
             self.settings_open = false;
             self.keybindings_open = false;
             self.keybinding_recording = None;
+            self.diff_editor = None;
+            self.merge_editor = None;
             self.note_split_active();
             self.focus = FocusArea::Editor;
             self.find.index = 0;
@@ -4350,6 +4370,8 @@ impl Workbench {
         self.settings_open = false;
         self.keybindings_open = false;
         self.keybinding_recording = None;
+        self.diff_editor = None;
+        self.merge_editor = None;
         self.note_split_active();
         self.focus = FocusArea::Editor;
         self.find.index = 0;
@@ -4808,6 +4830,8 @@ impl Workbench {
         self.settings_open = false;
         self.keybindings_open = false;
         self.keybinding_recording = None;
+        self.diff_editor = None;
+        self.merge_editor = None;
         self.reset_exthost_for_workspace();
         self.closed_editors.clear();
         self.navigation.clear();
@@ -4913,6 +4937,39 @@ impl Workbench {
     }
 
     fn save_active(&mut self) {
+        if self.diff_editor.is_some() {
+            // Saving from a diff tab writes the right side to disk through the
+            // diff editor's own save path.
+            if let Some(editor) = self.diff_editor.as_mut() {
+                if let Some(path) = editor.right_path.clone() {
+                    match std::fs::write(&path, &editor.right_text) {
+                        Ok(()) => {
+                            editor.right_saved_text = editor.right_text.clone();
+                            self.status_message = Some(format!("Saved {}", path.display()));
+                        }
+                        Err(err) => {
+                            self.status_message = Some(format!("Save failed: {err}"));
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        if self.merge_editor.is_some() {
+            if let Some(editor) = self.merge_editor.as_mut() {
+                let text = editor.merge.resolved_text();
+                let path = editor.result_path.clone();
+                match std::fs::write(&path, text) {
+                    Ok(()) => {
+                        self.status_message = Some(format!("Saved merge result to {}", path.display()));
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Merge save failed: {err}"));
+                    }
+                }
+                return;
+            }
+        }
         let Some(idx) = self.active else { return };
         if !self.ensure_doc_hydrated(idx) {
             return;
@@ -5942,6 +5999,8 @@ impl Workbench {
         self.settings_open = false;
         self.keybindings_open = false;
         self.keybinding_recording = None;
+        self.diff_editor = None;
+        self.merge_editor = None;
         self.focus = FocusArea::Editor;
         self.find.index = 0;
         self.workspace.reveal(&path);
@@ -6474,7 +6533,11 @@ impl Workbench {
             "file.duplicate" => self.prompt_active_file(InputPurpose::DuplicateActiveFile),
             "file.rename" => self.prompt_active_file(InputPurpose::RenameActiveFile),
             "file.close_editor" => {
-                if self.keybindings_open {
+                if self.diff_editor.is_some() {
+                    self.close_diff_editor(cx);
+                } else if self.merge_editor.is_some() {
+                    self.close_merge_editor(cx);
+                } else if self.keybindings_open {
                     self.keybindings_open = false;
                     self.keybinding_recording = None;
                     self.focus = FocusArea::Editor;
@@ -7088,6 +7151,33 @@ impl Workbench {
             "go.line_end" => self.editor_motion(crate::model::document::Motion::End, false),
             "editor.action.jumpToBracket" => self.jump_to_bracket(),
             "editor.action.selectToBracket" => self.select_to_bracket(),
+            "diff.compare_saved" => self.diff_compare_saved(cx),
+            "diff.compare_clipboard" => self.diff_compare_clipboard(window, cx),
+            "diff.next_hunk" => self.diff_next_hunk(cx),
+            "diff.prev_hunk" => self.diff_prev_hunk(cx),
+            "diff.accept_left" => self.diff_accept_left_into_right(cx),
+            "diff.accept_right" => self.diff_accept_right_into_left(cx),
+            "diff.swap_sides" => self.diff_swap_sides(cx),
+            "diff.toggle_inline" => self.diff_toggle_inline(cx),
+            "diff.close" => self.close_diff_editor(cx),
+            "merge.next_conflict" => self.merge_next_conflict(cx),
+            "merge.prev_conflict" => self.merge_prev_conflict(cx),
+            "merge.accept_current" => self.merge_accept_current(cx),
+            "merge.accept_incoming" => self.merge_accept_incoming(cx),
+            "merge.accept_both" => self.merge_accept_both(cx),
+            "merge.accept_base" => self.merge_accept_base(cx),
+            "merge.accept_all_current" => self.merge_accept_all(
+                crate::model::diff::MergeChoice::Current,
+                cx,
+            ),
+            "merge.accept_all_incoming" => self.merge_accept_all(
+                crate::model::diff::MergeChoice::Incoming,
+                cx,
+            ),
+            "merge.toggle_base" => self.merge_toggle_base(cx),
+            "merge.complete" => self.merge_complete(cx),
+            "merge.save" => self.merge_save_result(cx),
+            "merge.close" => self.close_merge_editor(cx),
             "preferences.open_settings" => {
                 let path = user_settings_path(&self.config_dir);
                 if !path.exists() {
@@ -7307,6 +7397,8 @@ impl Workbench {
                         self.settings_open = false;
                         self.keybindings_open = false;
                         self.keybinding_recording = None;
+                        self.diff_editor = None;
+                        self.merge_editor = None;
                         self.reset_exthost_for_workspace();
                         self.closed_editors.clear();
                         self.navigation.clear();
@@ -8405,6 +8497,8 @@ impl Workbench {
             in_debug_mode,
             debug_paused,
             debug_console_focus: focus == FocusArea::DebugConsole,
+            diff_editor_focus: focus == FocusArea::Diff,
+            merge_editor_focus: focus == FocusArea::Merge,
             resource_language: language,
             resource_scheme: scheme,
             resource_filename: filename,
@@ -9821,6 +9915,7 @@ impl Render for Workbench {
         let mut root = body()
             .id("app")
             .class(app_class)
+
             .style(theme_decls)
             .child(style().child(CSS))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {

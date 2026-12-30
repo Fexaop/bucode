@@ -879,6 +879,8 @@ impl Workbench {
             FocusArea::ScmInput => self.scm_key(e, window, cx),
             FocusArea::Settings => self.settings_key(e, cx),
             FocusArea::Keybindings => self.keybindings_key(e, cx),
+            FocusArea::Diff => self.diff_key(e, cx),
+            FocusArea::Merge => self.merge_key(e, cx),
             FocusArea::ExtensionsSearch => self.extensions_search_key(e, window, cx),
             FocusArea::Editor => self.editor_key(e, window, cx),
             _ => {}
@@ -2284,6 +2286,8 @@ impl Workbench {
     ) -> Div {
         let active_tab = if self.settings_open
             || self.keybindings_open
+            || self.diff_editor.is_some()
+            || self.merge_editor.is_some()
             || self.active_webview.is_some()
         {
             None
@@ -2308,6 +2312,8 @@ impl Workbench {
         if self.split.is_some()
             && !self.settings_open
             && !self.keybindings_open
+            && self.diff_editor.is_none()
+            && self.merge_editor.is_none()
             && self.active_webview.is_none()
         {
             let mut col = div().class("editor-col");
@@ -2332,6 +2338,22 @@ impl Workbench {
         }
         if self.keybindings_open {
             col = col.child(self.render_keybindings_view(cx));
+            if self.panel_shown() {
+                col = col.child(self.render_panel_resizer(cx));
+                col = col.child(self.render_panel(window, cx));
+            }
+            return col;
+        }
+        if self.diff_editor.is_some() {
+            col = col.child(self.render_diff_editor(cx));
+            if self.panel_shown() {
+                col = col.child(self.render_panel_resizer(cx));
+                col = col.child(self.render_panel(window, cx));
+            }
+            return col;
+        }
+        if self.merge_editor.is_some() {
+            col = col.child(self.render_merge_editor(cx));
             if self.panel_shown() {
                 col = col.child(self.render_panel_resizer(cx));
                 col = col.child(self.render_panel(window, cx));
@@ -2889,14 +2911,20 @@ impl Workbench {
         let mut scroll = div().id("tabs-scroll-0").class("tabs-scroll");
         let settings_open = self.settings_open;
         let keybindings_open = self.keybindings_open;
+        let diff_open = self.diff_editor.is_some();
+        let merge_open = self.merge_editor.is_some();
         let webview_active = self.active_webview.is_some();
         let mut visual = 0usize;
         for i in 0..self.docs.len() {
             if drop_index == Some(visual) {
                 scroll = scroll.child(div().class("tab-drop-marker"));
             }
-            let active =
-                !settings_open && !keybindings_open && !webview_active && self.active == Some(i);
+            let active = !settings_open
+                && !keybindings_open
+                && !diff_open
+                && !merge_open
+                && !webview_active
+                && self.active == Some(i);
             let name = self.doc_display_name(i);
             let dirty = self.docs[i].doc.dirty;
             let lang = self.docs[i].doc.language;
@@ -2912,6 +2940,8 @@ impl Workbench {
                         this.keybindings_open = false;
                         this.keybinding_recording = None;
                         this.active_webview = None;
+                        this.diff_editor = None;
+                        this.merge_editor = None;
                         this.activate_doc(i);
                         this.begin_tab_drag(0, i, e.position.x.0, e.position.y.0);
                         cx.notify();
@@ -2924,6 +2954,8 @@ impl Workbench {
                         this.keybindings_open = false;
                         this.keybinding_recording = None;
                         this.active_webview = None;
+                        this.diff_editor = None;
+                        this.merge_editor = None;
                         this.activate_doc(i);
                         this.context_menu = Some(super::ContextMenuState {
                             x: e.position.x.0,
@@ -3021,6 +3053,76 @@ impl Workbench {
                     ),
             );
         }
+        if diff_open {
+            let label = self
+                .diff_editor
+                .as_ref()
+                .map(|e| format!("Diff: {} ↔ {}", e.left_label, e.right_label))
+                .unwrap_or_else(|| "Diff".to_string());
+            scroll = scroll.child(
+                div()
+                    .id("tab-diff")
+                    .class("tab active")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.focus = FocusArea::Diff;
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().class("tab-top"))
+                    .child(div().class("icon").child(icons::icon(icons::DIFF)))
+                    .child(span().class("tab-name").child(label))
+                    .child(
+                        div()
+                            .id("tab-close-diff")
+                            .class("tab-close")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_diff_editor(cx);
+                                }),
+                            )
+                            .child(icons::icon(icons::CLOSE)),
+                    ),
+            );
+        }
+        if merge_open {
+            let label = self
+                .merge_editor
+                .as_ref()
+                .map(|e| format!("Merge: {}", e.result_label))
+                .unwrap_or_else(|| "Merge".to_string());
+            scroll = scroll.child(
+                div()
+                    .id("tab-merge")
+                    .class("tab active")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.focus = FocusArea::Merge;
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().class("tab-top"))
+                    .child(div().class("icon").child(icons::icon(icons::GIT_MERGE)))
+                    .child(span().class("tab-name").child(label))
+                    .child(
+                        div()
+                            .id("tab-close-merge")
+                            .class("tab-close")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_merge_editor(cx);
+                                }),
+                            )
+                            .child(icons::icon(icons::CLOSE)),
+                    ),
+            );
+        }
         let webviews: Vec<(String, String)> = self
             .ext_webviews
             .values()
@@ -3029,6 +3131,8 @@ impl Workbench {
         for (panel_id, title) in webviews {
             let active = !settings_open
                 && !keybindings_open
+                && !diff_open
+                && !merge_open
                 && self.active_webview.as_deref() == Some(panel_id.as_str());
             let class = if active { "tab active" } else { "tab" };
             let pid_click = panel_id.clone();
@@ -3082,7 +3186,12 @@ impl Workbench {
                     ),
             );
         }
-        let tab_doc = if settings_open || keybindings_open || self.active_webview.is_some() {
+        let tab_doc = if settings_open
+            || keybindings_open
+            || diff_open
+            || merge_open
+            || self.active_webview.is_some()
+        {
             None
         } else {
             self.active

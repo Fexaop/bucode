@@ -41,6 +41,8 @@ Every ID in `src/model/commands.rs` (`COMMANDS`) is listed below by group.
 **Extensions** — `extensions.install_vsix`
 **Preferences** — `preferences.open_settings`, `preferences.open_settings_ui`, `preferences.open_workspace_settings`, `preferences.open_keybindings_ui`, `preferences.open_keybindings`, `preferences.color_theme`, `preferences.icon_theme`
 **Terminal** — `terminal.toggle`, `terminal.new`
+**Diff** — `diff.compare_saved`, `diff.compare_clipboard`, `diff.next_hunk`, `diff.prev_hunk`, `diff.accept_left`, `diff.accept_right`, `diff.swap_sides`, `diff.toggle_inline`, `diff.close`
+**Merge** — `merge.next_conflict`, `merge.prev_conflict`, `merge.accept_current`, `merge.accept_incoming`, `merge.accept_both`, `merge.accept_base`, `merge.accept_all_current`, `merge.accept_all_incoming`, `merge.toggle_base`, `merge.complete`, `merge.save`, `merge.close`
 **Help** — `help.about`
 
 ### VS Code command aliases
@@ -113,6 +115,22 @@ keybindings, menus, and extension command references.
 | `workbench.action.showAboutDialog` | `help.about` | implemented |
 | `workbench.action.terminal.toggleTerminal` | `terminal.toggle` | implemented |
 | `workbench.action.terminal.new` | `terminal.new` | implemented |
+| `workbench.files.action.compareWithSaved` | `diff.compare_saved` | implemented |
+| `workbench.files.action.compareWithClipboard` | `diff.compare_clipboard` | implemented |
+| `workbench.action.compareEditor.nextChange` | `diff.next_hunk` | implemented |
+| `workbench.action.compareEditor.previousChange` | `diff.prev_hunk` | implemented |
+| `workbench.action.compareEditor.swapSides` | `diff.swap_sides` | implemented |
+| `workbench.action.compareEditor.toggleInlineView`, `workbench.action.compareEditor.toggleInlineDiff` | `diff.toggle_inline` | implemented |
+| `merge-conflict.next`, `merge-conflict.nextConflict` | `merge.next_conflict` | implemented |
+| `merge-conflict.previous`, `merge-conflict.previousConflict` | `merge.prev_conflict` | implemented |
+| `merge-conflict.accept.current`, `merge-conflict.accept.currentChange` | `merge.accept_current` | implemented |
+| `merge-conflict.accept.incoming`, `merge-conflict.accept.incomingChange` | `merge.accept_incoming` | implemented |
+| `merge-conflict.accept.both`, `merge-conflict.accept.bothChanges` | `merge.accept_both` | implemented |
+| `merge-conflict.accept.base` | `merge.accept_base` | implemented |
+| `merge-conflict.accept.all-current` | `merge.accept_all_current` | implemented |
+| `merge-conflict.accept.all-incoming` | `merge.accept_all_incoming` | implemented |
+| `merge-conflict.compare` | `merge.toggle_base` | implemented |
+| `merge-conflict.complete` | `merge.complete` | implemented |
 | `workbench.action.debug.start` | `run.start` | implemented |
 | `workbench.action.debug.run` | `run.run_without_debugging` | implemented |
 | `workbench.action.debug.stop` | `run.stop` | implemented |
@@ -295,7 +313,7 @@ UI, folder/remote scopes, schema metadata/validation, profile sync, and
 | Tasks | partial | `tasks.json` with per-task platform overrides, local `problemMatcher` declarations/inline/built-in catalogs producing Problems diagnostics, extension matchers, custom execution; `applyTo`/search-location matcher modes and extension task dependency composition gaps. |
 | Testing / Comments / Notebooks | gap | Core UI surfaces and extension contracts still to be built. |
 | Chat | partial | Built-in participant UI and context; full agent/tool/extension LM integration depends on extension track. |
-| Diff and merge editors | gap | No side-by-side diff or 3-way merge editor yet. |
+| Diff and merge editors | partial | Side-by-side and inline diff views with hunk navigation, accept left/right, swap, compare with saved/clipboard, save; three-way merge with current/incoming/base panes, conflict navigation, accept current/incoming/both/base/all, base comparison, completion and result saving; editable text buffers and full VS Code inline editor actions remain gaps. |
 | Session restore / hot exit | partial | Editors/groups/scroll/selection restore; untitled backup and crash recovery prompts partial. |
 
 ## Platform, CLI, and lifecycle
@@ -305,7 +323,7 @@ UI, folder/remote scopes, schema metadata/validation, profile sync, and
 | Linux/X11 primary target | implemented | Development and benchmark target. |
 | macOS / Windows | partial | Compiles/experimental; native menus, dialogs, and window controls unverified. |
 | Native dirty-close prompt | gap | blenderui 0.6.0 `on_window_closed` fires after closure; needs workaround. |
-| `code`-compatible CLI flags | partial | Multiple files, `--goto`, `--user-data-dir`, `--profile`, `--extensions-dir`, `--disable-extensions`/`--disable-extension`, and `--status` work; `--diff`/`--merge`/`--wait`/`--new-window`/`--reuse-window` parse but diff/merge UI and single-instance window handoff are gaps. |
+| `code`-compatible CLI flags | partial | Multiple files, `--goto`, `--diff`, `--merge` (opens the diff/merge editors), `--user-data-dir`, `--profile`, `--extensions-dir`, `--disable-extensions`/`--disable-extension`, and `--status` work; `--wait`/`--new-window`/`--reuse-window` parse but single-instance window handoff is still a gap. |
 | URI / deep-link handling | gap | `vscode://` command/file URIs not wired. |
 | Accessibility and localization | gap | No AT-SPI/screen-reader layer or core localization infrastructure yet. |
 | Packaging / auto-update / crash logs | gap | Release binary footprint is tracked, but distribution/update surfaces are not built. |

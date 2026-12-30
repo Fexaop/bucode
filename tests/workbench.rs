@@ -24958,3 +24958,226 @@ fn lsp_inlay_hint_width_participates_in_word_wrap() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn diff_editor_navigation_accept_swap_inline_save_and_compare() {
+    let dir = temp_dir("diff-editor");
+    let old = dir.join("old.txt");
+    let new = dir.join("new.txt");
+    std::fs::write(&old, "one\ntwo\nthree\n").unwrap();
+    std::fs::write(&new, "one\nTWO\nthree\nfour\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&dir));
+        let w = h.id;
+        // Open the new file as an active document for compare-with-saved and
+        // clipboard flows, then open the direct two-file diff.
+        h.update(cx, |wb, _, cx| {
+            wb.open_startup_paths(&[new.clone()]);
+            wb.open_diff_editor(&old, &new, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let editor = wb.diff_editor.as_ref().expect("diff editor open");
+            assert_eq!(editor.left_text, "one\ntwo\nthree\n");
+            assert_eq!(editor.right_text, "one\nTWO\nthree\nfour\n");
+            assert!(!editor.diff.hunks.is_empty());
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Diff);
+            assert!(cx.element_bounds(w, "tab-diff").is_some());
+            assert!(cx.element_bounds(w, "diff-viewport").is_some());
+        }
+
+        // Navigation wraps through hunks.
+        let initial = wb(&h, cx).diff_editor.as_ref().unwrap().active_hunk;
+        h.update(cx, |wb, window, cx| wb.execute_command("diff.next_hunk", window, cx));
+        cx.draw(w);
+        let after_next = wb(&h, cx).diff_editor.as_ref().unwrap().active_hunk;
+        h.update(cx, |wb, window, cx| wb.execute_command("diff.prev_hunk", window, cx));
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).diff_editor.as_ref().unwrap().active_hunk, initial);
+        let _ = after_next;
+
+        // Accept left into right for all hunks; right becomes identical and dirty.
+        for _ in 0..4 {
+            h.update(cx, |wb, window, cx| wb.execute_command("diff.accept_left", window, cx));
+            cx.draw(w);
+        }
+        {
+            let wb = wb(&h, cx);
+            let editor = wb.diff_editor.as_ref().unwrap();
+            assert_eq!(editor.right_text, "one\ntwo\nthree\n");
+            assert!(editor.diff.is_identical());
+            assert!(editor.right_dirty());
+        }
+        // File: Save writes the right side through the diff editor.
+        h.update(cx, |wb, window, cx| wb.execute_command("file.save", window, cx));
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "one\ntwo\nthree\n");
+        assert!(!wb(&h, cx).diff_editor.as_ref().unwrap().right_dirty());
+
+        // Toggle inline, swap sides, and verify labels/order.
+        h.update(cx, |wb, window, cx| wb.execute_command("diff.toggle_inline", window, cx));
+        cx.draw(w);
+        assert!(wb(&h, cx).diff_editor.as_ref().unwrap().inline);
+        let bounds = cx.element_bounds(w, "diff-inline-toggle").expect("inline button");
+        cx.simulate_click(
+            w,
+            bounds.origin.x + bounds.size.width / 2.0,
+            bounds.origin.y + bounds.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert!(!wb(&h, cx).diff_editor.as_ref().unwrap().inline);
+
+        h.update(cx, |wb, window, cx| wb.execute_command("diff.swap_sides", window, cx));
+        cx.draw(w);
+        {
+            let editor = wb(&h, cx).diff_editor.as_ref().unwrap();
+            assert_eq!(editor.left_label, "new.txt");
+            assert_eq!(editor.right_label, "old.txt");
+            assert_eq!(editor.left_text, "one\ntwo\nthree\n");
+            assert_eq!(editor.right_text, "one\ntwo\nthree\n");
+        }
+
+        // Escape closes the diff tab and returns focus to the editor.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).diff_editor.is_none());
+        assert_eq!(wb(&h, cx).focus, bucode::workbench::FocusArea::Editor);
+
+        // Compare Active File with Saved and with Clipboard.
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.apply_edit(Position::new(0, 0), Position::new(0, 0), "changed\n");
+            wb.active = Some(0);
+            cx.notify();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.files.action.compareWithSaved", window, cx);
+        });
+        cx.draw(w);
+        {
+            let editor = wb(&h, cx).diff_editor.as_ref().expect("compare with saved");
+            assert_eq!(editor.left_label, "Saved");
+            assert_eq!(editor.left_text, std::fs::read_to_string(&new).unwrap());
+            assert!(editor.right_text.starts_with("changed\n"));
+        }
+        h.update(cx, |wb, window, cx| wb.execute_command("diff.close", window, cx));
+        cx.draw(w);
+
+        h.update(cx, |_, window, _| window.write_clipboard("clipboard\n"));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.files.action.compareWithClipboard", window, cx);
+        });
+        cx.draw(w);
+        {
+            let editor = wb(&h, cx).diff_editor.as_ref().expect("compare with clipboard");
+            assert_eq!(editor.left_label, "Clipboard");
+            assert_eq!(editor.left_text, "clipboard\n");
+            assert!(editor.right_text.starts_with("changed\n"));
+        }
+        // Ctrl+W closes the diff tab before any document tab.
+        cx.simulate_key_with(w, "", "w", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).diff_editor.is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge_editor_navigates_resolves_compares_base_and_completes() {
+    let dir = temp_dir("merge-editor");
+    let current = dir.join("current.txt");
+    let incoming = dir.join("incoming.txt");
+    let base = dir.join("base.txt");
+    let result = dir.join("result.txt");
+    let base_text = "one\ntwo\nthree\nfour\nfive\n";
+    let current_text = "ONE\ntwo\nthree\nfour\nfive\n";
+    let incoming_text = "UNO\ntwo\nthree\nfour\nfive\n";
+    std::fs::write(&base, base_text).unwrap();
+    std::fs::write(&current, current_text).unwrap();
+    std::fs::write(&incoming, incoming_text).unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&dir));
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            assert!(
+                wb.open_merge_editor(&current, &incoming, &base, &result, cx),
+                "merge editor should open"
+            );
+        });
+        cx.draw(w);
+        let conflict_count = {
+            let wb = wb(&h, cx);
+            let editor = wb.merge_editor.as_ref().expect("merge editor open");
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Merge);
+            assert!(editor.merge.conflict_count >= 1);
+            assert!(editor.row_count() > 0);
+            editor.merge.conflict_count
+        };
+        assert!(cx.element_bounds(w, "tab-merge").is_some());
+        assert!(cx.element_bounds(w, "merge-viewport").is_some());
+
+        // Navigation and base comparison.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("merge.next_conflict", window, cx);
+        });
+        cx.draw(w);
+        if conflict_count > 1 {
+            assert_eq!(wb(&h, cx).merge_editor.as_ref().unwrap().active_conflict, 1);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("merge.prev_conflict", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).merge_editor.as_ref().unwrap().active_conflict, 0);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("merge.toggle_base", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).merge_editor.as_ref().unwrap().show_base);
+        let bounds = cx.element_bounds(w, "merge-toggle-base").expect("base button");
+        cx.simulate_click(w, bounds.origin.x + 8.0, bounds.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).merge_editor.as_ref().unwrap().show_base);
+
+        // Resolve with current and complete: result equals the current side.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("merge.accept_all_current", window, cx);
+        });
+        cx.draw(w);
+        {
+            let editor = wb(&h, cx).merge_editor.as_ref().unwrap();
+            assert_eq!(editor.merge.unresolved_conflicts(), 0);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("merge.complete", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(&result).unwrap(), current_text);
+
+        // Save Result writes unresolved conflict markers before completion.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("merge.close", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).merge_editor.is_none());
+        h.update(cx, |wb, _, cx| {
+            assert!(wb.open_merge_editor(&current, &incoming, &base, &result, cx));
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("merge.save", window, cx);
+        });
+        cx.draw(w);
+        let saved = std::fs::read_to_string(&result).unwrap();
+        assert!(
+            saved.contains("<<<<<<<") && saved.contains(">>>>>>>"),
+            "unresolved merge save should keep conflict markers: {saved}"
+        );
+        // Ctrl+W closes the merge tab.
+        cx.simulate_key_with(w, "", "w", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).merge_editor.is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

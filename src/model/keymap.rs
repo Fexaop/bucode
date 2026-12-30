@@ -244,6 +244,8 @@ pub struct KeyContext {
     pub in_debug_mode: bool,
     pub debug_paused: bool,
     pub debug_console_focus: bool,
+    pub diff_editor_focus: bool,
+    pub merge_editor_focus: bool,
     pub resource_language: String,
     pub resource_scheme: String,
     pub resource_filename: String,
@@ -876,6 +878,8 @@ impl KeyContext {
             "inDebugMode" => boolean(self.in_debug_mode),
             "debugPaused" => boolean(self.debug_paused),
             "inDebugRepl" | "debugConsoleFocus" => boolean(self.debug_console_focus),
+            "diffEditorFocus" => boolean(self.diff_editor_focus),
+            "mergeEditorFocus" => boolean(self.merge_editor_focus),
             "resourceLangId" | "editorLangId" => string(&self.resource_language),
             "resourceScheme" => string(&self.resource_scheme),
             "resourceFilename" => string(&self.resource_filename),
@@ -1039,6 +1043,11 @@ fn default_bindings() -> Vec<Keybinding> {
         ("ctrl+x", "explorer.cut", Some("explorerFocus")),
         ("ctrl+c", "explorer.copy", Some("explorerFocus")),
         ("ctrl+v", "explorer.paste", Some("explorerFocus")),
+        // Diff and merge navigation share F7/Shift+F7, scoped by focus.
+        ("f7", "diff.next_hunk", Some("diffEditorFocus")),
+        ("shift+f7", "diff.prev_hunk", Some("diffEditorFocus")),
+        ("f7", "merge.next_conflict", Some("mergeEditorFocus")),
+        ("shift+f7", "merge.prev_conflict", Some("mergeEditorFocus")),
     ] {
         if let Some(keys) = parse_sequence(key) {
             // Do not duplicate a command+keys pair already present.

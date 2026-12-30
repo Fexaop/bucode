@@ -400,16 +400,11 @@ fn sanitize_profile(profile: &str) -> String {
 
 fn cli_startup_paths(cli: &Cli) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(diff) = &cli.diff {
-        paths.push(diff.left.clone());
-        paths.push(diff.right.clone());
-    } else if let Some(merge) = &cli.merge {
-        paths.push(merge.result.clone());
-    } else {
+    if cli.diff.is_none() && cli.merge.is_none() {
         paths.extend(cli.paths.iter().cloned());
     }
     if let Some(target) = &cli.goto_target {
-        if paths.is_empty() {
+        if paths.is_empty() && cli.diff.is_none() && cli.merge.is_none() {
             paths.push(target.path.clone());
         }
     }
@@ -481,6 +476,8 @@ pub fn run() {
     let config = effective_config_dir(&cli);
     let startup = cli_startup_paths(&cli);
     let goto = cli.goto_target.clone();
+    let diff_cli = cli.diff.clone();
+    let merge_cli = cli.merge.clone();
     let extensions_dir = cli.extensions_dir.clone();
     let disable_extensions = cli.disable_extensions;
     let disabled_extensions = cli.disabled_extensions.clone();
@@ -490,10 +487,12 @@ pub fn run() {
         let config = config.clone();
         let startup = startup.clone();
         let goto = goto.clone();
+        let diff_cli = diff_cli.clone();
+        let merge_cli = merge_cli.clone();
         let extensions_dir = extensions_dir.clone();
         let disabled_extensions = disabled_extensions.clone();
         let _ = cx.open_window(opts, |_, cx| {
-            cx.new(|_| {
+            cx.new(|cx| {
                 let mut wb = Workbench::new_with_config(initial.as_deref(), config);
                 wb.extensions_dir = extensions_dir;
                 wb.disable_extensions = disable_extensions;
@@ -501,6 +500,18 @@ pub fn run() {
                 wb.open_startup_paths(&startup);
                 if let Some(target) = goto.as_ref() {
                     wb.open_file_at(&target.path, target.line, target.column);
+                }
+                if let Some(diff) = diff_cli.as_ref() {
+                    wb.open_diff_editor(&diff.left, &diff.right, cx);
+                }
+                if let Some(merge) = merge_cli.as_ref() {
+                    wb.open_merge_editor(
+                        &merge.path1,
+                        &merge.path2,
+                        &merge.base,
+                        &merge.result,
+                        cx,
+                    );
                 }
                 wb
             })
@@ -549,6 +560,8 @@ fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
     }
     let startup = cli_startup_paths(cli);
     let goto = cli.goto_target.clone();
+    let diff_cli = cli.diff.clone();
+    let merge_cli = cli.merge.clone();
     let extensions_dir = cli.extensions_dir.clone();
     let disable_extensions = cli.disable_extensions;
     let disabled_extensions = cli.disabled_extensions.clone();
@@ -556,20 +569,34 @@ fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
         let opts = window_options(1440.0, 900.0);
         let startup = startup.clone();
         let goto = goto.clone();
+        let diff_cli = diff_cli.clone();
+        let merge_cli = merge_cli.clone();
         let config = config.clone();
         let extensions_dir = extensions_dir.clone();
         let disabled_extensions = disabled_extensions.clone();
         let handle = cx
             .open_window(opts, |_, cx| {
-                cx.new(|_| {
+                cx.new(|cx| {
                     let mut wb = Workbench::new_with_config(initial.as_deref(), Some(config));
                     wb.extensions_dir = extensions_dir;
                     wb.disable_extensions = disable_extensions;
                     wb.disabled_extensions_cli = disabled_extensions;
                     wb.open_startup_paths(&startup);
-                if let Some(target) = goto.as_ref() {
-                    wb.open_file_at(&target.path, target.line, target.column);
-                }
+                    if let Some(target) = goto.as_ref() {
+                        wb.open_file_at(&target.path, target.line, target.column);
+                    }
+                    if let Some(diff) = diff_cli.as_ref() {
+                        wb.open_diff_editor(&diff.left, &diff.right, cx);
+                    }
+                    if let Some(merge) = merge_cli.as_ref() {
+                        wb.open_merge_editor(
+                            &merge.path1,
+                            &merge.path2,
+                            &merge.base,
+                            &merge.result,
+                            cx,
+                        );
+                    }
                     wb
                 })
             })
