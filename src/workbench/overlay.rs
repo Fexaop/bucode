@@ -381,10 +381,13 @@ impl Workbench {
                         .as_mut()
                         .and_then(|matcher| matcher.match_candidate(&label))
                     {
+                        // Nucleo rewards extra trailing candidate text; penalize
+                        // label length so "Fold All" beats "Fold All Except
+                        // Selected" for the same query, and prefer built-in
+                        // commands over extension commands on ties.
+                        let score = m.score + 1000 - label.chars().count() as i64;
                         scored.push((
-                            // Prefer built-in commands over extension commands on
-                            // an otherwise equal match (e.g. "Format Document").
-                            m.score + 1000,
+                            score,
                             PaletteItem {
                                 label,
                                 detail: cmd.keybinding.unwrap_or("").to_string(),
@@ -426,8 +429,9 @@ impl Workbench {
                         .as_mut()
                         .and_then(|matcher| matcher.match_candidate(&label))
                     {
+                        let score = m.score - label.chars().count() as i64;
                         scored.push((
-                            m.score,
+                            score,
                             PaletteItem {
                                 label,
                                 detail,
