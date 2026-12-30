@@ -28228,6 +28228,44 @@ fn click_test_element(cx: &mut App, w: WindowId, id: &str) {
     cx.draw(w);
 }
 
+/// Screen-reader text whose accessible bounds intersect `bounds` (logical
+/// window coordinates). Accessibility bounds are reported in window pixels,
+/// so derive the headless window scale from the root node (1280x800 logical).
+fn accessible_text_in_bounds(cx: &mut App, w: WindowId, bounds: Bounds<f32>) -> Vec<String> {
+    let tree = cx.accessibility_tree(w);
+    let scale = tree
+        .nodes
+        .first()
+        .map(|root| {
+            let sx = root.bounds[2] / 1280.0;
+            let sy = root.bounds[3] / 800.0;
+            if sx > 0.0 && sy > 0.0 && (sx - sy).abs() < 0.01 {
+                sx
+            } else {
+                1.0
+            }
+        })
+        .unwrap_or(1.0);
+    let left = bounds.origin.x * scale;
+    let top = bounds.origin.y * scale;
+    let right = (bounds.origin.x + bounds.size.width) * scale;
+    let bottom = (bounds.origin.y + bounds.size.height) * scale;
+    let mut out = Vec::new();
+    for node in &tree.nodes {
+        let [x, y, width, height] = node.bounds;
+        let overlaps = x < right && x + width > left && y < bottom && y + height > top;
+        if !overlaps {
+            continue;
+        }
+        for text in [&node.name, &node.value, &node.description] {
+            if !text.is_empty() {
+                out.push(text.clone());
+            }
+        }
+    }
+    out
+}
+
 fn send_panel_chat_prompt(
     cx: &mut App,
     w: WindowId,
@@ -28399,6 +28437,19 @@ fn extension_chat_edit_panel_apply_reject_and_history() {
         );
         assert_eq!(wb(&h, cx).docs[0].doc.text(), "fn main() {}\n");
         let original_version = wb(&h, cx).docs[0].doc.version;
+        let index_generation_before = wb(&h, cx).workspace.file_index_generation;
+        {
+            let wb = wb(&h, cx);
+            assert!(
+                !wb.workspace.file_index.contains(&created),
+                "created.txt was indexed before Apply: {:?}",
+                wb.workspace.file_index
+            );
+            assert!(
+                wb.workspace.rows().iter().all(|row| row.path != created),
+                "created.txt was in the tree before Apply"
+            );
+        }
 
         // Apply streams a workspaceEdit part with two files and one file op.
         let apply_idx = send_panel_chat_prompt(cx, w, &h, timeout, "apply", 1);
@@ -28436,6 +28487,36 @@ fn extension_chat_edit_panel_apply_reject_and_history() {
         assert!(cx.element_bounds(w, "chat-part-1-0-edit-file-2").is_none());
         assert!(cx.element_bounds(w, "chat-part-1-0-edit-op-1").is_none());
         assert!(cx.element_bounds(w, "chat-part-1-0-edit-error").is_none());
+        let card_bounds = cx
+            .element_bounds(w, "chat-part-1-0")
+            .expect("preview card bounds");
+        let preview_text = accessible_text_in_bounds(cx, w, card_bounds);
+        for expected in [
+            "Proposed edit",
+            "Pending",
+            "sample.txt",
+            "2 edits",
+            "1:1-1:3",
+            "1:4-1:8",
+            "notes.txt",
+            "1 edit",
+            "1:1-1:4",
+            "Create",
+            "created.txt",
+            "Apply",
+            "Reject",
+        ] {
+            assert!(
+                preview_text.iter().any(|text| text.contains(expected)),
+                "preview card DOM missing {expected:?}; accessible text={preview_text:?}"
+            );
+        }
+        for replacement in ["pub", "entry", "new"] {
+            assert!(
+                preview_text.iter().all(|text| !text.contains(replacement)),
+                "replacement text {replacement:?} leaked into preview card DOM: {preview_text:?}"
+            );
+        }
 
         h.root().update(cx, |wb, _| {
             wb.status_message = Some("global status stays".to_string());
@@ -28453,6 +28534,22 @@ fn extension_chat_edit_panel_apply_reject_and_history() {
             assert_eq!(std::fs::read_to_string(&sample).unwrap(), "fn main() {}\n");
             assert_eq!(std::fs::read_to_string(&notes).unwrap(), "new note\n");
             assert_eq!(std::fs::read_to_string(&created).unwrap(), "");
+            assert!(
+                wb.workspace.file_index.contains(&created),
+                "workspace reload did not index created.txt: {:?}",
+                wb.workspace.file_index
+            );
+            assert!(
+                wb.workspace.rows().iter().any(|row| row.path == created),
+                "workspace reload did not refresh the tree rows: {:?}",
+                wb.workspace.rows()
+            );
+            assert!(
+                wb.workspace.file_index_generation > index_generation_before,
+                "workspace reload did not bump the file index generation: {} -> {}",
+                index_generation_before,
+                wb.workspace.file_index_generation
+            );
         }
         // Both edits on the open document form a single undo step.
         h.root().update(cx, |wb, _| {
@@ -28766,7 +28863,8 @@ fn write_inline_chat_edit_fixture(cfg: &Path) {
                     { "command": "ext.inlineEdit.reject", "title": "Inline Edit Reject" },
                     { "command": "ext.inlineEdit.error", "title": "Inline Edit Error" },
                     { "command": "ext.inlineEdit.hold", "title": "Inline Edit Hold" },
-                    { "command": "ext.inlineEdit.late", "title": "Inline Edit Late" }
+                    { "command": "ext.inlineEdit.late", "title": "Inline Edit Late" },
+                    { "command": "ext.inlineEdit.lateCancel", "title": "Inline Edit Late Cancel" }
                 ],
                 "chatParticipants": [
                     {
@@ -28789,8 +28887,14 @@ fn write_inline_chat_edit_fixture(cfg: &Path) {
         ext_dir.join("index.js"),
         r#"
 const vscode = require('vscode');
+const fs = require('fs');
 function fileUri(root, rel) {
   return vscode.Uri.file(root + '/' + rel);
+}
+async function waitForGate(path) {
+  while (!fs.existsSync(path)) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
 exports.activate = function () {
   vscode.chat.createChatParticipant(
@@ -28813,7 +28917,7 @@ exports.activate = function () {
         stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'sample.txt'), [
           new vscode.TextEdit(new vscode.Range(0, 0, 0, 2), 'err')
         ]));
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        await waitForGate(root + '/.release-error');
         return { errorDetails: { message: 'inline edit boom' } };
       }
       if (request.prompt === 'hold') {
@@ -28833,10 +28937,20 @@ exports.activate = function () {
         stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'sample.txt'), [
           new vscode.TextEdit(new vscode.Range(0, 0, 0, 2), 'late')
         ]));
-        await new Promise((resolve) => setTimeout(resolve, 1200));
+        await waitForGate(root + '/.release-late');
         stream.markdown('late inline markdown');
         setTimeout(() => console.log('late-inline-post'), 200);
         return { errorDetails: { message: 'late inline failure' } };
+      }
+      if (request.prompt === 'latecancel') {
+        stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'sample.txt'), [
+          new vscode.TextEdit(new vscode.Range(0, 0, 0, 2), 'latecancel')
+        ]));
+        await waitForGate(root + '/.release-latecancel');
+        setTimeout(() => console.log('late-inline-cancel-post'), 200);
+        const err = new Error('late inline canceled');
+        err.name = 'Canceled';
+        throw err;
       }
       if (request.prompt === 'quick') {
         stream.markdown('quick response');
@@ -28860,6 +28974,7 @@ exports.activate = function () {
   start('ext.inlineEdit.error', 'error');
   start('ext.inlineEdit.hold', 'hold');
   start('ext.inlineEdit.late', 'late');
+  start('ext.inlineEdit.lateCancel', 'latecancel');
 };
 "#,
     )
@@ -28901,6 +29016,7 @@ fn extension_chat_edit_inline_apply_reject_error_cancel_and_evicted_done() {
                     "ext.inlineEdit.error",
                     "ext.inlineEdit.hold",
                     "ext.inlineEdit.late",
+                    "ext.inlineEdit.lateCancel",
                 ]
                 .iter()
                 .all(|cmd| wb.ext_commands.iter().any(|c| c.command == *cmd))
@@ -29049,6 +29165,7 @@ fn extension_chat_edit_inline_apply_reject_error_cancel_and_evicted_done() {
             wb(&h, cx).lsp_output
         );
         set_sentinel(cx);
+        std::fs::write(ws.join(".release-error"), "").unwrap();
         let error_done = pump_until(cx, w, &h, timeout, |wb| {
             wb.inline_chat.open
                 && !wb.inline_chat.pending
@@ -29181,6 +29298,7 @@ fn extension_chat_edit_inline_apply_reject_error_cancel_and_evicted_done() {
                 );
             }
         });
+        std::fs::write(ws.join(".release-late"), "").unwrap();
         let late_swallowed = pump_until(cx, w, &h, timeout, |wb| {
             wb.inline_chat.open
                 && !wb.inline_chat.pending
@@ -29235,6 +29353,97 @@ fn extension_chat_edit_inline_apply_reject_error_cancel_and_evicted_done() {
         assert!(!wb(&h, cx).inline_chat.open);
         assert_eq!(wb(&h, cx).focus, FocusArea::Editor);
         assert_eq!(wb(&h, cx).status_message, sentinel);
+
+        // A late cancelled done for an evicted inline request stays isolated:
+        // no status/panel/latest-inline overwrite.
+        trigger_palette_command(cx, w, "Inline Edit Late Cancel");
+        let late_cancel_running = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && wb.inline_chat.pending
+                && wb.inline_chat.request_id.is_some()
+                && wb.inline_chat.parts.len() == 1
+                && wb.inline_chat.parts[0].kind == "textEdit"
+                && wb.inline_chat.parts[0].edit_status == ChatEditStatus::Pending
+        });
+        assert!(
+            late_cancel_running,
+            "late cancel inline request never started; inline={:?} output={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).lsp_output
+        );
+        let late_cancel_id = wb(&h, cx)
+            .inline_chat
+            .request_id
+            .expect("late cancel request id");
+        assert!(late_cancel_id > 0);
+        set_sentinel(cx);
+        h.root().update(cx, |wb, _| {
+            wb.inline_chat.request_id = None;
+        });
+        h.root().update(cx, |wb, cx| {
+            for _ in 0..33 {
+                wb.inline_chat_start(
+                    Some("quick".to_string()),
+                    true,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    cx,
+                );
+            }
+        });
+        std::fs::write(ws.join(".release-latecancel"), "").unwrap();
+        let late_cancel_swallowed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && !wb.inline_chat.pending
+                && wb.inline_chat.request_id.is_none()
+                && wb
+                    .inline_chat
+                    .parts
+                    .iter()
+                    .any(|p| p.kind == "markdown" && p.text == "quick response")
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("late-inline-cancel-post"))
+        });
+        assert!(
+            late_cancel_swallowed,
+            "late cancelled inline done/marker missing; inline={:?} status={:?} output={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.status_message, sentinel);
+            assert!(wb.inline_chat.open);
+            assert!(!wb.inline_chat.pending);
+            assert!(wb.inline_chat.request_id.is_none());
+            assert!(wb.inline_chat.error.is_none());
+            assert!(
+                !wb.inline_chat.cancelled,
+                "late cancelled done overwrote inline cancelled state"
+            );
+            assert_eq!(
+                wb.inline_chat.participant.as_deref(),
+                Some("github.copilot.editingSessionEditor")
+            );
+            assert_eq!(wb.inline_chat.parts.len(), 1);
+            assert_eq!(wb.inline_chat.parts[0].kind, "markdown");
+            assert_eq!(wb.inline_chat.parts[0].text, "quick response");
+            assert!(wb.inline_chat.parts.iter().all(|p| {
+                p.kind != "textEdit" && p.kind != "workspaceEdit" && p.kind != "progress"
+            }));
+            assert_eq!(wb.docs[0].doc.text(), "fn main() {}\n");
+            assert_eq!(std::fs::read_to_string(&sample).unwrap(), "fn main() {}\n");
+            assert_panel_untouched(wb);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-chat-card").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-error").is_none());
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
