@@ -44,6 +44,7 @@ Every ID in `src/model/commands.rs` (`COMMANDS`) is listed below by group.
 **Terminal** — `terminal.toggle`, `terminal.new`, `terminal.new_with_profile`, `terminal.select_default_profile`, `terminal.find`
 **Diff** — `diff.compare_saved`, `diff.compare_clipboard`, `diff.next_hunk`, `diff.prev_hunk`, `diff.accept_left`, `diff.accept_right`, `diff.swap_sides`, `diff.toggle_inline`, `diff.close`
 **Merge** — `merge.next_conflict`, `merge.prev_conflict`, `merge.accept_current`, `merge.accept_incoming`, `merge.accept_both`, `merge.accept_base`, `merge.accept_all_current`, `merge.accept_all_incoming`, `merge.toggle_base`, `merge.complete`, `merge.save`, `merge.close`
+**Search** — `search.open_editor`, `search.open_new_editor`, `search.refresh`, `search.clear`
 **Help** — `help.about`
 
 ### VS Code command aliases
@@ -115,6 +116,10 @@ keybindings, menus, and extension command references.
 | `workbench.action.selectTheme` | `preferences.color_theme` | implemented |
 | `workbench.action.selectIconTheme` | `preferences.icon_theme` | implemented |
 | `workbench.action.showAboutDialog` | `help.about` | implemented |
+| `search.action.openEditor` | `search.open_editor` | implemented |
+| `search.action.openNewEditor` | `search.open_new_editor` | implemented |
+| `search.action.refreshSearchResult` | `search.refresh` | implemented |
+| `search.action.clearSearchResults` | `search.clear` | implemented |
 | `workbench.action.terminal.toggleTerminal` | `terminal.toggle` | implemented |
 | `workbench.action.terminal.new` | `terminal.new` | implemented |
 | `workbench.action.terminal.newWithProfile` | `terminal.new_with_profile` | implemented |
@@ -338,7 +343,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Tab overflow scrolling | implemented | Tab strip scrolls horizontally with the wheel and reveals the active tab on activation; bar actions stay pinned. |
 | Explorer file operations | partial | Create/rename/delete/copy path/reveal active/open to side/reveal in OS/cut/copy/paste with incremental naming/cut-move rebasing, File: Duplicate/Rename active file, multi-select (click/Ctrl/Shift/keyboard), batch copy/cut/paste/delete, VS Code root/folder/paste menu gating, pointer drag/drop move and copy with multi-select sources and root/folder targets; undo gaps. |
 | Workspace search and replace | implemented | Filters, include/exclude, regex/whole-word/preserve-case, background replace, atomic writes. |
-| Search editor | gap | Workspace search only; no dedicated search editor. |
+| Search editor | implemented | Reusable global tab with live query, include/exclude filters, case/whole-word/regex toggles, refresh/clear/close commands, and result hit navigation; single reusable tab rather than multiple search editor tabs. |
 | Quick input / palette / confirm dialogs | partial | Single/multi pick, extension pick/input, confirm flows; shared single-line editing with cursor/selection/word motion and deletion; full VS Code QuickPick events/buttons and input validation partial. |
 | Notifications | partial | Severity, actions, dedupe, notification center history with severity filter/clear/read state, persisted do-not-show-again, source labels, notification-location progress toasts with cancellation; per-toast timers/settings and source attribution for extension API messages gaps. |
 | Output channels | partial | Separate bounded per-channel buffers with selector, extension append/clear/show selection, per-channel filter/level/timestamp/word-wrap/scroll-lock state, clear, and channel removal; extension-driven disposal events remain a gap. |
@@ -372,5 +377,4 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 - **Git is CLI-backed.** bucode shells out to the installed `git` binary rather
   than embedding a git implementation; workflows require `git` on `PATH`.
 - **Workspace search has bounded caps.** Large workspaces cap file/result volume
-  to keep memory bounded; limits are tracked as a parity gap (search editor /
-  configurable paging).
+  to keep memory bounded; configurable paging remains a parity gap.

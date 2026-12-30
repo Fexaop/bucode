@@ -28215,3 +28215,118 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn search_editor_runs_live_search_navigates_clears_and_closes() {
+    let dir = temp_dir("search-editor");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "alpha beta\nbeta gamma\nbeta beta\n").unwrap();
+    std::fs::write(dir.join("other.rs"), "fn beta() {}\n").unwrap();
+    let cfg = temp_config("search-editor");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        // Open via the VS Code alias to verify canonical mapping and rendering.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("search.action.openEditor", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.search_editor.is_some());
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::SearchEditor);
+            assert!(wb.search_editor.as_ref().unwrap().query.is_empty());
+        }
+        assert!(cx.element_bounds(w, "tab-search-editor").is_some());
+        assert!(cx.element_bounds(w, "search-editor-page").is_some());
+        assert!(cx.element_bounds(w, "search-editor-query-box").is_some());
+
+        // Live query results arrive from the shared search worker.
+        type_str(cx, w, "beta");
+        cx.draw(w);
+        let got_results = pump_until(cx, w, &h, std::time::Duration::from_secs(5), |wb| {
+            wb.search_editor
+                .as_ref()
+                .is_some_and(|e| e.searched && !e.running && e.results.len() == 5)
+        });
+        assert!(got_results, "search editor results did not arrive");
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "search-editor-hit-0").is_some());
+
+        // Toggle case sensitivity: lowercase "beta" still matches all hits.
+        let case = cx.element_bounds(w, "search-editor-case").unwrap();
+        cx.simulate_click(w, case.origin.x + 8.0, case.origin.y + 8.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).search_editor.as_ref().unwrap().case_sensitive);
+        assert!(pump_until(cx, w, &h, std::time::Duration::from_secs(5), |wb| {
+            wb.search_editor
+                .as_ref()
+                .is_some_and(|e| e.searched && !e.running && e.results.len() == 5)
+        }));
+
+        // Include filter restricts results to the .txt file.
+        let inc = cx.element_bounds(w, "search-editor-include-box").unwrap();
+        cx.simulate_click(w, inc.origin.x + 20.0, inc.origin.y + 10.0);
+        cx.draw(w);
+        type_str(cx, w, "*.txt");
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, std::time::Duration::from_secs(5), |wb| {
+            wb.search_editor
+                .as_ref()
+                .is_some_and(|e| e.searched && !e.running && e.results.len() == 4)
+        }));
+        cx.draw(w);
+
+        // Click a hit: opens the file at the match and dismisses the tab.
+        let hit = cx.element_bounds(w, "search-editor-hit-0").unwrap();
+        cx.simulate_click(w, hit.origin.x + 30.0, hit.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.search_editor.is_none());
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Editor);
+            assert_eq!(wb.active_doc().unwrap().doc.cursor(), Position::new(0, 6));
+        }
+
+        // Reopen a fresh editor, search, clear, refresh, then close via command.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("search.action.openNewEditor", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).search_editor.is_some());
+        type_str(cx, w, "beta");
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, std::time::Duration::from_secs(5), |wb| {
+            wb.search_editor
+                .as_ref()
+                .is_some_and(|e| e.searched && !e.running && e.results.len() == 5)
+        }));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("search.action.clearSearchResults", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx)
+            .search_editor
+            .as_ref()
+            .unwrap()
+            .results
+            .is_empty());
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("search.action.refreshSearchResult", window, cx);
+        });
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, std::time::Duration::from_secs(5), |wb| {
+            wb.search_editor
+                .as_ref()
+                .is_some_and(|e| e.searched && !e.running && e.results.len() == 5)
+        }));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.close_editor", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).search_editor.is_none());
+        assert!(cx.element_bounds(w, "tab-search-editor").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

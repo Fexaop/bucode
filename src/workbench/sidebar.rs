@@ -15,10 +15,10 @@ use crate::model::workspace::{ReplaceSummary, SearchOptions};
 use super::icons;
 use super::{
     ContextMenuState, ContextMenuTarget, FocusArea, ReplaceJob, ReplaceScheduler, SearchJob,
-    SearchScheduler, SidebarView, Workbench,
+    SearchJobTarget, SearchScheduler, SidebarView, Workbench,
 };
 
-fn parse_search_patterns(text: &str) -> Vec<String> {
+pub(super) fn parse_search_patterns(text: &str) -> Vec<String> {
     text.split(',')
         .map(str::trim)
         .filter(|part| !part.is_empty())
@@ -330,6 +330,7 @@ impl Workbench {
                         this.keybindings_open = false;
                         this.diff_editor = None;
                         this.merge_editor = None;
+                        this.dismiss_search_editor();
                         this.focus = FocusArea::Explorer;
                         this.focused_view = None;
                         this.activate_doc(idx);
@@ -2031,6 +2032,7 @@ impl Workbench {
             options,
             token,
             generation,
+            target: SearchJobTarget::Sidebar,
         };
         let sent = self
             .search_scheduler
@@ -2045,7 +2047,7 @@ impl Workbench {
         }
     }
 
-    fn search_files_snapshot(&mut self) -> Arc<Vec<PathBuf>> {
+    pub(super) fn search_files_snapshot(&mut self) -> Arc<Vec<PathBuf>> {
         let file_generation = self.workspace.file_index_generation;
         match &self.search_files_cache {
             Some((cached_generation, files)) if *cached_generation == file_generation => {
