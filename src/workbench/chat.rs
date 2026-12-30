@@ -3718,6 +3718,7 @@ mod tests {
             language: Some(huge_field.clone()),
             command: Some(huge_field.clone()),
             args: vec![serde_json::json!(huge_arg), serde_json::json!(1)],
+            ..Default::default()
         });
         assert!(part.kind.len() <= MAX_CHAT_FIELD_BYTES);
         assert!(part.text.len() <= MAX_CHAT_PART_TEXT_BYTES);
