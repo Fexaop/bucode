@@ -3097,6 +3097,20 @@ html, body {
   justify-content: center;
 }
 
+.scm-chevron {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-dim);
+}
+
+.scm-chevron .codicon {
+  font-size: 14px;
+}
+
 .scm-dir {
   color: var(--fg-dim);
   font-size: 11px;

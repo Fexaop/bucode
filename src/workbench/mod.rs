@@ -2861,6 +2861,8 @@ pub struct Workbench {
     pub scm_more_open: bool,
     pub scm_more_submenus: Vec<String>,
     pub scm_message: String,
+    /// Collapsed SCM folder rows keyed by `"{group_id}:{relative_folder_path}"`.
+    pub scm_collapsed_folders: HashSet<String>,
     git_root: Option<PathBuf>,
     git_generation: u64,
     git_action_generation: u64,
@@ -3198,6 +3200,7 @@ impl Workbench {
             scm_more_open: false,
             scm_more_submenus: Vec::new(),
             scm_message: String::new(),
+            scm_collapsed_folders: HashSet::new(),
             git_root: None,
             git_generation: 0,
             git_action_generation: 0,
@@ -5171,6 +5174,7 @@ impl Workbench {
         self.scm_amend = false;
         self.scm_more_open = false;
         self.scm_message.clear();
+        self.scm_collapsed_folders.clear();
         self.active_webview = None;
         self.settings_open = false;
         self.keybindings_open = false;
@@ -7839,6 +7843,7 @@ impl Workbench {
                         self.scm_amend = false;
                         self.scm_more_open = false;
                         self.scm_message.clear();
+                        self.scm_collapsed_folders.clear();
                         self.active_webview = None;
                         self.settings_open = false;
                         self.keybindings_open = false;

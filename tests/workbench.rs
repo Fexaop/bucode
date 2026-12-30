@@ -18510,7 +18510,8 @@ fn write_extension_surface_fixture(cfg: &Path) {
             "contributes": {
                 "submenus": [
                     { "id": "ext.scmSubmenu", "label": "SCM Submenu" },
-                    { "id": "ext.scmMoreSubmenu", "label": "SCM More Submenu" }
+                    { "id": "ext.scmMoreSubmenu", "label": "SCM More Submenu" },
+                    { "id": "ext.scmFolderSubmenu", "label": "SCM Folder Submenu" }
                 ],
                 "commands": [
                     { "command": "ext.editorTitleInline", "title": "Editor Title Inline" },
@@ -18544,7 +18545,12 @@ fn write_extension_surface_fixture(cfg: &Path) {
                     { "command": "ext.scmRowInline", "title": "SCM Row Inline" },
                     { "command": "ext.scmRowMenu", "title": "SCM Row Menu" },
                     { "command": "ext.scmRowWrongGroup", "title": "SCM Row Wrong Group" },
-                    { "command": "ext.scmMergeOnly", "title": "SCM Merge Only" }
+                    { "command": "ext.scmMergeOnly", "title": "SCM Merge Only" },
+                    { "command": "ext.scmFolderInline", "title": "SCM Folder Inline" },
+                    { "command": "ext.scmFolderMenu", "title": "SCM Folder Menu" },
+                    { "command": "ext.scmFolderSubItem", "title": "SCM Folder Sub Item" },
+                    { "command": "ext.scmFolderWrongGroup", "title": "SCM Folder Wrong Group" },
+                    { "command": "ext.scmFolderMergeOnly", "title": "SCM Folder Merge Only" }
                 ],
                 "menus": {
                     "editor/title": [
@@ -18588,6 +18594,9 @@ fn write_extension_surface_fixture(cfg: &Path) {
                     "ext.scmMoreSubmenu": [
                         { "command": "ext.scmMoreSubmenuItem", "group": "1_sub@1" }
                     ],
+                    "ext.scmFolderSubmenu": [
+                        { "command": "ext.scmFolderSubItem", "group": "1_sub@1" }
+                    ],
                     "scm/resourceGroup/context": [
                         { "command": "ext.scmGroupInline", "when": "scmResourceGroup == index && scmProvider == git", "group": "inline@1" },
                         { "command": "ext.scmGroupWrong", "when": "scmResourceGroup == merge && scmProvider == git", "group": "inline@2" }
@@ -18597,6 +18606,13 @@ fn write_extension_surface_fixture(cfg: &Path) {
                         { "command": "ext.scmRowMenu", "when": "scmResourceGroup == workingTree && scmProvider == git", "group": "1_modification@1" },
                         { "command": "ext.scmRowWrongGroup", "when": "scmResourceGroup == index && scmProvider == git", "group": "1_modification@2" },
                         { "command": "ext.scmMergeOnly", "when": "scmResourceGroup == merge && git.activeResourceHasMergeConflicts", "group": "1_modification@3" }
+                    ],
+                    "scm/resourceFolder/context": [
+                        { "command": "ext.scmFolderInline", "when": "scmResourceGroup == workingTree && scmProvider == git && scmProviderHasRootUri && explorerResourceIsFolder && resourceScheme == file && resourcePath =~ /zdir$/", "group": "inline@1" },
+                        { "command": "ext.scmFolderWrongGroup", "when": "scmResourceGroup == index && scmProvider == git", "group": "inline@2" },
+                        { "command": "ext.scmFolderMenu", "when": "scmResourceGroup == workingTree && scmProvider == git && scmProviderHasRootUri && explorerResourceIsFolder", "group": "1_modification@1" },
+                        { "submenu": "ext.scmFolderSubmenu", "when": "scmResourceGroup == workingTree && scmProvider == git && scmProviderHasRootUri && explorerResourceIsFolder", "group": "2_sub@1" },
+                        { "command": "ext.scmFolderMergeOnly", "when": "scmResourceGroup == merge && git.activeResourceHasMergeConflicts && explorerResourceIsFolder", "group": "1_modification@2" }
                     ]
                 }
             }
@@ -18707,6 +18723,13 @@ exports.activate = function (context) {
   register('ext.scmRowMenu', (state) => show('SCM_ROW|menu|' + stateSummary(state)));
   register('ext.scmRowWrongGroup', () => show('SCM_ROW_WRONG_GROUP'));
   register('ext.scmMergeOnly', () => show('SCM_MERGE_ONLY'));
+  const folderSummary = (states) => 'argc=' + states.length + '|' +
+    states.map(stateSummary).join(';');
+  register('ext.scmFolderInline', (...states) => show('SCM_FOLDER|inline|' + folderSummary(states)));
+  register('ext.scmFolderMenu', (...states) => show('SCM_FOLDER|menu|' + folderSummary(states)));
+  register('ext.scmFolderSubItem', (...states) => show('SCM_FOLDER|sub|' + folderSummary(states)));
+  register('ext.scmFolderWrongGroup', () => show('SCM_FOLDER_WRONG_GROUP'));
+  register('ext.scmFolderMergeOnly', () => show('SCM_FOLDER_MERGE_ONLY'));
 };
 "#,
     )
@@ -19071,14 +19094,36 @@ fn extension_scm_and_remote_menus_receive_context_args() {
     run(&["config", "user.name", "Test"]);
     std::fs::write(dir.join("staged.txt"), "one\n").unwrap();
     std::fs::write(dir.join("work.txt"), "one\n").unwrap();
-    run(&["add", "staged.txt", "work.txt"]);
+    std::fs::create_dir_all(dir.join("zdir").join("sub")).unwrap();
+    std::fs::write(dir.join("zdir").join("a.txt"), "one\n").unwrap();
+    std::fs::write(dir.join("zdir").join("sub").join("b.txt"), "one\n").unwrap();
+    run(&[
+        "add",
+        "staged.txt",
+        "work.txt",
+        "zdir/a.txt",
+        "zdir/sub/b.txt",
+    ]);
     run(&["commit", "-q", "-m", "initial"]);
     std::fs::write(dir.join("staged.txt"), "two\n").unwrap();
     run(&["add", "staged.txt"]);
     std::fs::write(dir.join("work.txt"), "two\n").unwrap();
+    std::fs::write(dir.join("zdir").join("a.txt"), "two\n").unwrap();
+    std::fs::write(dir.join("zdir").join("sub").join("b.txt"), "two\n").unwrap();
     let root_text = dir.to_string_lossy().into_owned();
     let staged_text = dir.join("staged.txt").to_string_lossy().into_owned();
     let work_text = dir.join("work.txt").to_string_lossy().into_owned();
+    let folder_a_text = dir
+        .join("zdir")
+        .join("a.txt")
+        .to_string_lossy()
+        .into_owned();
+    let folder_b_text = dir
+        .join("zdir")
+        .join("sub")
+        .join("b.txt")
+        .to_string_lossy()
+        .into_owned();
     let cfg = temp_config("ext-scm-surfaces");
     write_extension_surface_fixture(&cfg);
     let timeout = std::time::Duration::from_secs(20);
@@ -19092,7 +19137,7 @@ fn extension_scm_and_remote_menus_receive_context_args() {
                 && wb.ext_commands.iter().any(|c| c.command == "ext.scmGroupInline")
                 && wb.git_status.is_repo
                 && wb.git_status.staged.len() == 1
-                && wb.git_status.unstaged.len() == 1
+                && wb.git_status.unstaged.len() == 3
         });
         assert!(
             ready,
@@ -19382,6 +19427,205 @@ fn extension_scm_and_remote_menus_receive_context_args() {
             row_menu_ran,
             "scm/resourceState/context menu args mismatch: expected {row_needle:?}, output={:?}",
             wb(&h, cx).lsp_output
+        );
+
+        // SCM resource folder tree: folders sort before files, are expanded
+        // by default, and preserve root file element ids/indices.
+        let folder_row = cx
+            .element_bounds(w, "scm-folder-workingTree-zdir")
+            .expect("zdir folder row");
+        let subfolder_row = cx
+            .element_bounds(w, "scm-folder-workingTree-zdir/sub")
+            .expect("zdir/sub folder row");
+        let nested_b_row = cx
+            .element_bounds(w, "scm-change-2")
+            .expect("zdir/sub/b.txt row");
+        let nested_a_row = cx
+            .element_bounds(w, "scm-change-1")
+            .expect("zdir/a.txt row");
+        let root_row = cx
+            .element_bounds(w, "scm-change-0")
+            .expect("root work.txt row");
+        assert!(
+            folder_row.origin.y < subfolder_row.origin.y
+                && subfolder_row.origin.y < nested_b_row.origin.y
+                && nested_b_row.origin.y < nested_a_row.origin.y
+                && nested_a_row.origin.y < root_row.origin.y,
+            "SCM tree order mismatch: zdir={} sub={} b={} a={} root={}",
+            folder_row.origin.y,
+            subfolder_row.origin.y,
+            nested_b_row.origin.y,
+            nested_a_row.origin.y,
+            root_row.origin.y
+        );
+
+        // scm/resourceFolder/context inline actions evaluate folder context
+        // keys (provider, group, root uri, folder/path keys).
+        let folder_inline_id = "scm-folder-action-workingTree-zdir-ext.scmFolderInline";
+        assert!(
+            cx.element_bounds(w, folder_inline_id).is_some(),
+            "folder inline action missing; status={:?}",
+            wb(&h, cx).status_message
+        );
+        assert!(
+            cx.element_bounds(w, "scm-folder-action-workingTree-zdir-ext.scmFolderWrongGroup")
+                .is_none(),
+            "index-only folder inline action leaked onto workingTree folder"
+        );
+        assert!(
+            cx.element_bounds(w, "scm-folder-action-workingTree-zdir-ext.scmFolderMergeOnly")
+                .is_none(),
+            "merge-only folder inline action leaked onto workingTree folder"
+        );
+        assert!(
+            cx.element_bounds(w, "scm-folder-action-workingTree-zdir/sub-ext.scmFolderInline")
+                .is_none(),
+            "path-gated folder inline action leaked onto zdir/sub folder"
+        );
+        let state_a = format!(
+            "rgt=2|type=5|ctx=modified|uri|path={folder_a_text}|fs={folder_a_text}"
+        );
+        let state_b = format!(
+            "rgt=2|type=5|ctx=modified|uri|path={folder_b_text}|fs={folder_b_text}"
+        );
+        let folder_inline_needle = format!(
+            "SCM_FOLDER|inline|argc=2|{state_a};{state_b}"
+        );
+        let folder_inline = cx.element_bounds(w, folder_inline_id).unwrap();
+        cx.simulate_click(
+            w,
+            folder_inline.origin.x + 5.0,
+            folder_inline.origin.y + 5.0,
+        );
+        cx.draw(w);
+        let folder_inline_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output.iter().any(|line| line.contains(&folder_inline_needle))
+        });
+        assert!(
+            folder_inline_ran,
+            "scm/resourceFolder/context inline args mismatch: expected {folder_inline_needle:?}, output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // Right-clicking a folder opens scm/resourceFolder/context including
+        // contributed submenus; submenu children receive the same spread
+        // descendant resource states.
+        cx.simulate_button(
+            w,
+            folder_row.origin.x + 30.0,
+            folder_row.origin.y + 10.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.scmFolderMenu")
+                .is_some(),
+            "scm/resourceFolder/context menu entry missing on folder right click; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.scmFolderWrongGroup")
+                .is_none(),
+            "index-only folder menu entry leaked onto workingTree folder"
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.scmFolderMergeOnly")
+                .is_none(),
+            "merge-conflict-only folder menu entry leaked onto workingTree folder"
+        );
+        let folder_submenu = cx
+            .element_bounds(w, "menu-submenu-ext.scmFolderSubmenu")
+            .expect("folder submenu row");
+        cx.simulate_click(
+            w,
+            folder_submenu.origin.x + 20.0,
+            folder_submenu.origin.y + 10.0,
+        );
+        cx.draw(w);
+        let folder_sub_item = cx
+            .element_bounds(w, "context-menu-ext-ext.scmFolderSubItem")
+            .expect("folder submenu child row");
+        cx.simulate_click(
+            w,
+            folder_sub_item.origin.x + 20.0,
+            folder_sub_item.origin.y + 10.0,
+        );
+        cx.draw(w);
+        let folder_sub_needle = format!(
+            "SCM_FOLDER|sub|argc=2|{state_a};{state_b}"
+        );
+        let folder_sub_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains(&folder_sub_needle))
+        });
+        assert!(
+            folder_sub_ran,
+            "folder submenu command args mismatch: expected {folder_sub_needle:?}, output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        cx.simulate_button(
+            w,
+            folder_row.origin.x + 30.0,
+            folder_row.origin.y + 10.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        let folder_menu_row = cx
+            .element_bounds(w, "context-menu-ext-ext.scmFolderMenu")
+            .expect("folder menu row");
+        cx.simulate_click(
+            w,
+            folder_menu_row.origin.x + 20.0,
+            folder_menu_row.origin.y + 10.0,
+        );
+        cx.draw(w);
+        let folder_menu_needle = format!(
+            "SCM_FOLDER|menu|argc=2|{state_a};{state_b}"
+        );
+        let folder_menu_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains(&folder_menu_needle))
+        });
+        assert!(
+            folder_menu_ran,
+            "scm/resourceFolder/context menu args mismatch: expected {folder_menu_needle:?}, output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // Clicking a folder row collapses its descendants, leaving root rows.
+        cx.simulate_click(w, folder_row.origin.x + 30.0, folder_row.origin.y + 10.0);
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "scm-folder-workingTree-zdir").is_some(),
+            "folder row disappeared after collapse"
+        );
+        assert!(
+            cx.element_bounds(w, "scm-folder-workingTree-zdir/sub").is_none(),
+            "nested folder row still visible after collapsing parent"
+        );
+        assert!(
+            cx.element_bounds(w, "scm-change-1").is_none()
+                && cx.element_bounds(w, "scm-change-2").is_none(),
+            "nested file rows still visible after collapsing parent"
+        );
+        assert!(
+            cx.element_bounds(w, "scm-change-0").is_some(),
+            "root file row hidden after collapsing unrelated folder"
+        );
+        cx.simulate_click(w, folder_row.origin.x + 30.0, folder_row.origin.y + 10.0);
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "scm-folder-workingTree-zdir/sub").is_some()
+                && cx.element_bounds(w, "scm-change-2").is_some()
+                && cx.element_bounds(w, "scm-change-1").is_some(),
+            "folder descendants did not return after expanding"
         );
 
         // statusBar/remoteIndicator in a git repo reports

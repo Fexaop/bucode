@@ -8706,6 +8706,28 @@ impl Workbench {
         }))
     }
 
+    /// Whether any available extension contributes an inline/navigation action
+    /// at `location`. Used to skip per-row context/argument building when a
+    /// location has no inline actions (for example SCM folder rows).
+    pub(super) fn has_inline_menu_location(&self, location: &str) -> bool {
+        self.extensions
+            .iter()
+            .filter(|ext| extension_is_available(ext))
+            .flat_map(|ext| ext.menus.iter())
+            .any(|menu| {
+                if menu.location != location {
+                    return false;
+                }
+                let base = menu
+                    .group
+                    .as_deref()
+                    .map(context_group_parts)
+                    .map(|(base, _)| base)
+                    .unwrap_or("");
+                base == "navigation" || base == "inline"
+            })
+    }
+
     /// Render matching inline (`navigation`/`inline`) actions for a
     /// contributed menu location.
     pub(super) fn render_menu_inline_actions(

@@ -186,6 +186,167 @@ fn split_change_path(path: &Path) -> (String, String) {
     }
 }
 
+/// Directory node in the SCM resource tree. `rel_path` is the repository-relative
+/// folder path without a trailing slash; compressed chains join their display
+/// names with `/` while `rel_path` points at the deepest folder in the chain.
+struct ScmFolder {
+    name: String,
+    rel_path: String,
+    children: Vec<ScmTreeEntry>,
+}
+
+enum ScmTreeEntry {
+    Folder(ScmFolder),
+    File { index: usize, name: String },
+}
+
+fn insert_scm_change(
+    entries: &mut Vec<ScmTreeEntry>,
+    prefix: &str,
+    components: &[&str],
+    change_index: usize,
+) {
+    match components {
+        [] => {}
+        [name] => entries.push(ScmTreeEntry::File {
+            index: change_index,
+            name: (*name).to_string(),
+        }),
+        [dir, rest @ ..] => {
+            let rel_path = if prefix.is_empty() {
+                (*dir).to_string()
+            } else {
+                format!("{prefix}/{dir}")
+            };
+            let folder_index = match entries.iter().position(|entry| {
+                matches!(entry, ScmTreeEntry::Folder(folder) if folder.rel_path == rel_path)
+            }) {
+                Some(index) => index,
+                None => {
+                    entries.push(ScmTreeEntry::Folder(ScmFolder {
+                        name: (*dir).to_string(),
+                        rel_path: rel_path.clone(),
+                        children: Vec::new(),
+                    }));
+                    entries.len() - 1
+                }
+            };
+            if let ScmTreeEntry::Folder(folder) = &mut entries[folder_index] {
+                insert_scm_change(&mut folder.children, &rel_path, rest, change_index);
+            }
+        }
+    }
+}
+
+/// Case-insensitive ordering for short path components; avoids pulling an ICU
+/// collator into the binary just for SCM tree sorting.
+fn compare_scm_names(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut a_chars = a.chars().map(|c| c.to_ascii_lowercase());
+    let mut b_chars = b.chars().map(|c| c.to_ascii_lowercase());
+    loop {
+        match (a_chars.next(), b_chars.next()) {
+            (Some(x), Some(y)) => {
+                let ord = x.cmp(&y);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+fn sort_scm_tree(entries: &mut Vec<ScmTreeEntry>) {
+    for entry in entries.iter_mut() {
+        if let ScmTreeEntry::Folder(folder) = entry {
+            sort_scm_tree(&mut folder.children);
+        }
+    }
+    entries.sort_by(|a, b| match (a, b) {
+        (ScmTreeEntry::Folder(a), ScmTreeEntry::Folder(b)) => {
+            compare_scm_names(&a.name, &b.name)
+        }
+        (
+            ScmTreeEntry::File { name: a, .. },
+            ScmTreeEntry::File { name: b, .. },
+        ) => compare_scm_names(a, b),
+        (ScmTreeEntry::Folder(_), ScmTreeEntry::File { .. }) => std::cmp::Ordering::Less,
+        (ScmTreeEntry::File { .. }, ScmTreeEntry::Folder(_)) => std::cmp::Ordering::Greater,
+    });
+}
+
+fn compress_scm_tree(entries: &mut Vec<ScmTreeEntry>) {
+    for entry in entries.iter_mut() {
+        if let ScmTreeEntry::Folder(folder) = entry {
+            compress_scm_folder(folder, 0);
+        }
+    }
+}
+
+fn compress_scm_folder(folder: &mut ScmFolder, depth: usize) {
+    for entry in folder.children.iter_mut() {
+        if let ScmTreeEntry::Folder(child) = entry {
+            compress_scm_folder(child, depth + 1);
+        }
+    }
+    // VS Code keeps top-level folders incompressible; deeper single-child
+    // folder chains merge into one `parent/child` row.
+    if depth == 0 {
+        return;
+    }
+    while folder.children.len() == 1
+        && matches!(folder.children.first(), Some(ScmTreeEntry::Folder(_)))
+    {
+        let Some(ScmTreeEntry::Folder(child)) = folder.children.pop() else {
+            break;
+        };
+        folder.name = format!("{}/{}", folder.name, child.name);
+        folder.rel_path = child.rel_path;
+        folder.children = child.children;
+    }
+}
+
+fn build_scm_tree(changes: &[GitChange]) -> Vec<ScmTreeEntry> {
+    let mut entries = Vec::new();
+    for (index, change) in changes.iter().enumerate() {
+        let path = change.path.to_string_lossy();
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let components: Vec<&str> = trimmed.split('/').collect();
+        insert_scm_change(&mut entries, "", &components, index);
+    }
+    sort_scm_tree(&mut entries);
+    compress_scm_tree(&mut entries);
+    entries
+}
+
+fn find_scm_folder<'a>(entries: &'a [ScmTreeEntry], rel_path: &str) -> Option<&'a ScmFolder> {
+    for entry in entries {
+        if let ScmTreeEntry::Folder(folder) = entry {
+            if folder.rel_path == rel_path {
+                return Some(folder);
+            }
+            if let Some(found) = find_scm_folder(&folder.children, rel_path) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn collect_scm_folder_indices(entries: &[ScmTreeEntry], out: &mut Vec<usize>) {
+    for entry in entries {
+        match entry {
+            ScmTreeEntry::Folder(folder) => collect_scm_folder_indices(&folder.children, out),
+            ScmTreeEntry::File { index, .. } => out.push(*index),
+        }
+    }
+}
+
 impl Workbench {
     pub(super) fn ensure_git_status(&mut self, cx: &mut Context<Self>) {
         let root = self.workspace.root.clone();
@@ -193,6 +354,7 @@ impl Workbench {
             self.git_root = root.clone();
             self.git_status = Default::default();
             self.git_branches.clear();
+            self.scm_collapsed_folders.clear();
             self.workspace.git_branch = None;
             // Invalidate any in-flight query or action for the previous
             // workspace even if the new state has no root (e.g. the folder was
@@ -441,10 +603,7 @@ impl Workbench {
         }
     }
 
-    fn scm_provider_context(&self) -> KeyContext {
-        let mut ctx = self.key_context();
-        ctx.sidebar_focus = true;
-        ctx.explorer_focus = false;
+    fn apply_scm_provider_keys(&self, ctx: &mut KeyContext) {
         ctx.extra.insert(
             "scmProvider".to_string(),
             serde_json::json!("git"),
@@ -459,6 +618,17 @@ impl Workbench {
             "scmProviderRootUri".to_string(),
             serde_json::json!(root_uri),
         );
+        ctx.extra.insert(
+            "scmProviderHasRootUri".to_string(),
+            serde_json::json!(self.workspace.root.is_some()),
+        );
+    }
+
+    fn scm_provider_context(&self) -> KeyContext {
+        let mut ctx = self.key_context();
+        ctx.sidebar_focus = true;
+        ctx.explorer_focus = false;
+        self.apply_scm_provider_keys(&mut ctx);
         ctx
     }
 
@@ -488,20 +658,7 @@ impl Workbench {
         ctx.sidebar_focus = true;
         ctx.editor_focus = false;
         ctx.editor_text_focus = false;
-        ctx.extra.insert(
-            "scmProvider".to_string(),
-            serde_json::json!("git"),
-        );
-        let root_uri = self
-            .workspace
-            .root
-            .as_deref()
-            .map(|root| format!("file://{}", root.to_string_lossy()))
-            .unwrap_or_default();
-        ctx.extra.insert(
-            "scmProviderRootUri".to_string(),
-            serde_json::json!(root_uri),
-        );
+        self.apply_scm_provider_keys(&mut ctx);
         ctx.extra.insert(
             "scmResourceGroup".to_string(),
             serde_json::json!(group_id),
@@ -509,6 +666,27 @@ impl Workbench {
         ctx.extra.insert(
             "git.activeResourceHasMergeConflicts".to_string(),
             serde_json::json!(group_id == "merge" || change.status == 'U'),
+        );
+        ctx
+    }
+
+    fn scm_folder_context(&self, group_id: &str, rel_path: &str) -> KeyContext {
+        let mut ctx = match self.workspace.root.as_deref() {
+            Some(root) => self.key_context_for_path(&root.join(rel_path), true),
+            None => self.key_context(),
+        };
+        ctx.explorer_focus = false;
+        ctx.sidebar_focus = true;
+        ctx.editor_focus = false;
+        ctx.editor_text_focus = false;
+        self.apply_scm_provider_keys(&mut ctx);
+        ctx.extra.insert(
+            "scmResourceGroup".to_string(),
+            serde_json::json!(group_id),
+        );
+        ctx.extra.insert(
+            "git.activeResourceHasMergeConflicts".to_string(),
+            serde_json::json!(group_id == "merge"),
         );
         ctx
     }
@@ -629,6 +807,41 @@ impl Workbench {
     ) -> Vec<serde_json::Value> {
         let root = self.workspace.root.clone().unwrap_or_default();
         vec![Self::scm_resource_state(&root, change, group_id)]
+    }
+
+    /// Group changes in the same rendered order used by `render_git_section`.
+    fn scm_group_rendered_changes(&self, group_id: &str) -> Vec<GitChange> {
+        match group_id {
+            "index" => self.git_status.staged.clone(),
+            "merge" => self.git_status.conflicts.clone(),
+            _ => {
+                let mut changes = self.git_status.unstaged.clone();
+                changes.sort_by(|a, b| a.path.cmp(&b.path));
+                changes
+            }
+        }
+    }
+
+    /// VS Code spreads `ResourceTree.collect(folder)` as individual command
+    /// arguments, so every descendant resource state is a separate arg.
+    fn scm_folder_args(&self, group_id: &str, rel_path: &str) -> Vec<serde_json::Value> {
+        let changes = self.scm_group_rendered_changes(group_id);
+        let entries = build_scm_tree(&changes);
+        let Some(folder) = find_scm_folder(&entries, rel_path) else {
+            return Vec::new();
+        };
+        let mut indices = Vec::new();
+        collect_scm_folder_indices(&folder.children, &mut indices);
+        // ResourceTree.children iterates in resource registration order, which
+        // for git matches the provider's path-sorted change list.
+        indices.sort_unstable();
+        indices.dedup();
+        let root = self.workspace.root.clone().unwrap_or_default();
+        indices
+            .into_iter()
+            .filter_map(|index| changes.get(index))
+            .map(|change| Self::scm_resource_state(&root, change, group_id))
+            .collect()
     }
 
     pub(super) fn render_scm_body(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1041,156 +1254,273 @@ impl Workbench {
             },
         ));
         section = section.child(header);
-        for (i, change) in changes.iter().enumerate() {
-            let path = change.path.clone();
-            let status = change.status;
-            let is_untracked = status == '?';
-            let (name, dir) = split_change_path(&path);
-            let row_id = if staged {
-                format!("scm-staged-{i}")
-            } else if is_changes {
-                format!("scm-change-{i}")
-            } else {
-                format!("scm-merge-{i}")
-            };
-            let status_label = if status == '?' { 'U' } else { status };
-            let lang = crate::model::syntax::Language::from_path(&path);
-            let icon = self.file_icon_for(lang, Some(&path), &name);
-            let row_ctx = self.scm_resource_context(group_id, change);
-            let row_args = self.scm_resource_args(group_id, change);
-            let row_inline = self.render_menu_inline_actions(
-                "scm/resourceState/context",
-                &row_ctx,
-                &row_args,
-                &format!("scm-row-action-{group_id}-{i}"),
-                "scm-btn scm-row-action",
-                cx,
-            );
-            let mut row = div()
-                .id(row_id)
-                .class("scm-row")
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.open_git_file(&path);
-                        cx.notify();
-                    }),
-                );
-            let menu_ctx = row_ctx.clone();
-            let menu_args = row_args.clone();
-            row = row.on_context_menu(cx.listener(
-                move |this, e: &ContextMenuEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.open_ext_menu_at(
-                        "scm/resourceState/context",
-                        &menu_ctx,
-                        menu_args.clone(),
-                        e.position.x.0,
-                        e.position.y.0,
-                        cx,
-                    );
-                },
-            ));
-            row = row
-                .child(icon)
-                .child(span().class("scm-name").child(name));
-            if !dir.is_empty() {
-                row = row.child(span().class("scm-dir").child(dir));
-            }
-            row = row.child(div().class("scm-row-spacer"));
-            for el in row_inline {
-                row = row.child(el);
-            }
-            if staged {
-                let p = change.path.clone();
-                let p_orig = change.orig_path.clone();
-                row = row.child(
-                    div()
-                        .id(format!("scm-unstage-{i}"))
-                        .class("scm-btn")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.run_git_action(
-                                    GitAction::Unstage {
-                                        path: p.clone(),
-                                        orig_path: p_orig.clone(),
-                                    },
-                                    cx,
-                                );
-                                cx.notify();
-                            }),
-                        )
-                        .child(icons::icon(icons::REMOVE)),
-                );
-            } else {
-                let p = change.path.clone();
-                let p_discard = change.path.clone();
-                let stage_id = if is_changes {
-                    format!("scm-stage-{i}")
-                } else {
-                    format!("scm-merge-stage-{i}")
-                };
-                let discard_id = if is_changes {
-                    format!("scm-discard-{i}")
-                } else {
-                    format!("scm-merge-discard-{i}")
-                };
-                row = row.child(
-                    div()
-                        .id(stage_id)
-                        .class("scm-btn")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.run_git_action(GitAction::Stage(p.clone()), cx);
-                                cx.notify();
-                            }),
-                        )
-                        .child(icons::icon(icons::ADD)),
-                );
-                row = row.child(
-                    div()
-                        .id(discard_id)
-                        .class("scm-btn")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.overlay = Overlay::Confirm(ConfirmState {
-                                    message: format!(
-                                        "Discard changes in {}? This cannot be undone.",
-                                        p_discard.display()
-                                    ),
-                                    action: ConfirmAction::DiscardFile {
-                                        rel_path: p_discard.clone(),
-                                        untracked: is_untracked,
-                                    },
-                                });
-                                cx.notify();
-                            }),
-                        )
-                        .child(icons::icon(icons::DISCARD)),
-                );
-                // Status letter moves to the far right in VS Code's SCM rows.
-                row = row.child(
-                    span()
-                        .class(format!("scm-status right st-{}", status_label.to_ascii_lowercase()))
-                        .child(status_label.to_string()),
-                );
-            }
-            if staged {
-                row = row.child(
-                    span()
-                        .class(format!("scm-status right st-{}", status_label.to_ascii_lowercase()))
-                        .child(status_label.to_string()),
-                );
-            }
+        let entries = build_scm_tree(changes);
+        let has_folder_inline = self.has_inline_menu_location("scm/resourceFolder/context");
+        let rows = self.render_scm_tree_entries(
+            group_id,
+            changes,
+            &entries,
+            0,
+            has_folder_inline,
+            cx,
+        );
+        for row in rows {
             section = section.child(row);
         }
         section
+    }
+
+    fn render_scm_tree_entries(
+        &mut self,
+        group_id: &str,
+        changes: &[GitChange],
+        entries: &[ScmTreeEntry],
+        depth: usize,
+        folder_inline: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let staged = group_id == "index";
+        let is_changes = group_id == "workingTree";
+        let mut rows = Vec::new();
+        for entry in entries {
+            match entry {
+                ScmTreeEntry::Folder(folder) => {
+                    let rel_path = folder.rel_path.clone();
+                    let display_name = folder.name.clone();
+                    let collapse_key = format!("{group_id}:{rel_path}");
+                    let expanded = !self.scm_collapsed_folders.contains(&collapse_key);
+                    let icon_name = display_name
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(display_name.as_str());
+                    let folder_icon = self.folder_icon_for(icon_name, expanded);
+                    let mut row = div()
+                        .id(format!("scm-folder-{group_id}-{rel_path}"))
+                        .class("scm-row scm-folder-row");
+                    if depth > 0 {
+                        row = row.pl(px(12.0 + depth as f32 * 12.0));
+                    }
+                    let toggle_key = collapse_key.clone();
+                    row = row.on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.scm_collapsed_folders.remove(&toggle_key) {
+                            this.scm_collapsed_folders.insert(toggle_key.clone());
+                        }
+                        cx.notify();
+                    }));
+                    let menu_group = group_id.to_string();
+                    let menu_path = rel_path.clone();
+                    row = row.on_context_menu(cx.listener(
+                        move |this, e: &ContextMenuEvent, _, cx| {
+                            cx.stop_propagation();
+                            let ctx = this.scm_folder_context(&menu_group, &menu_path);
+                            let args = this.scm_folder_args(&menu_group, &menu_path);
+                            this.open_ext_menu_at(
+                                "scm/resourceFolder/context",
+                                &ctx,
+                                args,
+                                e.position.x.0,
+                                e.position.y.0,
+                                cx,
+                            );
+                        },
+                    ));
+                    let chev = if expanded {
+                        icons::CHEVRON_DOWN
+                    } else {
+                        icons::CHEVRON_RIGHT
+                    };
+                    row = row
+                        .child(div().class("scm-chevron").child(icons::icon(chev)))
+                        .child(folder_icon)
+                        .child(span().class("scm-name").child(display_name))
+                        .child(div().class("scm-row-spacer"));
+                    if folder_inline {
+                        let ctx = self.scm_folder_context(group_id, &rel_path);
+                        let args = self.scm_folder_args(group_id, &rel_path);
+                        let inline = self.render_menu_inline_actions(
+                            "scm/resourceFolder/context",
+                            &ctx,
+                            &args,
+                            &format!("scm-folder-action-{group_id}-{rel_path}"),
+                            "scm-btn scm-row-action",
+                            cx,
+                        );
+                        for el in inline {
+                            row = row.child(el);
+                        }
+                    }
+                    rows.push(row.into_any_element());
+                    if expanded {
+                        rows.extend(self.render_scm_tree_entries(
+                            group_id,
+                            changes,
+                            &folder.children,
+                            depth + 1,
+                            folder_inline,
+                            cx,
+                        ));
+                    }
+                }
+                ScmTreeEntry::File { index, .. } => {
+                    let i = *index;
+                    let Some(change) = changes.get(i) else {
+                        continue;
+                    };
+                    let path = change.path.clone();
+                    let (name, _) = split_change_path(&path);
+                    let status = change.status;
+                    let is_untracked = status == '?';
+                    let row_id = if staged {
+                        format!("scm-staged-{i}")
+                    } else if is_changes {
+                        format!("scm-change-{i}")
+                    } else {
+                        format!("scm-merge-{i}")
+                    };
+                    let status_label = if status == '?' { 'U' } else { status };
+                    let lang = crate::model::syntax::Language::from_path(&path);
+                    let icon = self.file_icon_for(lang, Some(&path), &name);
+                    let row_ctx = self.scm_resource_context(group_id, change);
+                    let row_args = self.scm_resource_args(group_id, change);
+                    let row_inline = self.render_menu_inline_actions(
+                        "scm/resourceState/context",
+                        &row_ctx,
+                        &row_args,
+                        &format!("scm-row-action-{group_id}-{i}"),
+                        "scm-btn scm-row-action",
+                        cx,
+                    );
+                    let mut row = div().id(row_id).class("scm-row");
+                    if depth > 0 {
+                        row = row.pl(px(12.0 + depth as f32 * 12.0));
+                    }
+                    row = row.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_git_file(&path);
+                            cx.notify();
+                        }),
+                    );
+                    let menu_ctx = row_ctx.clone();
+                    let menu_args = row_args.clone();
+                    row = row.on_context_menu(cx.listener(
+                        move |this, e: &ContextMenuEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_ext_menu_at(
+                                "scm/resourceState/context",
+                                &menu_ctx,
+                                menu_args.clone(),
+                                e.position.x.0,
+                                e.position.y.0,
+                                cx,
+                            );
+                        },
+                    ));
+                    row = row
+                        .child(icon)
+                        .child(span().class("scm-name").child(name))
+                        .child(div().class("scm-row-spacer"));
+                    for el in row_inline {
+                        row = row.child(el);
+                    }
+                    if staged {
+                        let p = change.path.clone();
+                        let p_orig = change.orig_path.clone();
+                        row = row.child(
+                            div()
+                                .id(format!("scm-unstage-{i}"))
+                                .class("scm-btn")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.run_git_action(
+                                            GitAction::Unstage {
+                                                path: p.clone(),
+                                                orig_path: p_orig.clone(),
+                                            },
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icons::icon(icons::REMOVE)),
+                        );
+                    } else {
+                        let p = change.path.clone();
+                        let p_discard = change.path.clone();
+                        let stage_id = if is_changes {
+                            format!("scm-stage-{i}")
+                        } else {
+                            format!("scm-merge-stage-{i}")
+                        };
+                        let discard_id = if is_changes {
+                            format!("scm-discard-{i}")
+                        } else {
+                            format!("scm-merge-discard-{i}")
+                        };
+                        row = row.child(
+                            div()
+                                .id(stage_id)
+                                .class("scm-btn")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.run_git_action(GitAction::Stage(p.clone()), cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icons::icon(icons::ADD)),
+                        );
+                        row = row.child(
+                            div()
+                                .id(discard_id)
+                                .class("scm-btn")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.overlay = Overlay::Confirm(ConfirmState {
+                                            message: format!(
+                                                "Discard changes in {}? This cannot be undone.",
+                                                p_discard.display()
+                                            ),
+                                            action: ConfirmAction::DiscardFile {
+                                                rel_path: p_discard.clone(),
+                                                untracked: is_untracked,
+                                            },
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icons::icon(icons::DISCARD)),
+                        );
+                        // Status letter moves to the far right in VS Code's SCM rows.
+                        row = row.child(
+                            span()
+                                .class(format!(
+                                    "scm-status right st-{}",
+                                    status_label.to_ascii_lowercase()
+                                ))
+                                .child(status_label.to_string()),
+                        );
+                    }
+                    if staged {
+                        row = row.child(
+                            span()
+                                .class(format!(
+                                    "scm-status right st-{}",
+                                    status_label.to_ascii_lowercase()
+                                ))
+                                .child(status_label.to_string()),
+                        );
+                    }
+                    rows.push(row.into_any_element());
+                }
+            }
+        }
+        rows
     }
 
     /// Open Source Control from the status bar click.
@@ -1205,8 +1535,84 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::split_change_path;
-    use std::path::Path;
+    use super::{
+        build_scm_tree, collect_scm_folder_indices, find_scm_folder, split_change_path,
+        ScmTreeEntry,
+    };
+    use crate::model::git::GitChange;
+    use std::path::{Path, PathBuf};
+
+    fn change(path: &str, status: char) -> GitChange {
+        GitChange {
+            path: PathBuf::from(path),
+            orig_path: None,
+            status,
+        }
+    }
+
+    #[test]
+    fn builds_scm_folder_tree_with_folder_first_sorting_and_compression() {
+        let changes = vec![
+            change("work.txt", 'M'),
+            change("zdir/a.txt", 'M'),
+            change("zdir/sub/deep/c.txt", 'M'),
+        ];
+        let entries = build_scm_tree(&changes);
+        assert_eq!(entries.len(), 2);
+        let ScmTreeEntry::Folder(zdir) = &entries[0] else {
+            panic!("folders must sort before files");
+        };
+        assert_eq!(zdir.name, "zdir");
+        assert_eq!(zdir.rel_path, "zdir");
+        let ScmTreeEntry::File { index, .. } = &entries[1] else {
+            panic!("expected root file after folder");
+        };
+        assert_eq!(*index, 0);
+
+        // A single-child folder chain below the top level compresses into one
+        // `sub/deep` row while keeping the deepest relative path for lookups.
+        assert_eq!(zdir.children.len(), 2);
+        let ScmTreeEntry::Folder(compressed) = &zdir.children[0] else {
+            panic!("expected compressed folder before file");
+        };
+        assert_eq!(compressed.name, "sub/deep");
+        assert_eq!(compressed.rel_path, "zdir/sub/deep");
+        let ScmTreeEntry::File { index, .. } = &compressed.children[0] else {
+            panic!("expected compressed leaf file");
+        };
+        assert_eq!(*index, 2);
+        let ScmTreeEntry::File { index, .. } = &zdir.children[1] else {
+            panic!("expected zdir/a.txt after folder");
+        };
+        assert_eq!(*index, 1);
+
+        let folder = find_scm_folder(&entries, "zdir/sub/deep").expect("compressed lookup");
+        let mut indices = Vec::new();
+        collect_scm_folder_indices(&folder.children, &mut indices);
+        assert_eq!(indices, vec![2]);
+
+        let folder = find_scm_folder(&entries, "zdir").expect("top folder lookup");
+        let mut indices = Vec::new();
+        collect_scm_folder_indices(&folder.children, &mut indices);
+        indices.sort_unstable();
+        assert_eq!(indices, vec![1, 2]);
+    }
+
+    #[test]
+    fn top_level_scm_folders_stay_incompressible() {
+        let changes = vec![change("top/only/file.txt", 'M')];
+        let entries = build_scm_tree(&changes);
+        let ScmTreeEntry::Folder(top) = &entries[0] else {
+            panic!("expected top-level folder");
+        };
+        assert_eq!(top.name, "top");
+        assert_eq!(top.rel_path, "top");
+        let ScmTreeEntry::Folder(only) = &top.children[0] else {
+            panic!("expected child folder");
+        };
+        assert_eq!(only.name, "only");
+        assert_eq!(only.rel_path, "top/only");
+    }
 
     #[test]
     fn splits_status_paths_including_untracked_directories() {
