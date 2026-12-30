@@ -2208,6 +2208,33 @@ mod tests {
     }
 
     #[test]
+    fn folding_commands_have_vscode_bindings() {
+        let km = Keymap::with_defaults();
+        let ctx = ctx_editor();
+        let cases = [
+            ("ctrl+shift+[", "editor.fold"),
+            ("ctrl+shift+]", "editor.unfold"),
+            ("ctrl+k ctrl+[", "editor.fold_recursively"),
+            ("ctrl+k ctrl+]", "editor.unfold_recursively"),
+            ("ctrl+k ctrl+shift+l", "editor.toggle_fold_recursively"),
+            ("ctrl+k ctrl+0", "editor.fold_all"),
+            ("ctrl+k ctrl+j", "editor.unfold_all"),
+            ("ctrl+k ctrl+-", "editor.fold_all_except"),
+            ("ctrl+k ctrl+=", "editor.unfold_all_except"),
+            ("ctrl+k ctrl+1", "editor.fold_level_1"),
+            ("ctrl+k ctrl+7", "editor.fold_level_7"),
+        ];
+        for (chord, command) in cases {
+            let seq = parse_sequence(chord).unwrap();
+            assert_eq!(
+                km.lookup(&seq, &ctx),
+                Lookup::Exact(command.into()),
+                "binding {chord} -> {command}"
+            );
+        }
+    }
+
+    #[test]
     fn debug_and_task_context_keys_evaluate_when_clauses() {
         let inactive = KeyContext::default();
         assert!(!inactive.eval("inDebugMode"));

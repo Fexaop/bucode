@@ -11478,6 +11478,131 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
 }
 
 #[test]
+fn folding_commands_fold_unfold_levels_recursive_and_all_except() {
+    let dir = temp_dir("fold-cmds");
+    let file = dir.join("main.rs");
+    std::fs::write(
+        &file,
+        "fn a() {\n    if x {\n        let y = 1;\n    }\n}\nfn b() {\n    if z {\n        let w = 2;\n    }\n}\nlet tail = 3;\n",
+    )
+    .unwrap();
+    let cfg = temp_config("fold-cmds");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let set_cursor = |cx: &mut App, line: usize| {
+            h.update(cx, |wb, _, _| {
+                wb.active_doc_mut()
+                    .unwrap()
+                    .doc
+                    .set_cursor(Position::new(line, 0), false);
+                wb.status_message = None;
+            });
+        };
+        let run = |cx: &mut App, command: &str| {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command(command, window, cx);
+            });
+        };
+        let folds = |cx: &App| -> Vec<usize> {
+            let mut v: Vec<usize> = wb(&h, cx).docs[0].folds.iter().copied().collect();
+            v.sort();
+            v
+        };
+
+        // Fold Level 1 with the cursor outside every range folds both top-level
+        // functions but not nested blocks; Level 2 folds only nested blocks.
+        set_cursor(cx, 10);
+        run(cx, "editor.foldLevel1");
+        cx.draw(w);
+        assert_eq!(folds(cx), vec![0, 5]);
+        assert_eq!(wb(&h, cx).active_row_count(), 4);
+        run(cx, "editor.unfoldAll");
+        cx.draw(w);
+        assert!(folds(cx).is_empty());
+        assert_eq!(wb(&h, cx).active_row_count(), 12);
+
+        set_cursor(cx, 10);
+        run(cx, "editor.foldLevel2");
+        cx.draw(w);
+        assert_eq!(folds(cx), vec![1, 6]);
+        run(cx, "editor.unfoldAll");
+        cx.draw(w);
+
+        // Fold/Unfold at cursor: fold walks from the innermost collapsed range
+        // to its expanded parent; unfold only expands the innermost range.
+        set_cursor(cx, 1);
+        run(cx, "editor.fold");
+        cx.draw(w);
+        assert_eq!(folds(cx), vec![1]);
+        run(cx, "editor.fold");
+        cx.draw(w);
+        assert_eq!(folds(cx), vec![0, 1]);
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.cursor().line,
+            0,
+            "cursor adjusted out of hidden lines"
+        );
+        run(cx, "editor.unfold");
+        cx.draw(w);
+        assert_eq!(folds(cx), vec![1]);
+        set_cursor(cx, 1);
+        run(cx, "editor.unfold");
+        cx.draw(w);
+        assert!(folds(cx).is_empty());
+
+        // Recursive fold/unfold collapses/expands the range and its nested
+        // ranges; toggle recursive flips the whole subtree.
+        set_cursor(cx, 0);
+        run(cx, "editor.foldRecursively");
+        cx.draw(w);
+        assert_eq!(folds(cx), vec![0, 1]);
+        run(cx, "editor.unfoldAll");
+        cx.draw(w);
+        set_cursor(cx, 0);
+        run(cx, "editor.toggle_fold_recursively");
+        cx.draw(w);
+        assert_eq!(folds(cx), vec![0, 1]);
+        run(cx, "editor.toggle_fold_recursively");
+        cx.draw(w);
+        assert!(folds(cx).is_empty());
+
+        run(cx, "editor.fold_all");
+        cx.draw(w);
+        assert_eq!(folds(cx), vec![0, 1, 5, 6]);
+        set_cursor(cx, 0);
+        run(cx, "editor.unfoldRecursively");
+        cx.draw(w);
+        assert_eq!(folds(cx), vec![5, 6]);
+        run(cx, "editor.unfold_all");
+        cx.draw(w);
+
+        // Fold All Except Selected keeps the cursor's range and its ancestors
+        // or descendants expanded, folding everything else.
+        set_cursor(cx, 6);
+        run(cx, "editor.foldAllExcept");
+        cx.draw(w);
+        assert_eq!(folds(cx), vec![0, 1]);
+        run(cx, "editor.fold_all");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.cursor().line,
+            5,
+            "fold all moved the cursor out of the hidden block"
+        );
+        run(cx, "editor.unfoldAllExcept");
+        cx.draw(w);
+        assert_eq!(folds(cx), vec![5, 6]);
+        run(cx, "editor.unfold_all");
+        cx.draw(w);
+        assert!(folds(cx).is_empty());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn multi_cursor_add_edit_backspace_return_and_escape() {
     let dir = temp_dir("multicursor");
     let file = dir.join("m.txt");

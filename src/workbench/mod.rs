@@ -962,6 +962,45 @@ pub(super) fn merge_fold_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, 
     merged
 }
 
+/// One fold range with its 1-based nesting depth.
+#[derive(Clone, Copy, Debug)]
+struct FoldRegion {
+    start: usize,
+    end: usize,
+    level: usize,
+}
+
+/// Annotate sorted fold ranges with nesting levels. Ranges are expected to be
+/// nested or disjoint; crossing provider ranges are treated as siblings.
+fn fold_regions(ranges: &[(usize, usize)]) -> Vec<FoldRegion> {
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut stack: Vec<usize> = Vec::new();
+    for &(start, end) in ranges {
+        if end <= start {
+            continue;
+        }
+        while stack.last().is_some_and(|&top_end| top_end < end) {
+            stack.pop();
+        }
+        out.push(FoldRegion {
+            start,
+            end,
+            level: stack.len() + 1,
+        });
+        stack.push(end);
+    }
+    out
+}
+
+/// Innermost fold range containing `line` (including its start/end lines).
+fn innermost_fold_at(regions: &[FoldRegion], line: usize) -> Option<FoldRegion> {
+    regions
+        .iter()
+        .rev()
+        .find(|r| r.start <= line && line <= r.end)
+        .copied()
+}
+
 fn has_fold_syntax(text: &str) -> bool {
     text.bytes().any(|b| {
         matches!(
@@ -7196,8 +7235,22 @@ impl Workbench {
                 self.lsp_show_type_hierarchy(HierarchyDirection::Subtypes, cx)
             }
             "editor.toggle_fold" => self.toggle_fold_at_cursor(),
+            "editor.fold" => self.fold_at_cursor(),
+            "editor.unfold" => self.unfold_at_cursor(),
+            "editor.fold_recursively" => self.fold_recursively_at_cursor(),
+            "editor.unfold_recursively" => self.unfold_recursively_at_cursor(),
+            "editor.toggle_fold_recursively" => self.toggle_fold_recursively_at_cursor(),
             "editor.fold_all" => self.fold_all(),
             "editor.unfold_all" => self.unfold_all(),
+            "editor.fold_all_except" => self.fold_all_except_cursor(),
+            "editor.unfold_all_except" => self.unfold_all_except_cursor(),
+            "editor.fold_level_1" => self.fold_level(1),
+            "editor.fold_level_2" => self.fold_level(2),
+            "editor.fold_level_3" => self.fold_level(3),
+            "editor.fold_level_4" => self.fold_level(4),
+            "editor.fold_level_5" => self.fold_level(5),
+            "editor.fold_level_6" => self.fold_level(6),
+            "editor.fold_level_7" => self.fold_level(7),
             "expandLineSelection" => self.expand_line_selection(),
             "editor.expand_selection_range" => self.expand_selection_range(cx),
             "editor.shrink_selection_range" => self.shrink_selection_range(cx),
@@ -7979,25 +8032,116 @@ impl Workbench {
             .unwrap_or(false)
     }
 
-    /// Fold or unfold the range starting on `line` (if any).
-    pub fn toggle_fold_at(&mut self, line: usize) {
+    /// Refresh the active document's fold ranges and annotate nesting levels.
+    fn active_fold_regions(&mut self) -> Option<(usize, Vec<FoldRegion>)> {
         self.refresh_active_wrap();
-        let Some(idx) = self.active else { return };
-        let has_range = self.docs[idx]
-            .fold_ranges
-            .binary_search_by_key(&line, |r| r.0)
-            .is_ok_and(|i| self.docs[idx].fold_ranges[i].1 > line);
-        if !has_range {
-            self.status_message = Some("No foldable range on this line".into());
+        let idx = self.active?;
+        let regions = fold_regions(&self.docs[idx].fold_ranges);
+        Some((idx, regions))
+    }
+
+    /// Start lines of the active editor's primary and extra selections/cursors.
+    fn fold_selection_lines(&self) -> Vec<usize> {
+        let Some(open) = self.active_doc() else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        let primary = open
+            .doc
+            .selected_range()
+            .map(|(start, _)| start.line)
+            .unwrap_or_else(|| open.doc.cursor().line);
+        lines.push(primary);
+        for selection in &open.extra_selections {
+            let line = selection.normalized().0.line;
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+        for pos in &open.extra_cursors {
+            if !lines.contains(&pos.line) {
+                lines.push(pos.line);
+            }
+        }
+        lines
+    }
+
+    /// Move cursors/selections out of newly hidden lines to the end of the
+    /// folded range's start line, matching VS Code's hidden-range adjustment.
+    fn adjust_cursor_out_of_folds(&mut self, idx: usize) {
+        let Some(open) = self.docs.get_mut(idx) else { return };
+        if open.folds.is_empty() {
             return;
         }
-        if !self.docs[idx].folds.remove(&line) {
-            self.docs[idx].folds.insert(line);
+        let OpenDoc {
+            doc,
+            folds,
+            fold_ranges,
+            extra_cursors,
+            extra_selections,
+            ..
+        } = open;
+        let hidden_target = |line: usize| -> Option<Position> {
+            let mut current = line;
+            for _ in 0..=fold_ranges.len() {
+                let mut next: Option<usize> = None;
+                for &(s, e) in fold_ranges.iter() {
+                    if e > s && folds.contains(&s) && s < current && current <= e {
+                        next = Some(match next {
+                            Some(prev) => prev.min(s),
+                            None => s,
+                        });
+                    }
+                }
+                match next {
+                    Some(s) if s != current => current = s,
+                    _ => break,
+                }
+            }
+            (current != line).then(|| Position::new(current, doc.line_len(current)))
+        };
+        let selection = doc.selection;
+        let new_anchor = hidden_target(selection.anchor.line).unwrap_or(selection.anchor);
+        let new_cursor = hidden_target(selection.cursor.line).unwrap_or(selection.cursor);
+        let new_extras: Vec<Position> = extra_cursors
+            .iter()
+            .map(|p| hidden_target(p.line).unwrap_or(*p))
+            .collect();
+        let new_extra_selections: Vec<Selection> = extra_selections
+            .iter()
+            .map(|s| {
+                Selection::between(
+                    hidden_target(s.anchor.line).unwrap_or(s.anchor),
+                    hidden_target(s.cursor.line).unwrap_or(s.cursor),
+                )
+            })
+            .collect();
+        if new_anchor != selection.anchor || new_cursor != selection.cursor {
+            doc.set_selection(new_anchor, new_cursor);
         }
+        *extra_cursors = new_extras;
+        *extra_selections = new_extra_selections;
+    }
+
+    fn finish_fold_change(&mut self, idx: usize) {
+        self.adjust_cursor_out_of_folds(idx);
         self.docs[idx].wrap_key = None;
         self.refresh_active_wrap();
         self.ensure_cursor_visible();
         self.clamp_scroll();
+    }
+
+    /// Fold or unfold the innermost fold range containing `line` (if any).
+    pub fn toggle_fold_at(&mut self, line: usize) {
+        let Some((idx, regions)) = self.active_fold_regions() else { return };
+        let Some(region) = innermost_fold_at(&regions, line) else {
+            self.status_message = Some("No foldable range on this line".into());
+            return;
+        };
+        if !self.docs[idx].folds.remove(&region.start) {
+            self.docs[idx].folds.insert(region.start);
+        }
+        self.finish_fold_change(idx);
     }
 
     /// Jump the active editor cursor to the matching bracket.
@@ -8021,11 +8165,200 @@ impl Workbench {
     }
 
     pub fn toggle_fold_at_cursor(&mut self) {
-        let line = self
-            .active_doc()
-            .map(|o| o.doc.cursor().line)
-            .unwrap_or(0);
-        self.toggle_fold_at(line);
+        let lines = self.fold_selection_lines();
+        let Some((idx, regions)) = self.active_fold_regions() else { return };
+        let mut starts = Vec::new();
+        for &line in &lines {
+            if let Some(region) = innermost_fold_at(&regions, line) {
+                if !starts.contains(&region.start) {
+                    starts.push(region.start);
+                }
+            }
+        }
+        if starts.is_empty() {
+            self.status_message = Some("No foldable range on this line".into());
+            return;
+        }
+        for start in starts {
+            if !self.docs[idx].folds.remove(&start) {
+                self.docs[idx].folds.insert(start);
+            }
+        }
+        self.finish_fold_change(idx);
+    }
+
+    /// Fold the innermost range at each cursor, or its nearest expanded parent
+    /// when that range is already collapsed.
+    pub fn fold_at_cursor(&mut self) {
+        let lines = self.fold_selection_lines();
+        let Some((idx, regions)) = self.active_fold_regions() else { return };
+        let mut changed = false;
+        for &line in &lines {
+            let target = regions.iter().rev().find(|r| {
+                r.start <= line && line <= r.end && !self.docs[idx].folds.contains(&r.start)
+            });
+            if let Some(region) = target {
+                changed |= self.docs[idx].folds.insert(region.start);
+            }
+        }
+        if changed {
+            self.finish_fold_change(idx);
+        }
+    }
+
+    /// Unfold the innermost range at each cursor if it is collapsed.
+    pub fn unfold_at_cursor(&mut self) {
+        let lines = self.fold_selection_lines();
+        let Some((idx, regions)) = self.active_fold_regions() else { return };
+        let mut changed = false;
+        for &line in &lines {
+            if let Some(region) = innermost_fold_at(&regions, line) {
+                changed |= self.docs[idx].folds.remove(&region.start);
+            }
+        }
+        if changed {
+            self.finish_fold_change(idx);
+        }
+    }
+
+    /// Collapse (or expand) the range at each cursor and all nested ranges.
+    fn set_collapse_recursively(&mut self, lines: &[usize], collapse: bool) {
+        let Some((idx, regions)) = self.active_fold_regions() else { return };
+        let mut targets = Vec::new();
+        for &line in lines {
+            let Some(region) = innermost_fold_at(&regions, line) else {
+                continue;
+            };
+            for r in &regions {
+                if region.start <= r.start && r.end <= region.end && !targets.contains(&r.start) {
+                    targets.push(r.start);
+                }
+            }
+        }
+        let mut changed = false;
+        for start in targets {
+            if collapse {
+                changed |= self.docs[idx].folds.insert(start);
+            } else {
+                changed |= self.docs[idx].folds.remove(&start);
+            }
+        }
+        if changed {
+            self.finish_fold_change(idx);
+        }
+    }
+
+    pub fn fold_recursively_at_cursor(&mut self) {
+        let lines = self.fold_selection_lines();
+        self.set_collapse_recursively(&lines, true);
+    }
+
+    pub fn unfold_recursively_at_cursor(&mut self) {
+        let lines = self.fold_selection_lines();
+        self.set_collapse_recursively(&lines, false);
+    }
+
+    /// Toggle the range at each cursor and set its whole subtree to the new
+    /// state, matching VS Code's Toggle Fold Recursively.
+    pub fn toggle_fold_recursively_at_cursor(&mut self) {
+        let lines = self.fold_selection_lines();
+        let Some((idx, regions)) = self.active_fold_regions() else { return };
+        let mut targets: Vec<(usize, bool)> = Vec::new();
+        for &line in &lines {
+            let Some(region) = innermost_fold_at(&regions, line) else {
+                continue;
+            };
+            let collapse = !self.docs[idx].folds.contains(&region.start);
+            for r in &regions {
+                if region.start <= r.start && r.end <= region.end {
+                    if let Some((_, desired)) = targets.iter_mut().find(|(start, _)| *start == r.start) {
+                        *desired = collapse;
+                    } else {
+                        targets.push((r.start, collapse));
+                    }
+                }
+            }
+        }
+        let mut changed = false;
+        for (start, collapse) in targets {
+            if collapse {
+                changed |= self.docs[idx].folds.insert(start);
+            } else {
+                changed |= self.docs[idx].folds.remove(&start);
+            }
+        }
+        if changed {
+            self.finish_fold_change(idx);
+        }
+    }
+
+    /// Collapse or expand every range not nested with the cursor's range.
+    fn set_collapse_for_rest(&mut self, lines: &[usize], collapse: bool) {
+        let Some((idx, regions)) = self.active_fold_regions() else { return };
+        let mut blocked = Vec::new();
+        for &line in lines {
+            if let Some(region) = innermost_fold_at(&regions, line) {
+                if !blocked.iter().any(|b: &FoldRegion| b.start == region.start) {
+                    blocked.push(region);
+                }
+            }
+        }
+        let mut targets = Vec::new();
+        for r in &regions {
+            let related = blocked.iter().any(|b| {
+                (b.start <= r.start && r.end <= b.end) || (r.start <= b.start && b.end <= r.end)
+            });
+            if !related {
+                targets.push(r.start);
+            }
+        }
+        let mut changed = false;
+        for start in targets {
+            if collapse {
+                changed |= self.docs[idx].folds.insert(start);
+            } else {
+                changed |= self.docs[idx].folds.remove(&start);
+            }
+        }
+        if changed {
+            self.finish_fold_change(idx);
+        }
+    }
+
+    pub fn fold_all_except_cursor(&mut self) {
+        let lines = self.fold_selection_lines();
+        self.set_collapse_for_rest(&lines, true);
+    }
+
+    pub fn unfold_all_except_cursor(&mut self) {
+        let lines = self.fold_selection_lines();
+        self.set_collapse_for_rest(&lines, false);
+    }
+
+    /// Fold all ranges at nesting depth `level`, skipping ranges that contain
+    /// a cursor/selection line.
+    pub fn fold_level(&mut self, level: usize) {
+        if !(1..=7).contains(&level) {
+            return;
+        }
+        let lines = self.fold_selection_lines();
+        let Some((idx, regions)) = self.active_fold_regions() else { return };
+        let mut targets = Vec::new();
+        for r in &regions {
+            if r.level == level
+                && !self.docs[idx].folds.contains(&r.start)
+                && !lines.iter().any(|&line| r.start <= line && line <= r.end)
+            {
+                targets.push(r.start);
+            }
+        }
+        let mut changed = false;
+        for start in targets {
+            changed |= self.docs[idx].folds.insert(start);
+        }
+        if changed {
+            self.finish_fold_change(idx);
+        }
     }
 
     pub fn fold_all(&mut self) {
@@ -8043,10 +8376,7 @@ impl Workbench {
             }
         }
         let added = self.docs[idx].folds.len().saturating_sub(before);
-        self.docs[idx].wrap_key = None;
-        self.refresh_active_wrap();
-        self.ensure_cursor_visible();
-        self.clamp_scroll();
+        self.finish_fold_change(idx);
         self.status_message = Some(format!("Folded {added} region(s)"));
     }
 
@@ -8055,9 +8385,7 @@ impl Workbench {
         let Some(idx) = self.active else { return };
         let removed = self.docs[idx].folds.len();
         self.docs[idx].folds.clear();
-        self.docs[idx].wrap_key = None;
-        self.refresh_active_wrap();
-        self.clamp_scroll();
+        self.finish_fold_change(idx);
         self.status_message = Some(format!("Unfolded {removed} region(s)"));
     }
 

@@ -454,6 +454,36 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+K Ctrl+L"),
     },
     Command {
+        id: "editor.fold",
+        title: "Fold",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Shift+["),
+    },
+    Command {
+        id: "editor.unfold",
+        title: "Unfold",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Shift+]"),
+    },
+    Command {
+        id: "editor.fold_recursively",
+        title: "Fold Recursively",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+["),
+    },
+    Command {
+        id: "editor.unfold_recursively",
+        title: "Unfold Recursively",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+]"),
+    },
+    Command {
+        id: "editor.toggle_fold_recursively",
+        title: "Toggle Fold Recursively",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+Shift+L"),
+    },
+    Command {
         id: "editor.fold_all",
         title: "Fold All",
         group: CommandGroup::View,
@@ -464,6 +494,60 @@ pub const COMMANDS: &[Command] = &[
         title: "Unfold All",
         group: CommandGroup::View,
         keybinding: Some("Ctrl+K Ctrl+J"),
+    },
+    Command {
+        id: "editor.fold_all_except",
+        title: "Fold All Except Selected",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+-"),
+    },
+    Command {
+        id: "editor.unfold_all_except",
+        title: "Unfold All Except Selected",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+="),
+    },
+    Command {
+        id: "editor.fold_level_1",
+        title: "Fold Level 1",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+1"),
+    },
+    Command {
+        id: "editor.fold_level_2",
+        title: "Fold Level 2",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+2"),
+    },
+    Command {
+        id: "editor.fold_level_3",
+        title: "Fold Level 3",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+3"),
+    },
+    Command {
+        id: "editor.fold_level_4",
+        title: "Fold Level 4",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+4"),
+    },
+    Command {
+        id: "editor.fold_level_5",
+        title: "Fold Level 5",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+5"),
+    },
+    Command {
+        id: "editor.fold_level_6",
+        title: "Fold Level 6",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+6"),
+    },
+    Command {
+        id: "editor.fold_level_7",
+        title: "Fold Level 7",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+7"),
     },
     Command {
         id: "editor.action.insertCursorAbove",
@@ -1428,9 +1512,20 @@ pub fn canonical_command_id(id: &str) -> &str {
         "editor.action.jumpToBracket" => "editor.action.jumpToBracket",
         "editor.action.selectToBracket" => "editor.action.selectToBracket",
         "editor.toggleFold" => "editor.toggle_fold",
-        "editor.fold" => "editor.toggle_fold",
+        "editor.foldRecursively" => "editor.fold_recursively",
+        "editor.unfoldRecursively" => "editor.unfold_recursively",
+        "editor.toggleFoldRecursively" => "editor.toggle_fold_recursively",
         "editor.foldAll" => "editor.fold_all",
         "editor.unfoldAll" => "editor.unfold_all",
+        "editor.foldAllExcept" => "editor.fold_all_except",
+        "editor.unfoldAllExcept" => "editor.unfold_all_except",
+        "editor.foldLevel1" => "editor.fold_level_1",
+        "editor.foldLevel2" => "editor.fold_level_2",
+        "editor.foldLevel3" => "editor.fold_level_3",
+        "editor.foldLevel4" => "editor.fold_level_4",
+        "editor.foldLevel5" => "editor.fold_level_5",
+        "editor.foldLevel6" => "editor.fold_level_6",
+        "editor.foldLevel7" => "editor.fold_level_7",
 
         // Find and replace
         "actions.find" => "edit.find",
@@ -1558,6 +1653,8 @@ mod tests {
             ("editor.action.addCommentLine", "editor.action.addCommentLine"),
             ("deleteAllLeft", "edit.delete_all_left"),
             ("editor.toggleFold", "editor.toggle_fold"),
+            ("editor.foldRecursively", "editor.fold_recursively"),
+            ("editor.foldLevel7", "editor.fold_level_7"),
         ];
         for (alias, expected) in aliases {
             assert_eq!(canonical_command_id(alias), expected, "alias {alias}");
