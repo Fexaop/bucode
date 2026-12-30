@@ -1476,6 +1476,10 @@ WebviewReveal { panel_id: String },
     WebviewViewPostMessage { view_id: String, message: Value },
     /// `webviewView.show(...)` asked to reveal a sidebar webview view.
     WebviewViewShow { view_id: String },
+    /// `<viewId>.focus` asked to reveal and focus a contributed view.
+    FocusView { view_id: String, preserve_focus: bool },
+    /// `workbench.view.*` asked to reveal a view container.
+    FocusViewContainer { container_id: String, preserve_focus: bool },
     /// Effective runtime language configuration registered by an extension
     /// through `vscode.languages.setLanguageConfiguration`. `configuration`
     /// is `None` when the last registration for the language was disposed.
@@ -3600,6 +3604,24 @@ struct RawWebviewViewEvent {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawFocusView {
+    #[serde(default)]
+    view_id: String,
+    #[serde(default)]
+    preserve_focus: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawFocusViewContainer {
+    #[serde(default)]
+    container_id: String,
+    #[serde(default)]
+    preserve_focus: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawLanguageConfiguration {
     #[serde(default)]
     language_id: String,
@@ -4197,6 +4219,22 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 .map_err(|e| format!("bad webviewViewShow event: {e}"))?;
             ExtHostEvent::WebviewViewShow {
                 view_id: raw.view_id,
+            }
+        }
+        "focusView" => {
+            let raw: RawFocusView = serde_json::from_value(value)
+                .map_err(|e| format!("bad focusView event: {e}"))?;
+            ExtHostEvent::FocusView {
+                view_id: raw.view_id,
+                preserve_focus: raw.preserve_focus,
+            }
+        }
+        "focusViewContainer" => {
+            let raw: RawFocusViewContainer = serde_json::from_value(value)
+                .map_err(|e| format!("bad focusViewContainer event: {e}"))?;
+            ExtHostEvent::FocusViewContainer {
+                container_id: raw.container_id,
+                preserve_focus: raw.preserve_focus,
             }
         }
         "contextKey" => {

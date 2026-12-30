@@ -2792,6 +2792,127 @@ impl Workbench {
         self.normalize_extension_sidebar_selection();
     }
 
+    /// Reveal the container that owns `view_id` and optionally move keyboard
+    /// focus there (synthetic `<viewId>.focus` and `webviewView.show()`).
+    pub(super) fn focus_extension_view(
+        &mut self,
+        view_id: &str,
+        preserve_focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(container) = self
+            .ext_views
+            .iter()
+            .find(|view| view.id == view_id)
+            .map(|view| view.container.clone())
+        else {
+            return;
+        };
+        self.focus_extension_container(&container, preserve_focus, cx);
+    }
+
+    /// Reveal a contributed or built-in view container in whichever workbench
+    /// area it lives: activity bar side bar, panel, or secondary side bar.
+    pub(super) fn focus_extension_container(
+        &mut self,
+        container_id: &str,
+        preserve_focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let container_id = container_id.trim();
+        if container_id.is_empty() {
+            return;
+        }
+        match container_id {
+            "explorer" => {
+                self.sidebar = SidebarView::Explorer;
+                self.sidebar_visible = true;
+                if !preserve_focus {
+                    self.focus = FocusArea::Explorer;
+                }
+            }
+            "search" => {
+                self.sidebar = SidebarView::Search;
+                self.sidebar_visible = true;
+                if !preserve_focus {
+                    self.focus = FocusArea::Search;
+                }
+            }
+            "scm" => {
+                self.sidebar = SidebarView::SourceControl;
+                self.sidebar_visible = true;
+                if !preserve_focus {
+                    self.focus = FocusArea::Explorer;
+                }
+                self.refresh_git(cx);
+            }
+            "debug" | "run" => {
+                self.sidebar = SidebarView::Run;
+                self.sidebar_visible = true;
+                if !preserve_focus {
+                    self.focus = FocusArea::Explorer;
+                }
+                self.reload_debug_configs();
+            }
+            "extensions" => {
+                self.sidebar = SidebarView::Extensions;
+                self.sidebar_visible = true;
+                if !preserve_focus {
+                    self.focus = FocusArea::ExtensionsSearch;
+                }
+            }
+            "terminal" => {
+                self.panel_visible = true;
+                self.panel_tab = PanelTab::Terminal;
+                if !preserve_focus {
+                    self.ensure_terminal(cx);
+                    self.focus = FocusArea::Terminal;
+                }
+            }
+            _ => {
+                let Some(container) = self
+                    .ext_view_containers
+                    .iter()
+                    .find(|container| container.id == container_id)
+                    .cloned()
+                else {
+                    return;
+                };
+                match container.location.as_str() {
+                    "panel" => {
+                        self.ext_panel_container = Some(container.id);
+                        self.panel_tab = PanelTab::Extension;
+                        self.panel_visible = true;
+                        if !preserve_focus
+                            && matches!(
+                                self.focus,
+                                FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat
+                            )
+                        {
+                            self.focus = FocusArea::Editor;
+                        }
+                    }
+                    "secondarySidebar" => {
+                        self.ext_secondary_container = Some(container.id);
+                        self.chat_sidebar_visible = true;
+                        if !preserve_focus {
+                            self.focus = FocusArea::Chat;
+                        }
+                    }
+                    _ => {
+                        self.sidebar = SidebarView::ExtensionView;
+                        self.ext_sidebar_container = container.id;
+                        self.sidebar_visible = true;
+                        if !preserve_focus {
+                            self.focus = FocusArea::Explorer;
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn extension_sidebar_container_valid(&self, id: &str) -> bool {
         !id.is_empty()
             && self.ext_view_containers.iter().any(|container| {
@@ -3639,21 +3760,19 @@ impl Workbench {
                 self.status_message = Some(format!("Webview view message: {summary}"));
             }
             ExtHostEvent::WebviewViewShow { view_id } => {
-                if let Some(contribution) = self
-                    .ext_views
-                    .iter()
-                    .find(|view| view.id == view_id)
-                    .cloned()
-                {
-                    if contribution.container == "explorer" {
-                        self.sidebar = SidebarView::Explorer;
-                    } else {
-                        self.sidebar = SidebarView::ExtensionView;
-                        self.ext_sidebar_container = contribution.container.clone();
-                    }
-                    self.sidebar_visible = true;
-                    self.focus = FocusArea::Explorer;
-                }
+                self.focus_extension_view(&view_id, false, cx);
+            }
+            ExtHostEvent::FocusView {
+                view_id,
+                preserve_focus,
+            } => {
+                self.focus_extension_view(&view_id, preserve_focus, cx);
+            }
+            ExtHostEvent::FocusViewContainer {
+                container_id,
+                preserve_focus,
+            } => {
+                self.focus_extension_container(&container_id, preserve_focus, cx);
             }
             ExtHostEvent::LanguageResponse {
                 request_id,
@@ -8978,6 +9097,120 @@ mod tests {
             views,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn view_focus_events_reveal_container_locations_and_preserve_focus() {
+        use crate::workbench::PanelTab;
+
+        let n = EXT_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let cfg = std::env::temp_dir().join(format!(
+            "bucode-ext-focus-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::create_dir_all(&cfg).unwrap();
+
+        let mut sidebar_container = container_fixture("acme.sidebar", "Acme Sidebar");
+        sidebar_container.location = "activitybar".to_string();
+        let mut panel_container = container_fixture("acme.panel", "Acme Panel");
+        panel_container.location = "panel".to_string();
+        let mut secondary_container = container_fixture("acme.secondary", "Acme Secondary");
+        secondary_container.location = "secondarySidebar".to_string();
+        let ext = extension_fixture(
+            "acme.focus",
+            vec![sidebar_container, panel_container, secondary_container],
+            vec![
+                view_fixture("acme.sidebarView", "acme.sidebar"),
+                view_fixture("acme.panelView", "acme.panel"),
+                view_fixture("acme.secondaryView", "acme.secondary"),
+                view_fixture("acme.scmView", "scm"),
+            ],
+        );
+
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(1280.0), px(800.0)),
+                })),
+                window_decorations: WindowDecorations::Client,
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(None, Some(cfg.clone())))
+                })
+                .unwrap();
+            h.update(cx, |wb, _, cx| {
+                wb.on_exthost_ready(vec![ext], Vec::new());
+                wb.on_exthost_event(
+                    ExtHostEvent::FocusView {
+                        view_id: "acme.sidebarView".to_string(),
+                        preserve_focus: false,
+                    },
+                    cx,
+                );
+                assert_eq!(wb.sidebar, SidebarView::ExtensionView);
+                assert_eq!(wb.ext_sidebar_container, "acme.sidebar");
+                assert!(wb.sidebar_visible);
+                assert_eq!(wb.focus, FocusArea::Explorer);
+
+                wb.focus = FocusArea::Editor;
+                wb.on_exthost_event(
+                    ExtHostEvent::FocusViewContainer {
+                        container_id: "acme.panel".to_string(),
+                        preserve_focus: true,
+                    },
+                    cx,
+                );
+                assert!(wb.panel_visible);
+                assert_eq!(wb.panel_tab, PanelTab::Extension);
+                assert_eq!(wb.ext_panel_container.as_deref(), Some("acme.panel"));
+                assert_eq!(wb.focus, FocusArea::Editor);
+
+                wb.on_exthost_event(
+                    ExtHostEvent::FocusView {
+                        view_id: "acme.secondaryView".to_string(),
+                        preserve_focus: false,
+                    },
+                    cx,
+                );
+                assert!(wb.chat_sidebar_visible);
+                assert_eq!(wb.ext_secondary_container.as_deref(), Some("acme.secondary"));
+                assert_eq!(wb.focus, FocusArea::Chat);
+
+                wb.on_exthost_event(
+                    ExtHostEvent::FocusView {
+                        view_id: "acme.scmView".to_string(),
+                        preserve_focus: false,
+                    },
+                    cx,
+                );
+                assert_eq!(wb.sidebar, SidebarView::SourceControl);
+                assert!(wb.sidebar_visible);
+
+                wb.on_exthost_event(
+                    ExtHostEvent::FocusViewContainer {
+                        container_id: "explorer".to_string(),
+                        preserve_focus: false,
+                    },
+                    cx,
+                );
+                assert_eq!(wb.sidebar, SidebarView::Explorer);
+                wb.on_exthost_event(
+                    ExtHostEvent::FocusViewContainer {
+                        container_id: "debug".to_string(),
+                        preserve_focus: false,
+                    },
+                    cx,
+                );
+                assert_eq!(wb.sidebar, SidebarView::Run);
+            })
+            .unwrap();
+        });
+
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 
     #[test]

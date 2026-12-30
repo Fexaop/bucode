@@ -2526,6 +2526,132 @@ exports.activate = function (context) {
 }
 
 #[test]
+fn workbench_view_commands_emit_focus_events_and_recent_workspaces() {
+    let root = temp_root("view-focus");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('demo.focus', async () => {
+    await vscode.commands.executeCommand('demo.sidebar.view.focus');
+    await vscode.commands.executeCommand('demo.graph.focus', { preserveFocus: true });
+    await vscode.commands.executeCommand('workbench.view.extension.demoSidebar');
+    await vscode.commands.executeCommand('workbench.view.scm', { preserveFocus: true });
+    const recent = await vscode.commands.executeCommand('_workbench.getRecentlyOpened');
+    vscode.window.showInformationMessage('recent:' + JSON.stringify(recent));
+    return recent;
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "view-focus",
+        &json!({
+            "name": "view-focus",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:demo.focus"],
+            "contributes": {
+                "commands": [{ "command": "demo.focus", "title": "Focus Views" }],
+                "viewsContainers": {
+                    "activitybar": [{ "id": "demoSidebar", "title": "Demo Sidebar" }]
+                },
+                "views": {
+                    "demoSidebar": [
+                        { "id": "demo.sidebar.view", "name": "Sidebar View" }
+                    ],
+                    "explorer": [
+                        { "id": "demo.graph", "name": "Graph", "type": "webview" }
+                    ]
+                }
+            }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("demo.focus", 71));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::FocusView { view_id, preserve_focus }
+            if view_id == "demo.sidebar.view" && !preserve_focus)
+    })
+    .expect("view focus should emit focusView");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::FocusView { view_id, preserve_focus }
+            if view_id == "demo.graph" && *preserve_focus)
+    })
+    .expect("preserveFocus should be forwarded on focusView");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::FocusViewContainer { container_id, preserve_focus }
+            if container_id == "demoSidebar" && !preserve_focus)
+    })
+    .expect("container focus should emit focusViewContainer");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::FocusViewContainer { container_id, preserve_focus }
+            if container_id == "scm" && *preserve_focus)
+    })
+    .expect("built-in container focus should emit focusViewContainer");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "recent:{\"workspaces\":[]}")
+    })
+    .expect("_workbench.getRecentlyOpened should resolve with empty workspaces");
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 71, .. })
+        })
+        .expect("focus command should finish");
+    match result {
+        ExtHostEvent::CommandResult {
+            ok, result, error, ..
+        } => {
+            assert!(ok, "error: {error:?}");
+            assert_eq!(result, Some(json!({ "workspaces": [] })));
+        }
+        other => unreachable!("{other:?}"),
+    }
+
+    // Workbench-initiated execution through handleExecuteCommand handles
+    // synthetic view commands too.
+    assert!(h.host.execute_command("workbench.view.debug", 72));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::FocusViewContainer { container_id, preserve_focus }
+            if container_id == "debug" && !preserve_focus)
+    })
+    .expect("workbench command should emit focusViewContainer");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 72, ok: true, .. })
+    })
+    .expect("workbench command should acknowledge");
+    assert!(h.host.execute_command("_workbench.getRecentlyOpened", 73));
+    let recent = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 73, .. })
+        })
+        .expect("recently opened command result");
+    match recent {
+        ExtHostEvent::CommandResult { ok, result, .. } => {
+            assert!(ok);
+            assert_eq!(result, Some(json!({ "workspaces": [] })));
+        }
+        other => unreachable!("{other:?}"),
+    }
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn webview_view_providers_resolve_lazily_and_message_both_ways() {
     let root = temp_root("webview-view");
     let extensions_dir = root.join("extensions");

@@ -3138,6 +3138,8 @@ const bridge = {
     }
   },
   async executeCommand(command, args) {
+    const builtin = runBuiltinCommand(command, args);
+    if (builtin) return builtin.result;
     const entry = await resolveCommand(String(command));
     return await entry.handler(...(Array.isArray(args) ? args : []));
   },
@@ -5105,6 +5107,75 @@ function findExtensionById(id) {
   return extensionIndex().get(wanted);
 }
 
+const BUILTIN_WORKBENCH_VIEWS = new Set([
+  'explorer',
+  'search',
+  'scm',
+  'debug',
+  'run',
+  'extensions',
+  'terminal',
+]);
+
+function findContributedView(viewId) {
+  for (const ext of state.extensions) {
+    if (ext.disabled || !Array.isArray(ext.views)) continue;
+    if (ext.views.some((view) => view && view.id === viewId)) return true;
+  }
+  return false;
+}
+
+function findContributedContainer(containerId) {
+  for (const ext of state.extensions) {
+    if (ext.disabled || !Array.isArray(ext.viewContainers)) continue;
+    if (ext.viewContainers.some((container) => container && container.id === containerId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// VS Code registers synthetic commands for every contributed view
+// (`<viewId>.focus`) and view container (`workbench.view.extension.<id>`).
+// Extensions invoke them frequently (GitLens focuses its views during
+// startup); forward the reveal/focus request to the workbench instead of
+// treating the command as missing. Returns null when `command` is not a
+// synthetic workbench command so normal extension lookup still applies.
+function runBuiltinCommand(command, args) {
+  const id = String(command === undefined || command === null ? '' : command);
+  if (id === '_workbench.getRecentlyOpened') {
+    return { result: { workspaces: [] } };
+  }
+  let target = null;
+  if (id.startsWith('workbench.view.extension.')) {
+    const containerId = id.slice('workbench.view.extension.'.length);
+    if (containerId && findContributedContainer(containerId)) {
+      target = { containerId };
+    }
+  } else if (id.startsWith('workbench.view.')) {
+    const containerId = id.slice('workbench.view.'.length);
+    if (BUILTIN_WORKBENCH_VIEWS.has(containerId)) {
+      target = { containerId };
+    }
+  } else if (id.endsWith('.focus') && id.length > '.focus'.length) {
+    const viewId = id.slice(0, -'.focus'.length);
+    if (viewId && findContributedView(viewId)) {
+      target = { viewId };
+    }
+  }
+  if (!target) return null;
+  const options = Array.isArray(args) ? args[0] : undefined;
+  const preserveFocus = Boolean(
+    options && typeof options === 'object' && options.preserveFocus === true
+  );
+  if (target.viewId) {
+    send({ type: 'focusView', viewId: target.viewId, preserveFocus });
+  } else {
+    send({ type: 'focusViewContainer', containerId: target.containerId, preserveFocus });
+  }
+  return { result: undefined };
+}
+
 async function resolveCommand(command) {
   let entry = state.commands.get(command);
   if (entry) return entry;
@@ -6132,6 +6203,16 @@ function handleExecuteCommand(msg) {
   const requestId = msg.id;
   const command = String(msg.command === undefined || msg.command === null ? '' : msg.command);
   const args = (Array.isArray(msg.args) ? msg.args : []).map(reviveCommandArg);
+  const builtin = runBuiltinCommand(command, args);
+  if (builtin) {
+    const event = { type: 'commandResult', requestId, ok: true };
+    if (builtin.result !== undefined) {
+      const safeResult = sanitizeJsonValue(builtin.result, new Set(), 0);
+      if (safeResult !== undefined) event.result = safeResult;
+    }
+    send(event);
+    return;
+  }
   resolveCommand(command)
     .then(async (entry) => {
       const result = await entry.handler(...args);
