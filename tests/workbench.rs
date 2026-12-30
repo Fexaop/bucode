@@ -2193,6 +2193,62 @@ fn session_restores_tabs_untitled_cursor_and_sidebar() {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
+#[test]
+fn session_restores_folds_for_active_and_reopened_tabs() {
+    let dir = temp_dir("session-folds");
+    let fold_file = dir.join("a.rs");
+    let other = dir.join("b.rs");
+    std::fs::write(&fold_file, "fn a() {\n    if x {\n        1;\n    }\n}\n").unwrap();
+    std::fs::write(&other, "fn b() {\n    2;\n}\n").unwrap();
+    let cfg = temp_config("session-folds");
+    Application::headless().run(|cx| {
+        {
+            let h = open_with_config(cx, Some(&dir), &cfg);
+            h.update(cx, |wb, _, _| {
+                wb.load_file(&fold_file);
+                wb.load_file(&other);
+                wb.refresh_active_wrap();
+                wb.docs[0].folds.insert(0);
+                wb.docs[0].folds.insert(1);
+                wb.docs[1].folds.insert(0);
+                wb.save_session_now();
+            })
+            .unwrap();
+        }
+        let h2 = open_with_config(cx, Some(&dir), &cfg);
+        cx.draw(h2.id);
+        let wb2 = wb(&h2, cx);
+        assert!(wb2.docs[0].folds.contains(&0));
+        assert!(wb2.docs[0].folds.contains(&1));
+        assert!(wb2.docs[1].folds.contains(&0));
+    });
+    // Reopening a closed editor keeps its folds.
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        cx.draw(h.id);
+        h.update(cx, |wb, window, cx| {
+            let idx = wb
+                .docs
+                .iter()
+                .position(|open| open.doc.name() == "b.rs")
+                .unwrap();
+            wb.activate_doc(idx);
+            wb.execute_command("file.close_editor", window, cx);
+            wb.execute_command("file.reopen_closed_editor", window, cx);
+        });
+        cx.draw(h.id);
+        let wb = wb(&h, cx);
+        let reopened = wb
+            .docs
+            .iter()
+            .find(|open| open.doc.name() == "b.rs")
+            .expect("b.rs reopened");
+        assert!(reopened.folds.contains(&0));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
 fn pump_until(
     cx: &mut App,
     w: WindowId,

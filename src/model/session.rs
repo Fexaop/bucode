@@ -28,6 +28,9 @@ pub struct SessionFile {
     pub scroll_x: f32,
     #[serde(default)]
     pub scroll_y: f32,
+    /// Stored start lines of explicitly folded ranges.
+    #[serde(default)]
+    pub folds: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -191,6 +194,7 @@ mod tests {
                 anchor_col: 0,
                 scroll_x: 0.0,
                 scroll_y: 57.0,
+                folds: vec![2, 9],
             }],
             active: Some(0),
             sidebar: Some("Explorer".into()),

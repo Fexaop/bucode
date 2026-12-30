@@ -472,6 +472,7 @@ pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
                 }
             }
     }
+    ranges.extend(region_fold_ranges(doc));
     // Sort by start ascending, keep the longest range per start.
     ranges.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     let mut out: Vec<(usize, usize)> = Vec::new();
@@ -485,6 +486,67 @@ pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
         out.push((start, end));
     }
     out
+}
+
+/// Parse a VS Code region marker from a (trimmed) comment line.
+/// `Some(true)` is `region`, `Some(false)` is `endregion`.
+fn region_marker_word(rest: &str) -> Option<bool> {
+    let rest = rest.trim_start().trim_start_matches('#').trim_start();
+    let word: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    if word.eq_ignore_ascii_case("region") {
+        Some(true)
+    } else if word.eq_ignore_ascii_case("endregion") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Match a region folding marker for `lang`. Supports the common VS Code
+/// forms: `#region` / `#endregion` (Python, shell, C#), `// region`
+/// (C-like), `-- region` (SQL/Lua) and `#pragma region` (C/C++).
+fn region_marker(line: &str, lang: crate::model::syntax::Language) -> Option<bool> {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("#pragma") {
+        if rest.starts_with(|c: char| c.is_whitespace()) {
+            return region_marker_word(rest);
+        }
+    }
+    if matches!(lang, crate::model::syntax::Language::CSharp) {
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            if let Some(marker) = region_marker_word(rest) {
+                return Some(marker);
+            }
+        }
+    }
+    let prefix = lang.line_comment()?.trim_end();
+    let rest = trimmed.strip_prefix(prefix)?;
+    region_marker_word(rest)
+}
+
+fn region_fold_ranges(doc: &TextDocument) -> Vec<(usize, usize)> {
+    let lang = doc.language;
+    if lang.line_comment().is_none() && !matches!(lang, crate::model::syntax::Language::CSharp) {
+        return Vec::new();
+    }
+    let mut stack: Vec<usize> = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for i in 0..doc.line_count() {
+        let Some(start) = region_marker(&doc.line(i), lang) else {
+            continue;
+        };
+        if start {
+            stack.push(i);
+        } else if let Some(open) = stack.pop() {
+            if i > open {
+                ranges.push((open, i));
+            }
+        }
+    }
+    ranges
 }
 
 #[cfg(test)]
@@ -665,5 +727,44 @@ mod tests {
         let ranges = detect_folds(&py);
         assert!(ranges.contains(&(0, 2)), "{ranges:?}");
         assert!(!ranges.iter().any(|(s, _)| *s == 4));
+    }
+
+    #[test]
+    fn detects_comment_region_folds() {
+        let py = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.py")),
+            "#region helpers\nx = 1\ny = 2\n#endregion\n# not region\n",
+        );
+        let ranges = detect_folds(&py);
+        assert_eq!(ranges, vec![(0, 3)], "{ranges:?}");
+
+        let rs = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "// #region setup\nfn a() {}\n// #endregion\n// region spaced\nlet x = 1;\n// endregion\n",
+        );
+        let ranges = detect_folds(&rs);
+        assert!(ranges.contains(&(0, 2)), "{ranges:?}");
+        assert!(ranges.contains(&(3, 5)), "{ranges:?}");
+
+        let cpp = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.cpp")),
+            "#pragma region p\nint x;\n#pragma endregion\n",
+        );
+        let ranges = detect_folds(&cpp);
+        assert!(ranges.contains(&(0, 2)), "{ranges:?}");
+
+        let cs = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.cs")),
+            "#region c\nclass C {}\n#endregion\n",
+        );
+        let ranges = detect_folds(&cs);
+        assert!(ranges.contains(&(0, 2)), "{ranges:?}");
+
+        // Unmatched end and malformed markers do not produce ranges.
+        let py = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.py")),
+            "#endregion\n# regions\nx = 1\n",
+        );
+        assert!(detect_folds(&py).is_empty());
     }
 }

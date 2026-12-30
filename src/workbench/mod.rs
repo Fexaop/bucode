@@ -442,6 +442,7 @@ struct DeferredDoc {
     cursor: Position,
     scroll_x: f32,
     scroll_y: f32,
+    folds: Vec<usize>,
 }
 
 /// Maximum number of recently closed editors available to Reopen Closed Editor.
@@ -459,6 +460,8 @@ struct ClosedEditor {
     cursor: Position,
     scroll_x: f32,
     scroll_y: f32,
+    /// Explicitly folded range start lines.
+    folds: Vec<usize>,
     /// Untitled buffer text, kept only when there is no file on disk.
     snapshot: Option<String>,
 }
@@ -920,6 +923,13 @@ impl OpenDoc {
         self.extra_cursors.clear();
         self.extra_selections.clear();
     }
+}
+
+/// Sorted explicit fold starts for deterministic session output.
+fn sorted_folds(folds: &HashSet<usize>) -> Vec<usize> {
+    let mut out: Vec<usize> = folds.iter().copied().collect();
+    out.sort_unstable();
+    out
 }
 
 /// True when every pending edit is an in-line text change that cannot alter
@@ -3117,6 +3127,7 @@ impl Workbench {
         cursor: Position,
         scroll_x: f32,
         scroll_y: f32,
+        folds: Vec<usize>,
     ) -> OpenDoc {
         let token = self.next_deferred_token;
         self.next_deferred_token = self.next_deferred_token.wrapping_add(1);
@@ -3128,9 +3139,12 @@ impl Workbench {
                 cursor,
                 scroll_x,
                 scroll_y,
+                folds: folds.clone(),
             },
         );
-        OpenDoc::placeholder(path.to_path_buf(), token, scroll_x, scroll_y)
+        let mut open = OpenDoc::placeholder(path.to_path_buf(), token, scroll_x, scroll_y);
+        open.folds = folds.into_iter().collect();
+        open
     }
 
     /// Load a deferred placeholder synchronously because the user is about to
@@ -3184,7 +3198,7 @@ impl Workbench {
                 self.ext_active_selection = None;
             }
         }
-        self.docs[idx] = OpenDoc::restored(
+        let mut open = OpenDoc::restored(
             doc,
             meta.anchor,
             meta.cursor,
@@ -3192,6 +3206,9 @@ impl Workbench {
             meta.scroll_y,
             None,
         );
+        open.folds = meta.folds.iter().copied().collect();
+        open.wrap_key = None;
+        self.docs[idx] = open;
         if lsp_active {
             self.lsp_did_open(idx);
         }
@@ -4335,13 +4352,20 @@ impl Workbench {
         let meta = open
             .restore_token
             .and_then(|token| self.deferred_docs.get(&token));
-        let (anchor, cursor, scroll_x, scroll_y) = match meta {
-            Some(meta) => (meta.anchor, meta.cursor, meta.scroll_x, meta.scroll_y),
+        let (anchor, cursor, scroll_x, scroll_y, folds) = match meta {
+            Some(meta) => (
+                meta.anchor,
+                meta.cursor,
+                meta.scroll_x,
+                meta.scroll_y,
+                meta.folds.clone(),
+            ),
             None => (
                 open.doc.selection.anchor,
                 open.doc.selection.cursor,
                 open.scroll_x,
                 open.scroll_y,
+                sorted_folds(&open.folds),
             ),
         };
         let snapshot = if open.restore_token.is_none() && open.doc.path.is_none() {
@@ -4357,6 +4381,7 @@ impl Workbench {
             cursor,
             scroll_x,
             scroll_y,
+            folds,
             snapshot,
         });
         if self.closed_editors.len() > MAX_CLOSED_EDITORS {
@@ -4431,6 +4456,8 @@ impl Workbench {
                 closed.untitled,
             )
         };
+        let mut open = open;
+        open.folds = closed.folds.iter().copied().collect();
         let label = open
             .untitled
             .clone()
@@ -9402,13 +9429,20 @@ impl Workbench {
             let deferred = open
                 .restore_token
                 .and_then(|token| self.deferred_docs.get(&token));
-            let (cursor, anchor, scroll_x, scroll_y) = match deferred {
-                Some(meta) => (meta.cursor, meta.anchor, meta.scroll_x, meta.scroll_y),
+            let (cursor, anchor, scroll_x, scroll_y, folds) = match deferred {
+                Some(meta) => (
+                    meta.cursor,
+                    meta.anchor,
+                    meta.scroll_x,
+                    meta.scroll_y,
+                    meta.folds.clone(),
+                ),
                 None => (
                     open.doc.selection.cursor,
                     open.doc.selection.anchor,
                     open.scroll_x,
                     open.scroll_y,
+                    sorted_folds(&open.folds),
                 ),
             };
             let path = open.doc.path.as_ref().map(|p| {
@@ -9430,6 +9464,7 @@ impl Workbench {
                 anchor_col: anchor.col,
                 scroll_x,
                 scroll_y,
+                folds,
             });
         }
         let debug_source_breakpoints = self
@@ -9678,19 +9713,25 @@ impl Workbench {
                     let cursor = Position::new(file.cursor_line, file.cursor_col);
                     let scroll_x = file.scroll_x;
                     let scroll_y = file.scroll_y;
+                    let folds = file.folds.clone();
                     let open = if let Some(path) = &entry.path {
                         if idx == active {
                             if let Some(doc) = active_doc.take() {
-                                OpenDoc::restored(
+                                let mut open = OpenDoc::restored(
                                     doc, anchor, cursor, scroll_x, scroll_y, None,
-                                )
+                                );
+                                open.folds = folds.into_iter().collect();
+                                open.wrap_key = None;
+                                open
                             } else {
                                 self.deferred_placeholder(
-                                    path, anchor, cursor, scroll_x, scroll_y,
+                                    path, anchor, cursor, scroll_x, scroll_y, folds,
                                 )
                             }
                         } else {
-                            self.deferred_placeholder(path, anchor, cursor, scroll_x, scroll_y)
+                            self.deferred_placeholder(
+                                path, anchor, cursor, scroll_x, scroll_y, folds,
+                            )
                         }
                     } else if let Some(name) = &file.untitled {
                         let text = file.text.as_deref().unwrap_or("");
@@ -9704,14 +9745,17 @@ impl Workbench {
                         {
                             self.untitled_counter = self.untitled_counter.max(num);
                         }
-                        OpenDoc::restored(
+                        let mut open = OpenDoc::restored(
                             doc,
                             anchor,
                             cursor,
                             scroll_x,
                             scroll_y,
                             Some(name.clone()),
-                        )
+                        );
+                        open.folds = folds.into_iter().collect();
+                        open.wrap_key = None;
+                        open
                     } else {
                         continue;
                     };
@@ -10605,6 +10649,7 @@ mod tests {
             anchor_col: 0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            folds: Vec::new(),
         }
     }
 
