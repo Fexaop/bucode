@@ -1598,6 +1598,17 @@ LanguageResponse {
         mode: Option<String>,
         previous_requests: Vec<ExtChatPreviousRequest>,
     },
+    /// `vscode.editorChat.start` / `inlineChat.start` invoked by an extension.
+    /// The workbench opens inline chat for the active document even when all
+    /// optional fields are absent (VS Code `StartSessionAction` behavior).
+    InlineChatStart {
+        message: Option<String>,
+        auto_send: bool,
+        initial_range: Option<ExtRange>,
+        initial_selection: Option<ExtSelection>,
+        position: Option<ExtPosition>,
+        attachments: Vec<String>,
+    },
     /// Streaming part emitted by a chat participant.
     ChatPart {
         request_id: i64,
@@ -3822,6 +3833,23 @@ struct RawChatOpen {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawInlineChatStart {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    auto_send: bool,
+    #[serde(default)]
+    initial_range: Option<ExtRange>,
+    #[serde(default)]
+    initial_selection: Option<ExtSelection>,
+    #[serde(default)]
+    position: Option<ExtPosition>,
+    #[serde(default)]
+    attachments: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawChatPart {
     #[serde(default)]
     request_id: i64,
@@ -4457,6 +4485,18 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 preserve_input: raw.preserve_input,
                 mode: raw.mode,
                 previous_requests: raw.previous_requests,
+            }
+        }
+        "inlineChatStart" => {
+            let raw: RawInlineChatStart = serde_json::from_value(value)
+                .map_err(|e| format!("bad inlineChatStart event: {e}"))?;
+            ExtHostEvent::InlineChatStart {
+                message: raw.message,
+                auto_send: raw.auto_send,
+                initial_range: raw.initial_range,
+                initial_selection: raw.initial_selection,
+                position: raw.position,
+                attachments: raw.attachments,
             }
         }
         "chatPart" => {
@@ -5223,6 +5263,78 @@ mod tests {
                 );
             }
             other => panic!("expected ChatOpen, got {other:?}"),
+        }
+
+        // inlineChatStart (full)
+        let event = parse_event(json!({
+            "type": "inlineChatStart",
+            "message": "/fix broken",
+            "autoSend": true,
+            "initialRange": {
+                "start": { "line": 1, "character": 2 },
+                "end": { "line": 4, "character": 0 }
+            },
+            "initialSelection": {
+                "anchor": { "line": 1, "character": 2 },
+                "active": { "line": 3, "character": 7 }
+            },
+            "position": { "line": 2, "character": 5 },
+            "attachments": ["/tmp/fixture.rs"],
+        }))
+        .unwrap()
+        .unwrap();
+        match event {
+            ExtHostEvent::InlineChatStart {
+                message,
+                auto_send,
+                initial_range,
+                initial_selection,
+                position,
+                attachments,
+            } => {
+                assert_eq!(message.as_deref(), Some("/fix broken"));
+                assert!(auto_send);
+                assert_eq!(
+                    initial_range,
+                    Some(ExtRange {
+                        start: ExtPosition::new(1, 2),
+                        end: ExtPosition::new(4, 0),
+                    })
+                );
+                assert_eq!(
+                    initial_selection,
+                    Some(ExtSelection::new(
+                        ExtPosition::new(1, 2),
+                        ExtPosition::new(3, 7),
+                    ))
+                );
+                assert_eq!(position, Some(ExtPosition::new(2, 5)));
+                assert_eq!(attachments, vec!["/tmp/fixture.rs".to_string()]);
+            }
+            other => panic!("expected InlineChatStart, got {other:?}"),
+        }
+
+        // inlineChatStart (bare event opens the UI without options)
+        let event = parse_event(json!({ "type": "inlineChatStart" }))
+            .unwrap()
+            .unwrap();
+        match event {
+            ExtHostEvent::InlineChatStart {
+                message,
+                auto_send,
+                initial_range,
+                initial_selection,
+                position,
+                attachments,
+            } => {
+                assert_eq!(message, None);
+                assert!(!auto_send);
+                assert_eq!(initial_range, None);
+                assert_eq!(initial_selection, None);
+                assert_eq!(position, None);
+                assert!(attachments.is_empty());
+            }
+            other => panic!("expected InlineChatStart, got {other:?}"),
         }
 
         // chatPart

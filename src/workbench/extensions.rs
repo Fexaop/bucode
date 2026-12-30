@@ -4280,6 +4280,7 @@ impl Workbench {
                     cx,
                 );
             }
+            ExtHostEvent::InlineChatStart { .. } => {}
             ExtHostEvent::ChatPart { request_id, part } => {
                 self.on_chat_part(request_id, part);
             }

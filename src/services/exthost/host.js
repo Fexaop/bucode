@@ -5266,6 +5266,103 @@ function findContributedContainer(containerId) {
   return false;
 }
 
+const INLINE_CHAT_MESSAGE_LIMIT = 64 * 1024;
+const INLINE_CHAT_ATTACHMENT_LIMIT = 4096;
+const INLINE_CHAT_MAX_ATTACHMENTS = 16;
+const INLINE_CHAT_POSITION_LIMIT = 0xffffffff;
+
+function inlineChatPosition(value) {
+  if (!value || typeof value !== 'object') return undefined;
+  if (typeof value.line !== 'number' || typeof value.character !== 'number') return undefined;
+  if (!Number.isFinite(value.line) || !Number.isFinite(value.character)) return undefined;
+  const clamp = (n) => Math.max(0, Math.min(Math.trunc(n), INLINE_CHAT_POSITION_LIMIT));
+  return { line: clamp(value.line), character: clamp(value.character) };
+}
+
+function inlineChatRange(value) {
+  if (!value || typeof value !== 'object') return undefined;
+  const start = inlineChatPosition(value.start);
+  const end = inlineChatPosition(value.end);
+  if (!start || !end) return undefined;
+  if (start.line > end.line || (start.line === end.line && start.character > end.character)) {
+    return { start: end, end: start };
+  }
+  return { start, end };
+}
+
+function inlineChatSelection(value) {
+  if (!value || typeof value !== 'object') return undefined;
+  if (!('anchor' in value) || !('active' in value)) return undefined;
+  const anchor = inlineChatPosition(value.anchor);
+  const active = inlineChatPosition(value.active);
+  if (!anchor || !active) return undefined;
+  return { anchor, active };
+}
+
+function inlineChatAttachment(value) {
+  let text;
+  if (typeof value === 'string') {
+    text = value;
+  } else if (value && typeof value === 'object') {
+    if (typeof value.fsPath === 'string' && value.fsPath) {
+      text = value.fsPath;
+    } else if (typeof value.toString === 'function') {
+      const rendered = value.toString();
+      if (rendered && rendered !== '[object Object]') text = rendered;
+    }
+  }
+  if (typeof text !== 'string' || !text) return undefined;
+  if (text.length > INLINE_CHAT_ATTACHMENT_LIMIT) {
+    text = text.slice(0, INLINE_CHAT_ATTACHMENT_LIMIT);
+  }
+  return text;
+}
+
+// `vscode.editorChat.start` / `inlineChat.start` take a single
+// `InlineChatRunOptions` object. VS Code rejects the whole options object when
+// any field has the wrong shape and still opens the inline chat; mirror that so
+// malformed extension arguments never produce a partial session.
+function normalizeInlineChatStartOptions(args) {
+  const raw = Array.isArray(args) ? args[0] : undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  if (raw.message !== undefined) {
+    if (typeof raw.message !== 'string') return {};
+    out.message = raw.message.slice(0, INLINE_CHAT_MESSAGE_LIMIT);
+  }
+  if (raw.autoSend !== undefined) {
+    if (typeof raw.autoSend !== 'boolean') return {};
+    out.autoSend = raw.autoSend;
+  }
+  if (raw.initialRange !== undefined) {
+    const range = inlineChatRange(raw.initialRange);
+    if (!range) return {};
+    out.initialRange = range;
+  }
+  if (raw.initialSelection !== undefined) {
+    const selection = inlineChatSelection(raw.initialSelection);
+    if (!selection) return {};
+    out.initialSelection = selection;
+  }
+  if (raw.position !== undefined) {
+    const position = inlineChatPosition(raw.position);
+    if (!position) return {};
+    out.position = position;
+  }
+  if (raw.attachments !== undefined) {
+    if (!Array.isArray(raw.attachments)) return {};
+    const attachments = [];
+    for (const item of raw.attachments) {
+      const attachment = inlineChatAttachment(item);
+      if (!attachment) return {};
+      attachments.push(attachment);
+      if (attachments.length >= INLINE_CHAT_MAX_ATTACHMENTS) break;
+    }
+    if (attachments.length) out.attachments = attachments;
+  }
+  return out;
+}
+
 // VS Code registers synthetic commands for every contributed view
 // (`<viewId>.focus`) and view container (`workbench.view.extension.<id>`).
 // Extensions invoke them frequently (GitLens focuses its views during
@@ -5305,6 +5402,15 @@ function runBuiltinCommand(command, args) {
       }
     }
     send(event);
+    return { result: undefined };
+  }
+  if (
+    id === 'vscode.editorChat.start' ||
+    id === 'inlineChat.start' ||
+    id === 'interactiveEditor.start'
+  ) {
+    const options = normalizeInlineChatStartOptions(args);
+    send(Object.assign({ type: 'inlineChatStart' }, options));
     return { result: undefined };
   }
   let target = null;

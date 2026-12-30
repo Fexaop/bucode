@@ -3252,6 +3252,7 @@ fn event_type_name(event: &ExtHostEvent) -> &'static str {
         ExtHostEvent::LanguageConfiguration { .. } => "languageConfiguration",
         ExtHostEvent::LanguageResponse { .. } => "languageResponse",
         ExtHostEvent::ChatOpen { .. } => "chatOpen",
+        ExtHostEvent::InlineChatStart { .. } => "inlineChatStart",
         ExtHostEvent::ChatPart { .. } => "chatPart",
         ExtHostEvent::ChatFollowups { .. } => "chatFollowups",
         ExtHostEvent::ChatDone { .. } => "chatDone",

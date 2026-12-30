@@ -4078,7 +4078,12 @@ const commands = {
       const editor = activeEditor();
       if (editor && text !== undefined) return editor.insertSnippet(text);
     }
-    if (id === 'workbench.action.chat.open') {
+    if (
+      id === 'workbench.action.chat.open' ||
+      id === 'vscode.editorChat.start' ||
+      id === 'inlineChat.start' ||
+      id === 'interactiveEditor.start'
+    ) {
       return Promise.resolve().then(() => bridge.executeCommand(id, args));
     }
     if (
