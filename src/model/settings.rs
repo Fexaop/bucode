@@ -43,6 +43,67 @@ impl RenderWhitespace {
     }
 }
 
+/// `editor.cursorSmoothCaretAnimation`: smooth carets on moves. `Explicit`
+/// animates cursor moves only (not typing); `On` animates every move.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorSmoothCaretAnimation {
+    #[default]
+    Off,
+    Explicit,
+    On,
+}
+
+impl CursorSmoothCaretAnimation {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" => Some(Self::Off),
+            "explicit" => Some(Self::Explicit),
+            "on" | "true" => Some(Self::On),
+            _ => None,
+        }
+    }
+}
+
+/// `editor.minimap.size`: how the minimap scales to its viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MinimapSize {
+    #[default]
+    Proportional,
+    Fit,
+    None,
+}
+
+impl MinimapSize {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "proportional" => Some(Self::Proportional),
+            "fit" => Some(Self::Fit),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// `editor.minimap.showSlider`: when the viewport slider is visible.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MinimapShowSlider {
+    Always,
+    #[default]
+    MouseOver,
+    Never,
+}
+
+impl MinimapShowSlider {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "always" => Some(Self::Always),
+            "mouseover" => Some(Self::MouseOver),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
 /// `editor.guides.bracketPairs`: whether vertical guides connect matching
 /// bracket pairs. VS Code accepts a bool or `"active"` (only the pair around
 /// the cursor).
@@ -279,6 +340,13 @@ pub struct Settings {
     pub word_wrap: bool,
     /// `editor.minimap.enabled`: draw the minimap column.
     pub minimap: bool,
+    /// `editor.minimap.size`: minimap scaling mode.
+    pub minimap_size: MinimapSize,
+    /// `editor.minimap.showSlider`: when the viewport slider shows.
+    pub minimap_show_slider: MinimapShowSlider,
+    /// `editor.minimap.renderCharacters`: draw characters as bars (false
+    /// renders block blocks only, which already compactly shows structure).
+    pub minimap_render_characters: bool,
     /// `editor.guides.indentation`: draw vertical indentation guides.
     pub indent_guides: bool,
     /// `editor.guides.highlightActiveIndentation`: highlight the active
@@ -303,6 +371,8 @@ pub struct Settings {
     pub sticky_scroll: bool,
     /// `editor.stickyScroll.maxLineCount`: maximum pinned headers.
     pub sticky_scroll_max_lines: u32,
+    /// `editor.cursorSmoothCaretAnimation`: animate caret movement.
+    pub cursor_smooth_caret_animation: CursorSmoothCaretAnimation,
     /// `editor.lineNumbers`: show the gutter.
     pub line_numbers: bool,
     /// `breadcrumbs.enabled`: show the breadcrumb row.
@@ -367,6 +437,9 @@ impl Default for Settings {
             icon_theme: "Bucode Classic".to_string(),
             word_wrap: false,
             minimap: true,
+            minimap_size: MinimapSize::Proportional,
+            minimap_show_slider: MinimapShowSlider::MouseOver,
+            minimap_render_characters: true,
             indent_guides: true,
             highlight_active_indent: true,
             rulers: Vec::new(),
@@ -377,6 +450,7 @@ impl Default for Settings {
             bracket_pair_colorization: true,
             sticky_scroll: true,
             sticky_scroll_max_lines: 5,
+            cursor_smooth_caret_animation: CursorSmoothCaretAnimation::Off,
             line_numbers: true,
             breadcrumbs: true,
             status_bar_visible: true,
@@ -658,6 +732,23 @@ impl Settings {
             .and_then(RenderWhitespace::parse)
     }
 
+    /// Resolve `editor.cursorSmoothCaretAnimation` for a language override.
+    pub fn language_cursor_smooth_caret_animation(
+        &self,
+        language_id: &str,
+    ) -> Option<CursorSmoothCaretAnimation> {
+        self.language_value(language_id, "editor.cursorSmoothCaretAnimation")?
+            .as_str()
+            .and_then(CursorSmoothCaretAnimation::parse)
+    }
+
+    /// Resolve `editor.minimap.size` for a language override.
+    pub fn language_minimap_size(&self, language_id: &str) -> Option<MinimapSize> {
+        self.language_value(language_id, "editor.minimap.size")?
+            .as_str()
+            .and_then(MinimapSize::parse)
+    }
+
     /// Resolve `editor.guides.bracketPairs` for a language override.
     pub fn language_bracket_pair_guides(&self, language_id: &str) -> Option<BracketPairGuides> {
         BracketPairGuides::parse(self.language_value(language_id, "editor.guides.bracketPairs")?)
@@ -733,6 +824,37 @@ impl Settings {
         if let Some(val) = Self::lookup(v, &["editor.minimap.enabled", "minimap"]) {
             if let Some(b) = val.as_bool() {
                 self.minimap = b;
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.minimap.size"]) {
+            match val.as_str().and_then(MinimapSize::parse) {
+                Some(size) => self.minimap_size = size,
+                None => warnings.push(
+                    "editor.minimap.size: expected \"proportional\", \"fit\", or \"none\"".into(),
+                ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.minimap.showSlider"]) {
+            match val.as_str().and_then(MinimapShowSlider::parse) {
+                Some(show) => self.minimap_show_slider = show,
+                None => warnings.push(
+                    "editor.minimap.showSlider: expected \"always\", \"mouseover\", or \"never\"".into(),
+                ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.minimap.renderCharacters"]) {
+            if let Some(b) = val.as_bool() {
+                self.minimap_render_characters = b;
+            } else {
+                warnings.push("editor.minimap.renderCharacters: expected a bool".into());
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.cursorSmoothCaretAnimation"]) {
+            match val.as_str().and_then(CursorSmoothCaretAnimation::parse) {
+                Some(mode) => self.cursor_smooth_caret_animation = mode,
+                None => warnings.push(
+                    "editor.cursorSmoothCaretAnimation: expected \"off\", \"explicit\", or \"on\"".into(),
+                ),
             }
         }
         if let Some(val) = Self::lookup(v, &["editor.guides.indentation"]) {
@@ -1023,6 +1145,12 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
         &["editor.wordWrap", "wordWrap", "word_wrap"],
     ),
     ("editor.minimap.enabled", &["editor.minimap.enabled", "minimap"]),
+    ("editor.minimap.size", &["editor.minimap.size"]),
+    ("editor.minimap.showSlider", &["editor.minimap.showSlider"]),
+    (
+        "editor.minimap.renderCharacters",
+        &["editor.minimap.renderCharacters"],
+    ),
     (
         "editor.guides.indentation",
         &["editor.guides.indentation"],
@@ -1056,6 +1184,10 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
     (
         "editor.stickyScroll.maxLineCount",
         &["editor.stickyScroll.maxLineCount"],
+    ),
+    (
+        "editor.cursorSmoothCaretAnimation",
+        &["editor.cursorSmoothCaretAnimation"],
     ),
     (
         "editor.lineNumbers",
@@ -2563,6 +2695,79 @@ mod tests {
         assert!(warnings
             .iter()
             .any(|w| w.contains("editor.stickyScroll.maxLineCount")));
+    }
+
+    #[test]
+    fn minimap_and_caret_settings_parse_with_language_overrides() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.minimap.size": "fit",
+                "editor.minimap.showSlider": "never",
+                "editor.minimap.renderCharacters": false,
+                "editor.cursorSmoothCaretAnimation": "explicit",
+                "[rust]": {
+                    "editor.minimap.size": "none",
+                    "editor.cursorSmoothCaretAnimation": "on"
+                }
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(s.minimap_size, MinimapSize::Fit);
+        assert_eq!(s.minimap_show_slider, MinimapShowSlider::Never);
+        assert!(!s.minimap_render_characters);
+        assert_eq!(
+            s.cursor_smooth_caret_animation,
+            CursorSmoothCaretAnimation::Explicit
+        );
+        assert_eq!(s.language_minimap_size("rust"), Some(MinimapSize::None));
+        assert_eq!(
+            s.language_cursor_smooth_caret_animation("rust"),
+            Some(CursorSmoothCaretAnimation::On)
+        );
+        assert_eq!(s.language_minimap_size("python"), None);
+
+        for (raw, size) in [
+            ("proportional", MinimapSize::Proportional),
+            ("fit", MinimapSize::Fit),
+            ("none", MinimapSize::None),
+        ] {
+            assert_eq!(MinimapSize::parse(raw), Some(size));
+        }
+        for (raw, slider) in [
+            ("always", MinimapShowSlider::Always),
+            ("mouseover", MinimapShowSlider::MouseOver),
+            ("never", MinimapShowSlider::Never),
+        ] {
+            assert_eq!(MinimapShowSlider::parse(raw), Some(slider));
+        }
+        for (raw, caret) in [
+            ("off", CursorSmoothCaretAnimation::Off),
+            ("explicit", CursorSmoothCaretAnimation::Explicit),
+            ("on", CursorSmoothCaretAnimation::On),
+        ] {
+            assert_eq!(CursorSmoothCaretAnimation::parse(raw), Some(caret));
+        }
+
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.minimap.size": "huge",
+                "editor.minimap.showSlider": "sometimes",
+                "editor.minimap.renderCharacters": 1,
+                "editor.cursorSmoothCaretAnimation": "fast"
+            }),
+            &mut warnings,
+        );
+        assert_eq!(s.minimap_size, MinimapSize::Proportional);
+        assert_eq!(s.minimap_show_slider, MinimapShowSlider::MouseOver);
+        assert!(s.minimap_render_characters);
+        assert_eq!(
+            s.cursor_smooth_caret_animation,
+            CursorSmoothCaretAnimation::Off
+        );
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
     }
 
     #[test]

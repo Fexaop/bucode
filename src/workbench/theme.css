@@ -1368,6 +1368,10 @@ html, body {
   background: var(--cursor);
 }
 
+.cursor.smooth {
+  transition: left 80ms ease-out, top 80ms ease-out;
+}
+
 .inline-ghost {
   position: absolute;
   white-space: pre;
@@ -3565,6 +3569,22 @@ html, body {
   background: var(--scrollbar);
   opacity: 0.35;
   pointer-events: none;
+}
+
+.minimap-slider.show {
+  opacity: 0.35;
+}
+
+.minimap-slider.mouseover {
+  opacity: 0;
+}
+
+.minimap:hover .minimap-slider.mouseover {
+  opacity: 0.35;
+}
+
+.minimap-slider.never {
+  opacity: 0;
 }
 
 .minimap-canvas {

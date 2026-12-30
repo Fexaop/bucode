@@ -14,7 +14,9 @@ use crate::model::document::{
     byte_of_col, char_col_from_utf16, display_col, expand_tabs_with_width,
 };
 use crate::model::keymap::{Chord, Lookup, normalize_key};
-use crate::model::settings::{RenderWhitespace, Theme};
+use crate::model::settings::{
+    CursorSmoothCaretAnimation, MinimapShowSlider, MinimapSize, RenderWhitespace, Theme,
+};
 use crate::model::syntax::{Language, Token, TokenKind};
 use crate::model::theme::ColorTheme;
 
@@ -1130,6 +1132,23 @@ fn build_line_runs(
 }
 
 /// Minimap bar colors derived from the active color theme's token variables.
+/// Single structural bar per line for `editor.minimap.renderCharacters=false`.
+fn minimap_block_bars(line: &str, row: usize, out: &mut Vec<super::MinimapBar>) {
+    const SCALE: f32 = 0.72;
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lead = line.len() - trimmed.len();
+    let width = (trimmed.chars().take(88).count() as f32 * SCALE).max(1.0);
+    out.push(super::MinimapBar {
+        row,
+        x: lead as f32 * SCALE,
+        width,
+        kind: 0,
+    });
+}
+
 fn minimap_colors(theme: &ColorTheme) -> [Rgba; 6] {
     let fallback = |key: &str| -> Rgba {
         match (theme.kind, key) {
@@ -5409,12 +5428,24 @@ impl Workbench {
         }
 
         // cursor
+        let doc_version = self.docs[idx].doc.version;
+        let prev_cursor = self.docs[idx].cursor_anim_last;
+        let explicit_move = prev_cursor
+            .is_some_and(|(v, pos)| v == doc_version && pos != cursor);
+        self.docs[idx].cursor_anim_last = Some((doc_version, cursor));
+        let smooth_caret = match self.doc_cursor_smooth_caret_animation(idx) {
+            CursorSmoothCaretAnimation::Off => false,
+            CursorSmoothCaretAnimation::Explicit => explicit_move,
+            CursorSmoothCaretAnimation::On => true,
+        };
         if show_cursor && current_row >= first_row && current_row <= last_row {
             let y = current_row as f32 * LINE_H - scroll_y;
             let x = gutter_w + TEXT_PAD + cursor_disp as f32 * char_w - scroll_x;
+            let cursor_id = group_scoped_id("editor-cursor", group);
             layers.push(
                 div()
-                    .class("cursor")
+                    .id(cursor_id)
+                    .class(if smooth_caret { "cursor smooth" } else { "cursor" })
                     .left(px(x))
                     .top(px(y))
                     .h(px(LINE_H - 2.0))
@@ -5461,9 +5492,19 @@ impl Workbench {
                 + code_lens_shift(lenses, rv);
             let x = gutter_w + TEXT_PAD + dcol as f32 * char_w - scroll_x;
             let y = row_idx as f32 * LINE_H - scroll_y;
+            let extra_id = if group == 0 {
+                format!("editor-cursor-extra-{extra_idx}")
+            } else {
+                format!("editor-cursor-extra-{extra_idx}-g{group}")
+            };
             layers.push(
                 div()
-                    .class("cursor cursor-extra")
+                    .id(extra_id)
+                    .class(if smooth_caret {
+                        "cursor cursor-extra smooth"
+                    } else {
+                        "cursor cursor-extra"
+                    })
                     .left(px(x))
                     .top(px(y))
                     .h(px(LINE_H - 2.0))
@@ -5747,7 +5788,9 @@ impl Workbench {
         self.docs[idx].doc_highlights = doc_highlights;
         self.docs[idx].doc_links = doc_links;
         self.docs[idx].color_infos = color_infos;
-        if self.doc_bool_setting(idx, "editor.minimap.enabled", self.settings.minimap) {
+        if self.doc_bool_setting(idx, "editor.minimap.enabled", self.settings.minimap)
+            && self.doc_minimap_size(idx) != MinimapSize::None
+        {
             let minimap = self.render_minimap(idx, group, cx);
             viewport = viewport.child(minimap);
         }
@@ -6037,12 +6080,25 @@ impl Workbench {
     }
 
     fn render_minimap(&mut self, idx: usize, group: usize, cx: &mut Context<Self>) -> Div {
-        let rows = ((self.geom.vp_h / 3.0).floor() as usize).max(1);
+        let size_mode = self.doc_minimap_size(idx);
+        let full_rows = ((self.geom.vp_h / 3.0).floor() as usize).max(1);
+        let line_count_all = self.docs[idx].doc.line_count().max(1);
+        let rows = match size_mode {
+            MinimapSize::Proportional => line_count_all.min(full_rows).max(1),
+            _ => full_rows,
+        };
+        let render_characters = self.doc_bool_setting(
+            idx,
+            "editor.minimap.renderCharacters",
+            self.settings.minimap_render_characters,
+        );
         let version = self.docs[idx].doc.version;
         let cached = self.docs[idx]
             .minimap
             .as_ref()
-            .is_some_and(|c| c.version == version && c.rows == rows);
+            .is_some_and(|c| {
+                c.version == version && c.rows == rows && c.render_characters == render_characters
+            });
         let bars: Rc<Vec<super::MinimapBar>> = if cached {
             self.docs[idx].minimap.as_ref().unwrap().bars.clone()
         } else {
@@ -6059,18 +6115,89 @@ impl Workbench {
                     if text.trim().is_empty() {
                         continue;
                     }
-                    minimap_line_bars(&text, lang, r, &mut bars);
+                    if render_characters {
+                        minimap_line_bars(&text, lang, r, &mut bars);
+                    } else {
+                        minimap_block_bars(&text, r, &mut bars);
+                    }
                 }
             }
             let bars = Rc::new(bars);
             self.docs[idx].minimap = Some(super::MinimapCache {
                 version,
                 rows,
+                render_characters,
                 bars: bars.clone(),
             });
             bars
         };
         let colors = minimap_colors(&self.active_color_theme);
+        // Minimap decorations: selection bands, diagnostic markers, and find
+        // matches. All are bounded so a pathological file cannot bloat a frame.
+        let selection_color = self
+            .active_color_theme
+            .vars
+            .get("selection")
+            .and_then(|s| parse_color(s))
+            .unwrap_or_else(|| match self.active_color_theme.kind {
+                Theme::Light => rgb(0xadd6ff),
+                _ => rgb(0x264f78),
+            })
+            .opacity(0.55);
+        let mut selection_bands: Vec<(usize, usize)> = Vec::new();
+        {
+            let doc = &self.docs[idx].doc;
+            let (s, e) = doc.selection.normalized();
+            selection_bands.push((s.line, e.line));
+            for sel in self.docs[idx].extra_selections.iter().take(32) {
+                let (s, e) = sel.normalized();
+                selection_bands.push((s.line, e.line));
+            }
+        }
+        let error_color = self
+            .active_color_theme
+            .vars
+            .get("error")
+            .and_then(|s| parse_color(s))
+            .unwrap_or_else(|| rgb(0xf14c4c));
+        let warning_color = self
+            .active_color_theme
+            .vars
+            .get("warning")
+            .and_then(|s| parse_color(s))
+            .unwrap_or_else(|| rgb(0xcca700));
+        let info_color = self
+            .active_color_theme
+            .vars
+            .get("info")
+            .and_then(|s| parse_color(s))
+            .unwrap_or_else(|| rgb(0x3794ff));
+        let mut markers: Vec<(usize, Rgba)> = Vec::new();
+        if let Some(path) = self.docs[idx].doc.path.clone() {
+            for d in self.diagnostics_for(&path).iter().take(256) {
+                let color = match d.severity_code() {
+                    1 => error_color,
+                    2 => warning_color,
+                    3 => info_color,
+                    _ => rgb(0x9d9d9d),
+                };
+                markers.push((d.range.start.line as usize, color));
+            }
+        }
+        let find_color = self
+            .active_color_theme
+            .vars
+            .get("find-match")
+            .and_then(|s| parse_color(s))
+            .unwrap_or_else(|| rgb(0xea5c00))
+            .opacity(0.9);
+        if self.active == Some(idx) && !self.find.query.is_empty() {
+            for m in self.find_matches_for(idx).iter().take(256) {
+                markers.push((m.start.line, find_color));
+            }
+        }
+        let scale_y = (rows as f32 * 3.0) / line_count_all as f32;
+        let show_slider = self.settings.minimap_show_slider;
         let scroll_y = self.docs[idx].scroll_y;
         let vp_h = self.geom.vp_h.max(1.0);
         let row_count = self.docs[idx].doc.line_count().max(1);
@@ -6175,6 +6302,17 @@ impl Workbench {
                 let x = bounds.origin.x + 2.0;
                 let oy = bounds.origin.y;
                 let max_x = bounds.origin.x + bounds.size.width - 2.0;
+                for &(start_line, end_line) in &selection_bands {
+                    let y0 = oy + start_line as f32 * scale_y;
+                    let y1 = oy + (end_line + 1) as f32 * scale_y;
+                    painter.fill(
+                        Bounds {
+                            origin: point(bounds.origin.x, y0),
+                            size: size(bounds.size.width, (y1 - y0).max(2.0)),
+                        },
+                        selection_color,
+                    );
+                }
                 for bar in bars.iter() {
                     let bx = (x + bar.x).min(max_x);
                     let width = bar.width.min((max_x - bx).max(1.0));
@@ -6186,11 +6324,25 @@ impl Workbench {
                         colors[bar.kind.min(5) as usize],
                     );
                 }
+                for &(line, color) in &markers {
+                    let my = (oy + line as f32 * scale_y).min(oy + bounds.size.height - 3.0);
+                    painter.fill(
+                        Bounds {
+                            origin: point(max_x - 4.0, my),
+                            size: size(4.0, 3.0),
+                        },
+                        color,
+                    );
+                }
             }).class("minimap-canvas"))
             .child(
                 div()
                     .id(group_scoped_id("minimap-slider", group))
-                    .class("minimap-slider")
+                    .class(match show_slider {
+                        MinimapShowSlider::Always => "minimap-slider show",
+                        MinimapShowSlider::MouseOver => "minimap-slider mouseover",
+                        MinimapShowSlider::Never => "minimap-slider never",
+                    })
                     .top(px(slider_top))
                     .h(px(slider_h)),
             );
@@ -6222,6 +6374,19 @@ mod tests {
         assert_eq!(active_indent_guide_col(4), Some(0));
         assert_eq!(active_indent_guide_col(8), Some(4));
         assert_eq!(active_indent_guide_col(12), Some(8));
+    }
+
+    #[test]
+    fn minimap_block_bars_mark_non_empty_lines() {
+        let mut bars = Vec::new();
+        minimap_block_bars("    let x = 1;", 3, &mut bars);
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].row, 3);
+        assert!(bars[0].x > 0.0);
+        assert!(bars[0].width > 1.0);
+        let mut empty = Vec::new();
+        minimap_block_bars("   \t", 0, &mut empty);
+        assert!(empty.is_empty());
     }
 
     #[test]

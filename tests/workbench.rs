@@ -27617,3 +27617,38 @@ fn sticky_scroll_pins_enclosing_headers_and_respects_setting() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn minimap_size_none_hides_and_smooth_caret_renders() {
+    let dir = temp_dir("minimap-size-caret");
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "fn main() {\n    let x = 1;\n}\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "minimap").is_some());
+        assert!(cx.element_bounds(w, "editor-cursor").is_some());
+
+        h.update(cx, |wb, _, cx| {
+            wb.settings.minimap_size =
+                bucode::model::settings::MinimapSize::None;
+            wb.settings.cursor_smooth_caret_animation =
+                bucode::model::settings::CursorSmoothCaretAnimation::On;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "minimap").is_none());
+        assert!(cx.element_bounds(w, "editor-cursor").is_some());
+
+        h.update(cx, |wb, _, cx| {
+            wb.settings.minimap_size =
+                bucode::model::settings::MinimapSize::Proportional;
+            wb.settings.minimap_render_characters = false;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "minimap").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

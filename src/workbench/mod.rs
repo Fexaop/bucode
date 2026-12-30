@@ -182,6 +182,7 @@ pub struct MinimapBar {
 pub struct MinimapCache {
     pub version: u64,
     pub rows: usize,
+    pub render_characters: bool,
     pub bars: Rc<Vec<MinimapBar>>,
 }
 
@@ -217,6 +218,7 @@ impl OpenDoc {
             backup_version: None,
             max_line_cols,
             minimap: None,
+            cursor_anim_last: None,
             find_cache: None,
             scope_cache: None,
             bracket_cache: None,
@@ -925,6 +927,9 @@ pub struct OpenDoc {
     pub max_line_cols: usize,
     /// Cached minimap bars keyed by document version and row count.
     pub minimap: Option<MinimapCache>,
+    /// Last rendered cursor position and document version, used to decide
+    /// whether `editor.cursorSmoothCaretAnimation = "explicit"` should animate.
+    cursor_anim_last: Option<(u64, Position)>,
     /// Cached find matches keyed by document version, query and case mode.
     pub find_cache: Option<FindCache>,
     /// Cached enclosing-symbol search for breadcrumbs.
@@ -8162,6 +8167,23 @@ impl Workbench {
         self.doc_language_id(idx)
             .and_then(|lang| self.settings.language_bool(lang, key))
             .unwrap_or(base)
+    }
+
+    /// `editor.cursorSmoothCaretAnimation` for a document, honoring `"[lang]"`.
+    pub fn doc_cursor_smooth_caret_animation(
+        &self,
+        idx: usize,
+    ) -> crate::model::settings::CursorSmoothCaretAnimation {
+        self.doc_language_id(idx)
+            .and_then(|lang| self.settings.language_cursor_smooth_caret_animation(lang))
+            .unwrap_or(self.settings.cursor_smooth_caret_animation)
+    }
+
+    /// `editor.minimap.size` for a document, honoring `"[lang]"`.
+    pub fn doc_minimap_size(&self, idx: usize) -> crate::model::settings::MinimapSize {
+        self.doc_language_id(idx)
+            .and_then(|lang| self.settings.language_minimap_size(lang))
+            .unwrap_or(self.settings.minimap_size)
     }
 
     /// `editor.stickyScroll.maxLineCount` for a document, honoring `"[lang]"`.

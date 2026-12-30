@@ -270,6 +270,9 @@ scope's `"[lang]"` block (with a removable language chip).
 | `workbench.iconTheme` | — | `"Bucode Classic"` | user, workspace | implemented |
 | `editor.wordWrap` | `wordWrap`, `word_wrap` | `false` | user, workspace | implemented |
 | `editor.minimap.enabled` | `minimap` | `true` | user, workspace | implemented |
+| `editor.minimap.size` | — | `"proportional"` (accepts `"fit"`/`"none"`) | user, workspace, language | implemented |
+| `editor.minimap.showSlider` | — | `"mouseover"` (accepts `"always"`/`"never"`) | user, workspace | implemented |
+| `editor.minimap.renderCharacters` | — | `true` | user, workspace, language | implemented |
 | `editor.guides.indentation` | — | `true` | user, workspace, language | implemented |
 | `editor.guides.highlightActiveIndentation` | — | `true` (accepts `"always"`/`"lag"`/`false`) | user, workspace, language | implemented |
 | `editor.rulers` | — | `[]` (numbers or `{ column }` objects, capped at 64) | user, workspace, language | implemented |
@@ -280,6 +283,7 @@ scope's `"[lang]"` block (with a removable language chip).
 | `editor.bracketPairColorization.enabled` | — | `true` | user, workspace, language | implemented |
 | `editor.stickyScroll.enabled` | — | `true` | user, workspace, language | implemented |
 | `editor.stickyScroll.maxLineCount` | — | `5` (clamped to 1–20) | user, workspace, language | implemented |
+| `editor.cursorSmoothCaretAnimation` | — | `"off"` (accepts `"explicit"`/`"on"`) | user, workspace, language | implemented |
 | `editor.lineNumbers` | `lineNumbers`, `line_numbers` | `true` | user, workspace | implemented |
 | `breadcrumbs.enabled` | `breadcrumbs` | `true` | user, workspace | implemented |
 | `workbench.statusBar.visible` | — | `true` | user, workspace | implemented |
@@ -345,7 +349,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | --- | --- | --- |
 | Activity bar, sidebar, status bar, title bar menus | implemented | Visibility toggles, menu bar modes, zen mode, panel maximize. |
 | Editor groups, split/move/close | implemented | Horizontal/vertical splits, group focus, close group, move tab commands. |
-| Editor visual surface | partial | Indentation guides with active-guide highlighting, rulers (`editor.rulers` columns and `{ column }` objects), whitespace rendering (`editor.renderWhitespace` none/boundary/selection/trailing/all with `·`/`→` markers), scroll past end (`editor.scrollBeyondLastLine`), surrounding cursor lines (`editor.cursorSurroundingLines`), word wrap, minimap click-centering and drag with viewport shading; ruler/whitespace/scroll/bracket settings are language-overridable. Bracket-pair coloring (`editor.bracketPairColorization.enabled`, 6 theme colors) and cross-line bracket guide overlays (`editor.guides.bracketPairs` off/active/all). Sticky scroll pins nested enclosing scope headers with line labels (`editor.stickyScroll.enabled`, `editor.stickyScroll.maxLineCount`; click-to-scroll). Smooth caret and minimap decorations remain gaps. |
+| Editor visual surface | partial | Indentation guides with active-guide highlighting, rulers (`editor.rulers` columns and `{ column }` objects), whitespace rendering (`editor.renderWhitespace` none/boundary/selection/trailing/all with `·`/`→` markers), scroll past end (`editor.scrollBeyondLastLine`), surrounding cursor lines (`editor.cursorSurroundingLines`), word wrap, minimap click-centering and drag with viewport shading; ruler/whitespace/scroll/bracket settings are language-overridable. Bracket-pair coloring (`editor.bracketPairColorization.enabled`, 6 theme colors) and cross-line bracket guide overlays (`editor.guides.bracketPairs` off/active/all). Sticky scroll pins nested enclosing scope headers with line labels (`editor.stickyScroll.enabled`, `editor.stickyScroll.maxLineCount`; click-to-scroll). Smooth caret animation (`editor.cursorSmoothCaretAnimation` off/explicit/on via CSS left/top transitions), minimap size/showSlider/renderCharacters settings, and minimap decorations (selection bands, diagnostic markers, find matches). Other minimap settings (maxColumn, side) and accessibility modes remain gaps. |
 | Tab drag/reorder | implemented | Pointer drag reorders single-group tabs and moves tabs between split groups with a drop marker; empty source groups collapse. |
 | Tab overflow scrolling | implemented | Tab strip scrolls horizontally with the wheel and reveals the active tab on activation; bar actions stay pinned. |
 | Explorer file operations | partial | Create/rename/delete/copy path/reveal active/open to side/reveal in OS/cut/copy/paste with incremental naming/cut-move rebasing, File: Duplicate/Rename active file, multi-select (click/Ctrl/Shift/keyboard), batch copy/cut/paste/delete, VS Code root/folder/paste menu gating, pointer drag/drop move and copy with multi-select sources and root/folder targets; undo gaps. |
