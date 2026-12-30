@@ -2394,6 +2394,7 @@ impl Workbench {
         self.ext_sidebar_container.clear();
         self.ext_panel_container = None;
         self.ext_secondary_container = None;
+        self.focused_view = None;
         self.ext_context_keys.clear();
         self.ext_tree.clear();
         self.ext_webviews.clear();
@@ -2887,6 +2888,10 @@ impl Workbench {
             return;
         };
         self.focus_extension_container(&container, preserve_focus, cx);
+        if !preserve_focus {
+            self.focused_view = Some(view_id.to_string());
+            cx.notify();
+        }
     }
 
     /// Reveal a contributed or built-in view container in whichever workbench
@@ -2900,6 +2905,9 @@ impl Workbench {
         let container_id = container_id.trim();
         if container_id.is_empty() {
             return;
+        }
+        if !preserve_focus {
+            self.focused_view = None;
         }
         match container_id {
             "explorer" => {
@@ -4489,6 +4497,43 @@ impl Workbench {
         }
         if need_request {
             self.request_ext_tree_children(view_id, Some(handle.to_string()), cx);
+        }
+        cx.notify();
+    }
+
+    /// Focus a contributed webview view after a click, moving keyboard focus
+    /// to the area that hosts its container.
+    pub(super) fn focus_webview_view(&mut self, view_id: &str, cx: &mut Context<Self>) {
+        self.focused_view = Some(view_id.to_string());
+        let Some(container) = self
+            .ext_views
+            .iter()
+            .find(|view| view.id == view_id)
+            .map(|view| view.container.clone())
+        else {
+            cx.notify();
+            return;
+        };
+        match container.as_str() {
+            "explorer" | "scm" | "debug" | "run" => {
+                self.focus = FocusArea::Explorer;
+            }
+            "search" => {
+                self.focus = FocusArea::Search;
+            }
+            other => {
+                let location = self
+                    .ext_view_containers
+                    .iter()
+                    .find(|candidate| candidate.id == other)
+                    .map(|candidate| candidate.location.as_str())
+                    .unwrap_or("");
+                match location {
+                    "secondarySidebar" => self.focus = FocusArea::Chat,
+                    "panel" => {}
+                    _ => self.focus = FocusArea::Explorer,
+                }
+            }
         }
         cx.notify();
     }
@@ -6740,11 +6785,14 @@ impl Workbench {
                 row = row.title(tooltip.clone());
             }
             let view_id_owned = view_id.to_string();
+            let click_view = view_id.to_string();
             let handle = node.handle.clone();
             let key = node.key.clone();
             let collapsible = node.is_collapsible();
             let command = node.command.clone();
             row = row.on_click(cx.listener(move |this, _, _, cx| {
+                this.focused_view = Some(click_view.clone());
+                this.focus = FocusArea::Explorer;
                 if let Some((cmd, args)) = command.clone() {
                     cx.stop_propagation();
                     this.run_extension_command_with_args(&cmd, args, cx);
@@ -6761,6 +6809,7 @@ impl Workbench {
                 move |this, e: &ContextMenuEvent, _, cx| {
                     cx.stop_propagation();
                     this.focus = FocusArea::Explorer;
+                    this.focused_view = Some(ctx_view.clone());
                     this.context_menu = Some(super::ContextMenuState {
                         x: e.position.x.0,
                         y: e.position.y.0,
@@ -8210,6 +8259,7 @@ impl Workbench {
         ctx.sidebar_focus = true;
         ctx.editor_focus = false;
         ctx.editor_text_focus = false;
+        ctx.focused_view = Some(view_id.to_string());
         ctx.extra
             .insert("view".to_string(), serde_json::json!(view_id));
         if let Some(value) = context_value {
@@ -9514,8 +9564,17 @@ mod tests {
                 assert_eq!(wb.ext_sidebar_container, "acme.sidebar");
                 assert!(wb.sidebar_visible);
                 assert_eq!(wb.focus, FocusArea::Explorer);
+                assert_eq!(
+                    wb.key_context().focused_view.as_deref(),
+                    Some("acme.sidebarView")
+                );
+                assert!(wb.key_context().eval("focusedView == acme.sidebarView"));
 
+                // Leaving view focus clears focusedView without discarding
+                // the remembered extension view.
                 wb.focus = FocusArea::Editor;
+                assert_eq!(wb.key_context().focused_view, None);
+                assert!(wb.key_context().eval("!focusedView"));
                 wb.on_exthost_event(
                     ExtHostEvent::FocusViewContainer {
                         container_id: "acme.panel".to_string(),
@@ -9527,6 +9586,7 @@ mod tests {
                 assert_eq!(wb.panel_tab, PanelTab::Extension);
                 assert_eq!(wb.ext_panel_container.as_deref(), Some("acme.panel"));
                 assert_eq!(wb.focus, FocusArea::Editor);
+                assert_eq!(wb.key_context().focused_view, None);
 
                 wb.on_exthost_event(
                     ExtHostEvent::FocusView {
@@ -9538,6 +9598,10 @@ mod tests {
                 assert!(wb.chat_sidebar_visible);
                 assert_eq!(wb.ext_secondary_container.as_deref(), Some("acme.secondary"));
                 assert_eq!(wb.focus, FocusArea::Chat);
+                assert_eq!(
+                    wb.key_context().focused_view.as_deref(),
+                    Some("acme.secondaryView")
+                );
 
                 wb.on_exthost_event(
                     ExtHostEvent::FocusView {
@@ -9548,6 +9612,10 @@ mod tests {
                 );
                 assert_eq!(wb.sidebar, SidebarView::SourceControl);
                 assert!(wb.sidebar_visible);
+                assert_eq!(
+                    wb.key_context().focused_view.as_deref(),
+                    Some("acme.scmView")
+                );
 
                 wb.on_exthost_event(
                     ExtHostEvent::FocusViewContainer {
@@ -9557,6 +9625,10 @@ mod tests {
                     cx,
                 );
                 assert_eq!(wb.sidebar, SidebarView::Explorer);
+                assert_eq!(
+                    wb.key_context().focused_view.as_deref(),
+                    Some("workbench.explorer.fileView")
+                );
                 wb.on_exthost_event(
                     ExtHostEvent::FocusViewContainer {
                         container_id: "debug".to_string(),
@@ -9565,6 +9637,36 @@ mod tests {
                     cx,
                 );
                 assert_eq!(wb.sidebar, SidebarView::Run);
+                assert_eq!(
+                    wb.key_context().focused_view.as_deref(),
+                    Some("workbench.debug.welcome")
+                );
+
+                // Built-in viewlets map to their primary view IDs only while
+                // the sidebar is visible and has focus.
+                wb.sidebar = SidebarView::Search;
+                wb.focus = FocusArea::Search;
+                assert_eq!(
+                    wb.key_context().focused_view.as_deref(),
+                    Some("workbench.search")
+                );
+                wb.sidebar = SidebarView::SourceControl;
+                wb.focus = FocusArea::ScmInput;
+                assert_eq!(
+                    wb.key_context().focused_view.as_deref(),
+                    Some("workbench.scm")
+                );
+                wb.sidebar = SidebarView::Extensions;
+                wb.focus = FocusArea::ExtensionsSearch;
+                assert_eq!(
+                    wb.key_context().focused_view.as_deref(),
+                    Some("workbench.extensions.search")
+                );
+                wb.sidebar_visible = false;
+                assert_eq!(wb.key_context().focused_view, None);
+                wb.sidebar_visible = true;
+                wb.focus = FocusArea::Editor;
+                assert_eq!(wb.key_context().focused_view, None);
             })
             .unwrap();
         });

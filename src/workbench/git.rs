@@ -745,6 +745,7 @@ impl Workbench {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.focus = FocusArea::ScmInput;
+                        this.focused_view = None;
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -1046,6 +1047,7 @@ impl Workbench {
     pub(super) fn open_scm_panel(&mut self, cx: &mut Context<Self>) {
         self.sidebar = SidebarView::SourceControl;
         self.sidebar_visible = true;
+        self.focused_view = None;
         self.refresh_git(cx);
         cx.notify();
     }

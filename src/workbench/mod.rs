@@ -2438,6 +2438,9 @@ pub struct Workbench {
     pub ext_sidebar_container: String,
     pub ext_panel_container: Option<String>,
     pub ext_secondary_container: Option<String>,
+    /// Last explicitly focused contributed view. Built-in viewlets and
+    /// visibility are resolved dynamically in `resolve_focused_view`.
+    pub focused_view: Option<String>,
     /// View-title overflow (`...`) menu when opened.
     pub ext_view_menu: Option<ExtViewMenuState>,
     /// Builtin or extension command (with optional command-URI arguments)
@@ -2748,6 +2751,7 @@ impl Workbench {
             ext_sidebar_container: String::new(),
             ext_panel_container: None,
             ext_secondary_container: None,
+            focused_view: None,
             pending_view_command: None,
             ext_view_menu: None,
             ext_context_keys: HashMap::new(),
@@ -4971,6 +4975,7 @@ impl Workbench {
     /// `activate_explorer_row`) so press+drag does not mutate the tree layout.
     pub(crate) fn select_explorer_row(&mut self, path: &Path, mods: Modifiers) {
         self.focus = FocusArea::Explorer;
+        self.focused_view = None;
         if mods.shift {
             self.extend_explorer_selection(path);
             return;
@@ -5007,6 +5012,7 @@ impl Workbench {
     /// Open a file or toggle a folder on a plain Explorer click release.
     pub(crate) fn activate_explorer_row(&mut self, path: &Path, is_dir: bool) {
         self.focus = FocusArea::Explorer;
+        self.focused_view = None;
         self.select_explorer_single(path);
         if is_dir {
             self.workspace.toggle_dir(path);
@@ -5027,6 +5033,7 @@ impl Workbench {
         y: f32,
     ) {
         self.focus = FocusArea::Explorer;
+        self.focused_view = None;
         let extended_primary = match self.workspace.selected.as_deref() {
             Some(primary) => self.explorer_selection.iter().any(|p| p == primary),
             None => !self.explorer_selection.is_empty(),
@@ -6853,23 +6860,27 @@ impl Workbench {
             "view.explorer" => {
                 self.sidebar = SidebarView::Explorer;
                 self.sidebar_visible = true;
+                self.focused_view = None;
             }
             "view.source_control" => {
                 self.sidebar = SidebarView::SourceControl;
                 self.sidebar_visible = true;
                 self.focus = FocusArea::Explorer;
+                self.focused_view = None;
                 self.refresh_git(cx);
             }
             "view.search" => {
                 self.sidebar = SidebarView::Search;
                 self.sidebar_visible = true;
                 self.focus = FocusArea::Search;
+                self.focused_view = None;
                 self.search_field = SearchField::Query;
             }
             "view.replace" => {
                 self.sidebar = SidebarView::Search;
                 self.sidebar_visible = true;
                 self.focus = FocusArea::Search;
+                self.focused_view = None;
                 self.search_replace_open = true;
                 self.search_field = SearchField::Replace;
             }
@@ -6877,6 +6888,7 @@ impl Workbench {
                 self.sidebar = SidebarView::Extensions;
                 self.sidebar_visible = true;
                 self.focus = FocusArea::ExtensionsSearch;
+                self.focused_view = None;
             }
             "extensions.install_vsix" => {
                 self.sidebar = SidebarView::Extensions;
@@ -6887,6 +6899,7 @@ impl Workbench {
                 self.sidebar = SidebarView::Run;
                 self.sidebar_visible = true;
                 self.focus = FocusArea::Explorer;
+                self.focused_view = None;
                 self.reload_debug_configs();
             }
             "debug.select_configuration" => self.debug_open_config_palette(),
@@ -8287,6 +8300,7 @@ impl Workbench {
             debug_type,
             debug_paused,
             debug_console_focus: focus == FocusArea::DebugConsole,
+            focused_view: self.resolve_focused_view(),
             resource_language: language,
             resource_scheme: scheme,
             resource_filename: filename,
@@ -8295,6 +8309,78 @@ impl Workbench {
             resource_path: path_str,
             extra,
         }
+    }
+
+    /// Resolve `focusedView` for the current focus area and sidebar/panel
+    /// selection. Explicitly focused contributed views win only while their
+    /// container is the one currently on screen; built-in viewlets fall back
+    /// to their primary view ID.
+    fn resolve_focused_view(&self) -> Option<String> {
+        let explicit_in = |container: &str| {
+            self.focused_view.as_deref().filter(|id| {
+                !id.is_empty()
+                    && self
+                        .ext_views
+                        .iter()
+                        .any(|view| view.id == *id && view.container == container)
+            })
+        };
+        let first_view_in = |container: &str| {
+            self.ext_views
+                .iter()
+                .find(|view| {
+                    view.container == container
+                        && matches!(view.kind.as_str(), "tree" | "webview")
+                })
+                .map(|view| view.id.clone())
+        };
+        if self.focus == FocusArea::ScmInput {
+            return (self.sidebar_visible && self.sidebar == SidebarView::SourceControl)
+                .then(|| "workbench.scm".to_string());
+        }
+        let sidebar_view_focus = matches!(
+            self.focus,
+            FocusArea::Explorer | FocusArea::Search | FocusArea::ExtensionsSearch
+        );
+        if sidebar_view_focus && self.sidebar_visible {
+            let container = match self.sidebar {
+                SidebarView::Explorer => Some("explorer"),
+                SidebarView::SourceControl => Some("scm"),
+                SidebarView::Run => Some("debug"),
+                SidebarView::ExtensionView => Some(self.ext_sidebar_container.as_str()),
+                _ => None,
+            };
+            if let Some(container) = container {
+                if let Some(id) = explicit_in(container) {
+                    return Some(id.to_string());
+                }
+                if let Some(id) = first_view_in(container) {
+                    if self.sidebar == SidebarView::ExtensionView {
+                        return Some(id);
+                    }
+                }
+            }
+            return match self.sidebar {
+                SidebarView::Explorer => Some("workbench.explorer.fileView".to_string()),
+                SidebarView::Search => Some("workbench.search".to_string()),
+                SidebarView::SourceControl => Some("workbench.scm".to_string()),
+                SidebarView::Run => Some("workbench.debug.welcome".to_string()),
+                SidebarView::Extensions => Some("workbench.extensions.search".to_string()),
+                SidebarView::ExtensionView => None,
+                _ => None,
+            };
+        }
+        if self.focus == FocusArea::Chat && self.chat_sidebar_visible {
+            if let Some(container) = self.ext_secondary_container.as_deref() {
+                if let Some(id) = explicit_in(container) {
+                    return Some(id.to_string());
+                }
+                if let Some(id) = first_view_in(container) {
+                    return Some(id);
+                }
+            }
+        }
+        None
     }
 
     /// Context used for menu items attached to a concrete Explorer resource.
@@ -10222,6 +10308,42 @@ mod tests {
                 assert!(wb.lsp_clients.is_empty());
             }
         });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn key_context_exposes_focused_view_for_builtin_viewlets() {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "bucode-wb-focused-view-{}-{id}",
+            std::process::id()
+        ));
+        let cfg = base.join("cfg");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let mut wb = Workbench::new_with_config(None, Some(cfg));
+        wb.sidebar_visible = true;
+        wb.sidebar = SidebarView::Explorer;
+        wb.focus = FocusArea::Explorer;
+        let ctx = wb.key_context();
+        assert_eq!(
+            ctx.focused_view.as_deref(),
+            Some("workbench.explorer.fileView")
+        );
+        assert!(ctx.eval("focusedView == workbench.explorer.fileView"));
+
+        wb.sidebar = SidebarView::SourceControl;
+        assert_eq!(wb.key_context().focused_view.as_deref(), Some("workbench.scm"));
+        wb.sidebar = SidebarView::Run;
+        assert_eq!(
+            wb.key_context().focused_view.as_deref(),
+            Some("workbench.debug.welcome")
+        );
+        wb.sidebar_visible = false;
+        assert_eq!(wb.key_context().focused_view, None);
+        assert!(wb.key_context().eval("!focusedView"));
+
+        drop(wb);
         let _ = std::fs::remove_dir_all(&base);
     }
 

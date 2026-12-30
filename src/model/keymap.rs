@@ -267,6 +267,9 @@ pub struct KeyContext {
     pub debug_type: Option<String>,
     pub debug_paused: bool,
     pub debug_console_focus: bool,
+    /// ID of the view currently focused (sidebar/panel view or contributed
+    /// extension view). `None` when focus is outside any view.
+    pub focused_view: Option<String>,
     pub resource_language: String,
     pub resource_scheme: String,
     pub resource_filename: String,
@@ -936,6 +939,11 @@ impl KeyContext {
                 .map(|kind| WhenValue::Str(kind.to_string())),
             "debugPaused" => boolean(self.debug_paused),
             "inDebugRepl" | "debugConsoleFocus" => boolean(self.debug_console_focus),
+            "focusedView" => self
+                .focused_view
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(|id| WhenValue::Str(id.to_string())),
             "shellExecutionSupported"
             | "processExecutionSupported"
             | "customExecutionSupported" => boolean(true),
@@ -1801,6 +1809,32 @@ mod tests {
         assert!(!KeyContext::default().eval("explorerViewletVisible"));
         assert!(!KeyContext::default().eval("inDebugMode"));
         assert!(!KeyContext::default().eval("resourceIsDirty"));
+    }
+
+    #[test]
+    fn focused_view_context_key_matches_view_ids_and_extension_overrides() {
+        let mut ctx = KeyContext::default();
+        assert!(!ctx.eval("focusedView"));
+        assert!(!ctx.eval("focusedView == workbench.scm"));
+        assert!(ctx.eval("focusedView != workbench.scm"));
+
+        ctx.focused_view = Some("gitlens.views.branches".into());
+        assert!(ctx.eval("focusedView"));
+        assert!(ctx.eval("focusedView == gitlens.views.branches"));
+        assert!(ctx.eval("focusedView =~ /^gitlens\\.views\\./"));
+        assert!(!ctx.eval("focusedView == gitlens.views.commits"));
+        assert!(ctx.eval("focusedView != workbench.scm"));
+
+        // Empty ids behave like unset.
+        ctx.focused_view = Some(String::new());
+        assert!(!ctx.eval("focusedView"));
+
+        // Extension setContext overrides the built-in key.
+        ctx.focused_view = Some("gitlens.views.branches".into());
+        ctx.extra
+            .insert("focusedView".into(), serde_json::json!("overridden"));
+        assert!(ctx.eval("focusedView == overridden"));
+        assert!(!ctx.eval("focusedView == gitlens.views.branches"));
     }
 
     #[test]

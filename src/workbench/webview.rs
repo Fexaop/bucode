@@ -1096,14 +1096,22 @@ impl Workbench {
             return div().class("webview-view");
         };
         let target = WebviewTarget::View(view_id.to_string());
-        self.render_webview_surface(
+        let mut surface = self.render_webview_surface(
             &target,
             view_id,
             &view.html,
             view.received_messages.last(),
             "Webview view content will appear here.",
             cx,
-        )
+        );
+        let focus_view = view_id.to_string();
+        surface = surface.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                this.focus_webview_view(&focus_view, cx);
+            }),
+        );
+        surface
     }
 }
 
