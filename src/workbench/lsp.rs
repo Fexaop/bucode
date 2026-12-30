@@ -45,6 +45,7 @@ use super::{
     HierarchyPending, HierarchyStage, HierarchyState, HierarchyTrailEntry, HoverState,
     InlayHintSpan, LINE_H, SelectionChainState, SelectionDirection, SelectionPendingState,
     SemanticTokenSpan, SignatureHelpState, TEXT_PAD, Workbench,
+    semantic_modifier_bit,
 };
 
 const MAX_COMPLETION_ROWS: usize = 12;
@@ -1363,7 +1364,7 @@ impl Workbench {
             }
         }
 
-        // Semantic tokens: full document request, version keyed. Direct LSP
+        // Semantic tokens: full or delta request, version keyed. Direct LSP
         // tokens share the same overlay cache as extension-provider tokens.
         if let Some(client) = self.lsp_clients.get(&lang).cloned() {
             let caps = client.capabilities();
@@ -1375,14 +1376,36 @@ impl Workbench {
                     .as_ref()
                     .is_some_and(|(p, v)| *p == key && *v == version)
             {
-                client.request(
-                    "textDocument/semanticTokens/full",
-                    json!({ "textDocument": { "uri": uri_from_path(&path) } }),
-                    LspRequestTag::SemanticTokens {
-                        path: path.clone(),
-                        version,
-                    },
-                );
+                let previous_result_id = if caps.semantic_tokens.delta
+                    && self.docs[idx].semantic_tokens_raw.is_some()
+                {
+                    self.docs[idx].semantic_tokens_result_id.clone()
+                } else {
+                    None
+                };
+                if let Some(previous_result_id) = previous_result_id {
+                    client.request(
+                        "textDocument/semanticTokens/full/delta",
+                        json!({
+                            "textDocument": { "uri": uri_from_path(&path) },
+                            "previousResultId": previous_result_id,
+                        }),
+                        LspRequestTag::SemanticTokensDelta {
+                            path: path.clone(),
+                            version,
+                            previous_result_id,
+                        },
+                    );
+                } else {
+                    client.request(
+                        "textDocument/semanticTokens/full",
+                        json!({ "textDocument": { "uri": uri_from_path(&path) } }),
+                        LspRequestTag::SemanticTokens {
+                            path: path.clone(),
+                            version,
+                        },
+                    );
+                }
                 self.lsp_semantic_tokens_requested = Some((key.clone(), version));
             }
         }
@@ -4902,16 +4925,81 @@ impl Workbench {
                     return;
                 }
                 let lang = self.docs[idx].doc.language;
-                let Some(legend) = self
+                let Some(caps) = self
                     .lsp_clients
                     .get(&lang)
-                    .map(|client| client.capabilities().semantic_tokens.token_types)
+                    .map(|client| client.capabilities().semantic_tokens)
                 else {
                     return;
                 };
-                let spans =
-                    parse_lsp_semantic_tokens(&value, &self.docs[idx].doc, &legend);
-                self.docs[idx].set_semantic_tokens(version, spans);
+                let Some(raw) = lsp_semantic_token_data(&value) else {
+                    return;
+                };
+                let spans = decode_lsp_semantic_tokens(
+                    &raw,
+                    &self.docs[idx].doc,
+                    &caps.token_types,
+                    &caps.token_modifiers,
+                );
+                let result_id = lsp_semantic_result_id(&value);
+                self.docs[idx].set_lsp_semantic_tokens(version, spans, raw, result_id);
+            }
+            LspRequestTag::SemanticTokensDelta {
+                path,
+                version,
+                previous_result_id,
+            } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let lang = self.docs[idx].doc.language;
+                let Some(caps) = self
+                    .lsp_clients
+                    .get(&lang)
+                    .map(|client| client.capabilities().semantic_tokens)
+                else {
+                    return;
+                };
+                // A delta response can still arrive as a full token payload.
+                let raw = if let Some(raw) = lsp_semantic_token_data(&value) {
+                    raw
+                } else if self.docs[idx].semantic_tokens_result_id.as_deref()
+                    != Some(previous_result_id.as_str())
+                {
+                    return;
+                } else {
+                    let Some(previous) = self.docs[idx].semantic_tokens_raw.as_deref() else {
+                        return;
+                    };
+                    match apply_lsp_semantic_tokens_delta(previous, &value) {
+                        Some(raw) => raw,
+                        None => {
+                            self.docs[idx].semantic_tokens_result_id = None;
+                            self.docs[idx].semantic_tokens_raw = None;
+                            return;
+                        }
+                    }
+                };
+                let spans = decode_lsp_semantic_tokens(
+                    &raw,
+                    &self.docs[idx].doc,
+                    &caps.token_types,
+                    &caps.token_modifiers,
+                );
+                let result_id = lsp_semantic_result_id(&value)
+                    .or(Some(previous_result_id));
+                self.docs[idx].set_lsp_semantic_tokens(version, spans, raw, result_id);
             }
             LspRequestTag::InlayHints { path, version } => {
                 let Ok(value) = result else {
@@ -6006,39 +6094,130 @@ pub(super) fn parse_inlay_hints(
     hints
 }
 
-/// Decode standard LSP `SemanticTokens` delta-encoded data using the server
-/// legend into byte-offset spans clipped to the document.
-pub(super) fn parse_lsp_semantic_tokens(
-    result: &serde_json::Value,
-    doc: &TextDocument,
-    legend: &[String],
-) -> Vec<SemanticTokenSpan> {
-    let Some(items) = result
+const MAX_SEMANTIC_TOKEN_DATA: usize = 100_000 * 5;
+
+/// Extract standard LSP semantic token data as a flat u32 array. Malformed
+/// trailing entries are ignored instead of failing the whole response.
+pub(super) fn lsp_semantic_token_data(result: &serde_json::Value) -> Option<Vec<u32>> {
+    let items = result
         .get("data")
         .and_then(serde_json::Value::as_array)
-        .or_else(|| result.as_array())
-    else {
-        return Vec::new();
+        .or_else(|| result.as_array())?;
+    let mut out = Vec::with_capacity(items.len().min(MAX_SEMANTIC_TOKEN_DATA));
+    for item in items {
+        let Some(value) = item
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+        else {
+            break;
+        };
+        out.push(value);
+        if out.len() >= MAX_SEMANTIC_TOKEN_DATA {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Extract a semantic tokens result ID, accepting string and numeric IDs from
+/// permissive servers.
+pub(super) fn lsp_semantic_result_id(result: &serde_json::Value) -> Option<String> {
+    let value = result.get("resultId")?;
+    match value {
+        serde_json::Value::String(text) if !text.is_empty() => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// Apply a `SemanticTokensDelta` edit list to previously stored encoded data.
+/// Returns `None` if any edit is malformed or would exceed the token-data cap.
+pub(super) fn apply_lsp_semantic_tokens_delta(
+    previous: &[u32],
+    result: &serde_json::Value,
+) -> Option<Vec<u32>> {
+    let edits = result.get("edits")?.as_array()?;
+    let mut data = previous.to_vec();
+    for edit in edits {
+        let start = usize::try_from(edit.get("start")?.as_u64()?).ok()?;
+        let delete_count = usize::try_from(edit.get("deleteCount")?.as_u64()?).ok()?;
+        if start > data.len() || delete_count > data.len().saturating_sub(start) {
+            return None;
+        }
+        let replacement = match edit.get("data") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let value = item
+                        .as_u64()
+                        .and_then(|value| u32::try_from(value).ok())?;
+                    out.push(value);
+                    if out.len() > MAX_SEMANTIC_TOKEN_DATA {
+                        return None;
+                    }
+                }
+                out
+            }
+            Some(_) => return None,
+        };
+        let next_len = data
+            .len()
+            .saturating_sub(delete_count)
+            .saturating_add(replacement.len());
+        if next_len > MAX_SEMANTIC_TOKEN_DATA {
+            return None;
+        }
+        data.splice(start..start + delete_count, replacement);
+    }
+    Some(data)
+}
+
+fn semantic_modifier_mask(names: &[String], mask: u32) -> u16 {
+    let mut bits = 0u16;
+    for (index, name) in names.iter().enumerate().take(32) {
+        if mask & (1u32 << index) != 0 {
+            if let Some(bit) = semantic_modifier_bit(name) {
+                bits |= bit;
+            }
+        }
+    }
+    bits
+}
+
+fn normalized_semantic_modifiers(item: &serde_json::Value) -> u16 {
+    let Some(names) = item.get("modifiers").and_then(serde_json::Value::as_array) else {
+        return 0;
     };
+    let mut bits = 0u16;
+    for name in names.iter().filter_map(serde_json::Value::as_str) {
+        if let Some(bit) = semantic_modifier_bit(name) {
+            bits |= bit;
+        }
+    }
+    bits
+}
+
+/// Decode standard LSP `SemanticTokens` delta-encoded data using the server
+/// legend into byte-offset spans clipped to the document.
+pub(super) fn decode_lsp_semantic_tokens(
+    data: &[u32],
+    doc: &TextDocument,
+    legend: &[String],
+    modifier_names: &[String],
+) -> Vec<SemanticTokenSpan> {
     let line_count = doc.line_count();
-    let mut spans = Vec::with_capacity((items.len() / 5).min(4096));
+    let mut spans = Vec::with_capacity((data.len() / 5).min(4096));
     let mut line: u64 = 0;
     let mut start: u64 = 0;
-    for chunk in items.chunks_exact(5) {
+    for chunk in data.chunks_exact(5) {
         if spans.len() >= 100_000 {
             break;
         }
-        let (Some(delta_line), Some(delta_start), Some(length), Some(token_type)) = (
-            chunk[0].as_u64(),
-            chunk[1].as_u64(),
-            chunk[2].as_u64(),
-            chunk[3].as_u64(),
-        ) else {
-            break;
-        };
-        if chunk[4].as_u64().is_none() {
-            break;
-        }
+        let delta_line = u64::from(chunk[0]);
+        let delta_start = u64::from(chunk[1]);
+        let length = u64::from(chunk[2]);
+        let token_type = u64::from(chunk[3]);
         if delta_line > 0 {
             line = line.saturating_add(delta_line);
             start = delta_start;
@@ -6076,11 +6255,24 @@ pub(super) fn parse_lsp_semantic_tokens(
                 start: start_byte,
                 end: end_byte,
                 kind,
+                modifiers: semantic_modifier_mask(modifier_names, chunk[4]),
             });
         }
     }
     spans.sort_by_key(|span| (span.line, span.start));
     spans
+}
+
+#[cfg(test)]
+pub(super) fn parse_lsp_semantic_tokens(
+    result: &serde_json::Value,
+    doc: &TextDocument,
+    legend: &[String],
+) -> Vec<SemanticTokenSpan> {
+    let Some(data) = lsp_semantic_token_data(result) else {
+        return Vec::new();
+    };
+    decode_lsp_semantic_tokens(&data, doc, legend, &[])
 }
 
 /// Decode normalized semantic tokens from the extension host (`line`,
@@ -6124,6 +6316,7 @@ pub(super) fn parse_semantic_tokens(
         let Some(kind) = semantic_token_kind(type_name) else {
             continue;
         };
+        let modifiers = normalized_semantic_modifiers(item);
         let line = line as usize;
         if line >= line_count {
             continue;
@@ -6145,6 +6338,7 @@ pub(super) fn parse_semantic_tokens(
                 start,
                 end,
                 kind,
+                modifiers,
             });
         }
     }
@@ -6811,6 +7005,7 @@ mod tests {
                 start: 0,
                 end: 1,
                 kind: TokenKind::Keyword,
+                modifiers: 0,
             }
         );
         assert_eq!(
@@ -6820,6 +7015,7 @@ mod tests {
                 start: 1,
                 end: 5,
                 kind: TokenKind::Variable,
+                modifiers: 0,
             }
         );
         assert_eq!(
@@ -6829,6 +7025,7 @@ mod tests {
                 start: 0,
                 end: 6,
                 kind: TokenKind::Keyword,
+                modifiers: 0,
             }
         );
         assert!(parse_lsp_semantic_tokens(&json!(null), &doc, &legend).is_empty());
@@ -6855,6 +7052,7 @@ mod tests {
                 start: 1,
                 end: 5,
                 kind: TokenKind::Variable,
+                modifiers: 0,
             }
         );
         assert_eq!(
@@ -6864,6 +7062,7 @@ mod tests {
                 start: 5,
                 end: 6,
                 kind: TokenKind::Function,
+                modifiers: 0,
             }
         );
         assert_eq!(
@@ -6873,8 +7072,80 @@ mod tests {
                 start: 0,
                 end: 6,
                 kind: TokenKind::Keyword,
+                modifiers: 0,
             }
         );
+    }
+
+    #[test]
+    fn decodes_semantic_modifiers_and_applies_delta_edits() {
+        use super::super::{
+            SEMANTIC_MODIFIER_ASYNC, SEMANTIC_MODIFIER_DECLARATION,
+            SEMANTIC_MODIFIER_DEPRECATED, SEMANTIC_MODIFIER_READONLY,
+        };
+
+        let doc = TextDocument::from_text(None, "let alpha = 1\nlet beta = 2\n");
+        let types = vec!["keyword".to_string(), "variable".to_string()];
+        let modifiers = vec![
+            "declaration".to_string(),
+            "unknownModifier".to_string(),
+            "readonly".to_string(),
+            "async".to_string(),
+            "deprecated".to_string(),
+        ];
+        let result = json!({
+            "resultId": "r1",
+            "data": [0, 0, 3, 0, 0b10101u32, 0, 4, 5, 1, 0b11000u32]
+        });
+        let raw = lsp_semantic_token_data(&result).unwrap();
+        assert_eq!(lsp_semantic_result_id(&result), Some("r1".to_string()));
+        let spans = decode_lsp_semantic_tokens(&raw, &doc, &types, &modifiers);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(
+            spans[0].modifiers,
+            SEMANTIC_MODIFIER_DECLARATION | SEMANTIC_MODIFIER_READONLY | SEMANTIC_MODIFIER_DEPRECATED
+        );
+        assert_eq!(
+            spans[1].modifiers,
+            SEMANTIC_MODIFIER_ASYNC | SEMANTIC_MODIFIER_DEPRECATED
+        );
+
+        let delta = json!({
+            "resultId": "r2",
+            "edits": [
+                {
+                    "start": 0,
+                    "deleteCount": 10,
+                    "data": [
+                        0, 0, 3, 0, 0,
+                        0, 4, 5, 1, 0b00100u32,
+                        1, 0, 3, 0, 0
+                    ]
+                },
+                {"start": 15, "deleteCount": 0, "data": [0, 4, 5, 1, 0b00100u32]}
+            ]
+        });
+        let next = apply_lsp_semantic_tokens_delta(&raw, &delta).unwrap();
+        assert_eq!(next.len(), 20);
+        let spans = decode_lsp_semantic_tokens(&next, &doc, &types, &modifiers);
+        assert_eq!(spans.len(), 4);
+        assert_eq!(spans[3].line, 1);
+        assert_eq!(spans[3].modifiers, SEMANTIC_MODIFIER_READONLY);
+        assert!(
+            apply_lsp_semantic_tokens_delta(
+                &raw,
+                &json!({"edits": [{"start": 99, "deleteCount": 0}]})
+            )
+            .is_none()
+        );
+        assert!(lsp_semantic_token_data(&json!(null)).is_none());
+
+        let normalized = json!({"tokens": [
+            {"line": 0, "start": 4, "length": 5, "type": "variable", "modifiers": ["declaration", "unknown"]}
+        ]});
+        let spans = parse_semantic_tokens(&normalized, &doc);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].modifiers, SEMANTIC_MODIFIER_DECLARATION);
     }
 
     #[test]

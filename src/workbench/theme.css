@@ -1438,6 +1438,16 @@ html, body {
 .tk-heading { color: var(--tk-heading); font-weight: 700; }
 .tk-link { color: var(--tk-link); }
 .tk-emphasis { color: var(--tk-emphasis); font-style: italic; }
+.tk-sem-declaration { text-decoration: underline; text-underline-offset: 2px; }
+.tk-sem-definition { text-decoration: underline; text-underline-offset: 2px; }
+.tk-sem-readonly { opacity: 0.85; }
+.tk-sem-static { font-style: italic; }
+.tk-sem-deprecated { text-decoration: line-through; }
+.tk-sem-abstract { font-style: italic; }
+.tk-sem-async { font-style: italic; }
+.tk-sem-modification { text-decoration: underline; text-underline-offset: 2px; }
+.tk-sem-documentation { opacity: 0.9; }
+.tk-sem-defaultLibrary { text-decoration: underline dotted; text-underline-offset: 2px; }
 
 /* ---- find widget ------------------------------------------------------ */
 

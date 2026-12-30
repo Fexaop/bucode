@@ -850,6 +850,11 @@ pub enum LspRequestTag {
         path: PathBuf,
         version: u64,
     },
+    SemanticTokensDelta {
+        path: PathBuf,
+        version: u64,
+        previous_result_id: String,
+    },
     InlayHints {
         path: PathBuf,
         version: u64,

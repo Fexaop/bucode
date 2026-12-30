@@ -220,6 +220,8 @@ impl OpenDoc {
             ext_folds_requested_version: None,
             semantic_tokens: None,
             semantic_tokens_requested_version: None,
+            semantic_tokens_result_id: None,
+            semantic_tokens_raw: None,
             semantic_tokens_by_line: HashMap::new(),
             inlay_hints: None,
             inlay_hints_requested_version: None,
@@ -254,6 +256,18 @@ impl OpenDoc {
         self.semantic_tokens_by_line = by_line;
     }
 
+    pub(super) fn set_lsp_semantic_tokens(
+        &mut self,
+        version: u64,
+        spans: Vec<SemanticTokenSpan>,
+        raw: Vec<u32>,
+        result_id: Option<String>,
+    ) {
+        self.set_semantic_tokens(version, spans);
+        self.semantic_tokens_raw = Some(raw);
+        self.semantic_tokens_result_id = result_id;
+    }
+
     /// Refresh the cached maximum display width after edits that do not go
     /// through the incremental typing/cursor path (formatting, completion,
     /// extension edits, deletes, workspace edits).
@@ -277,6 +291,8 @@ impl OpenDoc {
         self.ext_folds_requested_version = None;
         self.semantic_tokens = None;
         self.semantic_tokens_requested_version = None;
+        self.semantic_tokens_result_id = None;
+        self.semantic_tokens_raw = None;
         self.semantic_tokens_by_line.clear();
         self.inlay_hints = None;
         self.inlay_hints_requested_version = None;
@@ -847,6 +863,10 @@ pub struct OpenDoc {
     /// document version. Offsets are byte offsets within each logical line.
     pub semantic_tokens: Option<(u64, Vec<SemanticTokenSpan>)>,
     semantic_tokens_requested_version: Option<u64>,
+    /// Last direct-LSP semantic token result ID and flat encoded data, used
+    /// to request and apply `semanticTokens/full/delta` edits.
+    pub(super) semantic_tokens_result_id: Option<String>,
+    pub(super) semantic_tokens_raw: Option<Vec<u32>>,
     /// Per-line semantic token index built once when a response arrives so
     /// rendering never scans or clones the full span list per frame.
     semantic_tokens_by_line: HashMap<usize, Vec<SemanticTokenSpan>>,
@@ -1812,6 +1832,48 @@ pub struct CodeLensSpan {
     pub data: Option<serde_json::Value>,
 }
 
+/// Bit flags for standard LSP semantic token modifiers. Unknown modifier names
+/// advertised by a server legend are ignored rather than shifting known bits.
+pub const SEMANTIC_MODIFIER_DECLARATION: u16 = 1 << 0;
+pub const SEMANTIC_MODIFIER_DEFINITION: u16 = 1 << 1;
+pub const SEMANTIC_MODIFIER_READONLY: u16 = 1 << 2;
+pub const SEMANTIC_MODIFIER_STATIC: u16 = 1 << 3;
+pub const SEMANTIC_MODIFIER_DEPRECATED: u16 = 1 << 4;
+pub const SEMANTIC_MODIFIER_ABSTRACT: u16 = 1 << 5;
+pub const SEMANTIC_MODIFIER_ASYNC: u16 = 1 << 6;
+pub const SEMANTIC_MODIFIER_MODIFICATION: u16 = 1 << 7;
+pub const SEMANTIC_MODIFIER_DOCUMENTATION: u16 = 1 << 8;
+pub const SEMANTIC_MODIFIER_DEFAULT_LIBRARY: u16 = 1 << 9;
+
+pub(crate) const SEMANTIC_MODIFIER_CLASSES: [(u16, &str); 10] = [
+    (SEMANTIC_MODIFIER_DECLARATION, "tk-sem-declaration"),
+    (SEMANTIC_MODIFIER_DEFINITION, "tk-sem-definition"),
+    (SEMANTIC_MODIFIER_READONLY, "tk-sem-readonly"),
+    (SEMANTIC_MODIFIER_STATIC, "tk-sem-static"),
+    (SEMANTIC_MODIFIER_DEPRECATED, "tk-sem-deprecated"),
+    (SEMANTIC_MODIFIER_ABSTRACT, "tk-sem-abstract"),
+    (SEMANTIC_MODIFIER_ASYNC, "tk-sem-async"),
+    (SEMANTIC_MODIFIER_MODIFICATION, "tk-sem-modification"),
+    (SEMANTIC_MODIFIER_DOCUMENTATION, "tk-sem-documentation"),
+    (SEMANTIC_MODIFIER_DEFAULT_LIBRARY, "tk-sem-defaultLibrary"),
+];
+
+pub(crate) fn semantic_modifier_bit(name: &str) -> Option<u16> {
+    Some(match name {
+        "declaration" => SEMANTIC_MODIFIER_DECLARATION,
+        "definition" => SEMANTIC_MODIFIER_DEFINITION,
+        "readonly" => SEMANTIC_MODIFIER_READONLY,
+        "static" => SEMANTIC_MODIFIER_STATIC,
+        "deprecated" => SEMANTIC_MODIFIER_DEPRECATED,
+        "abstract" => SEMANTIC_MODIFIER_ABSTRACT,
+        "async" => SEMANTIC_MODIFIER_ASYNC,
+        "modification" => SEMANTIC_MODIFIER_MODIFICATION,
+        "documentation" => SEMANTIC_MODIFIER_DOCUMENTATION,
+        "defaultLibrary" => SEMANTIC_MODIFIER_DEFAULT_LIBRARY,
+        _ => return None,
+    })
+}
+
 /// One decoded semantic token applied over syntax highlighting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SemanticTokenSpan {
@@ -1819,6 +1881,7 @@ pub struct SemanticTokenSpan {
     pub start: usize,
     pub end: usize,
     pub kind: crate::model::syntax::TokenKind,
+    pub modifiers: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -7712,6 +7775,8 @@ impl Workbench {
             open.ext_folds_requested_version = None;
             open.semantic_tokens = None;
             open.semantic_tokens_requested_version = None;
+            open.semantic_tokens_result_id = None;
+            open.semantic_tokens_raw = None;
             open.semantic_tokens_by_line.clear();
             open.inlay_hints = None;
             open.inlay_hints_requested_version = None;

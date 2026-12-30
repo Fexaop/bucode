@@ -23392,10 +23392,19 @@ fn lsp_semantic_tokens_overlay_and_refresh_for_new_versions() {
                     && s.kind == bucode::model::syntax::TokenKind::Keyword
             }));
             assert!(spans.iter().any(|s| {
+                s.line == 0
+                    && s.start == 4
+                    && s.end == 9
+                    && s.kind == bucode::model::syntax::TokenKind::Function
+                    && s.modifiers
+                        == bucode::workbench::SEMANTIC_MODIFIER_DECLARATION
+            }));
+            assert!(spans.iter().any(|s| {
                 s.line == 1
                     && s.start == 4
                     && s.end == 9
                     && s.kind == bucode::model::syntax::TokenKind::Variable
+                    && s.modifiers == bucode::workbench::SEMANTIC_MODIFIER_READONLY
             }));
             assert!(spans.iter().any(|s| {
                 s.line == 1
@@ -23427,6 +23436,22 @@ fn lsp_semantic_tokens_overlay_and_refresh_for_new_versions() {
                 })
         });
         assert!(refreshed, "semantic tokens did not refresh for the new version");
+        assert!(
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.starts_with("request:textDocument/semanticTokens/full/delta:")),
+            "semantic tokens refresh did not use a delta request: {:?}",
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.starts_with("delta-edits:1:")),
+            "mock server did not emit a delta edit: {:?}",
+            wb(&h, cx).lsp_output
+        );
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
@@ -23696,7 +23721,9 @@ fn lsp_server_refresh_requests_repoll_document_features() {
                     >= 2
                 && output
                     .iter()
-                    .filter(|line| *line == "request:textDocument/semanticTokens/full")
+                    .filter(|line| {
+                        line.starts_with("request:textDocument/semanticTokens/full")
+                    })
                     .count()
                     >= 2
                 && output

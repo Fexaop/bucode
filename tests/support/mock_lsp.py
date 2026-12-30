@@ -149,6 +149,73 @@ def replace_edits(text, needle, replacement):
 
 
 DOCS = {}
+SEMANTIC_RESULTS = {}
+
+
+def semantic_token_data(text):
+    keywords = {
+        "def", "return", "class", "if", "else", "for", "in",
+        "import", "from", "as", "True", "False", "None",
+    }
+    pattern = re.compile(r'"[^"]*"|[A-Za-z_][A-Za-z0-9_]*|\d+')
+    encoded = []
+    prev_line = 0
+    prev_start = 0
+    for li, line in enumerate(split_lines(text)):
+        for match in pattern.finditer(line):
+            word = match.group(0)
+            modifier_mask = 0
+            if word.startswith('"'):
+                token_type = 3
+            elif word.isdigit():
+                token_type = 5
+            elif word in keywords:
+                token_type = 0
+            elif word == "alpha":
+                token_type = 2
+                modifier_mask = 1  # declaration
+            elif word == "value":
+                token_type = 1
+                modifier_mask = 2  # readonly
+            else:
+                token_type = 1
+            start = col_utf16(line, match.start())
+            length = col_utf16(line, match.end()) - start
+            if length <= 0:
+                continue
+            if li != prev_line:
+                delta_line = li - prev_line
+                delta_start = start
+            else:
+                delta_line = 0
+                delta_start = start - prev_start
+            prev_line = li
+            prev_start = start
+            encoded.extend([delta_line, delta_start, length, token_type, modifier_mask])
+    return encoded
+
+
+def semantic_delta_edits(old, new):
+    if old == new:
+        return []
+    prefix = 0
+    limit = min(len(old), len(new))
+    while prefix < limit and old[prefix] == new[prefix]:
+        prefix += 1
+    suffix = 0
+    while (
+        suffix < len(old) - prefix
+        and suffix < len(new) - prefix
+        and old[len(old) - 1 - suffix] == new[len(new) - 1 - suffix]
+    ):
+        suffix += 1
+    return [
+        {
+            "start": prefix,
+            "deleteCount": len(old) - prefix - suffix,
+            "data": new[prefix : len(new) - suffix],
+        }
+    ]
 
 
 def identifier_at(text, line_no, character):
@@ -459,9 +526,9 @@ def handle(msg):
                         "semanticTokensProvider": {
                             "legend": {
                                 "tokenTypes": ["keyword", "variable", "function", "string", "comment", "number"],
-                                "tokenModifiers": ["declaration"],
+                                "tokenModifiers": ["declaration", "readonly", "deprecated"],
                             },
-                            "full": {"delta": False},
+                            "full": {"delta": True},
                         },
                         "executeCommandProvider": {"commands": ["mock.run"]},
                     },
@@ -521,6 +588,7 @@ def handle(msg):
     if method == "textDocument/didClose":
         uri = params["textDocument"]["uri"]
         DOCS.pop(uri, None)
+        SEMANTIC_RESULTS.pop(uri, None)
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": []}})
         return
 
@@ -1046,44 +1114,46 @@ def handle(msg):
         log("request:textDocument/semanticTokens/full")
         uri = params["textDocument"]["uri"]
         doc = DOCS.get(uri, {"text": ""})
-        keywords = {"def", "return", "class", "if", "else", "for", "in", "import", "from", "as", "True", "False", "None"}
-        pattern = re.compile(r'"[^"]*"|[A-Za-z_][A-Za-z0-9_]*|\d+')
-        encoded = []
-        prev_line = 0
-        prev_start = 0
-        for li, line in enumerate(split_lines(doc["text"])):
-            for match in pattern.finditer(line):
-                word = match.group(0)
-                if word.startswith('"'):
-                    token_type = 3
-                elif word.isdigit():
-                    token_type = 5
-                elif word in keywords:
-                    token_type = 0
-                elif word == "alpha":
-                    token_type = 2
-                else:
-                    token_type = 1
-                start = col_utf16(line, match.start())
-                length = col_utf16(line, match.end()) - start
-                if length <= 0:
-                    continue
-                if li != prev_line:
-                    delta_line = li - prev_line
-                    delta_start = start
-                else:
-                    delta_line = 0
-                    delta_start = start - prev_start
-                prev_line = li
-                prev_start = start
-                encoded.extend([delta_line, delta_start, length, token_type, 0])
+        encoded = semantic_token_data(doc["text"])
+        result_id = "mock-" + str(doc.get("version", 0))
+        SEMANTIC_RESULTS[uri] = {"resultId": result_id, "data": encoded}
         send({
             "jsonrpc": "2.0",
             "id": mid,
             "result": {
-                "resultId": "mock-" + str(doc.get("version", 0)),
+                "resultId": result_id,
                 "data": encoded,
             },
+        })
+        return
+
+    if method == "textDocument/semanticTokens/full/delta":
+        previous_id = str(params.get("previousResultId", ""))
+        log(
+            "request:textDocument/semanticTokens/full/delta:"
+            + previous_id
+        )
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        encoded = semantic_token_data(doc["text"])
+        result_id = "mock-" + str(doc.get("version", 0))
+        previous = SEMANTIC_RESULTS.get(uri)
+        if previous is None or previous["resultId"] != previous_id:
+            log("delta-fallback-full")
+            SEMANTIC_RESULTS[uri] = {"resultId": result_id, "data": encoded}
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"resultId": result_id, "data": encoded},
+            })
+            return
+        edits = semantic_delta_edits(previous["data"], encoded)
+        log(f"delta-edits:{len(edits)}:{len(encoded)}")
+        SEMANTIC_RESULTS[uri] = {"resultId": result_id, "data": encoded}
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"resultId": result_id, "edits": edits},
         })
         return
 

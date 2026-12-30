@@ -268,7 +268,7 @@ UI, folder/remote scopes, schema metadata/validation, profile sync, and
 | Rename/references/definition/symbols | implemented | Workspace edits and symbol palettes wired. |
 | Formatting (document/selection/on save) | implemented | Runs through active language server. |
 | Folding | partial | Heuristic plus LSP/extension range and server refresh request support; gutter chevrons and fold-level commands are partial. |
-| Semantic tokens | partial | Direct LSP full-document tokens (with server refresh requests) and extension-provider tokens styled with shared overlays; delta requests and token modifiers coverage incomplete. |
+| Semantic tokens | partial | Direct LSP full-document and `full/delta` (with `resultId`, bounded delta application, full-response fallback), standard token modifier flags and CSS classes, server refresh requests, and extension-provider tokens styled with shared overlays; range requests and theme-specific modifier tuning remain partial. |
 | Inlay hints / code lenses | implemented | Direct LSP and extension providers render, refresh (including server refresh requests), participate in word-wrap width, execute commands, apply clickable inlay hint edits/commands or inlayHint/resolve, and resolve deferred code lenses via codeLens/resolve. |
 | Selection ranges / document links / document highlights | implemented | Direct LSP and extension providers cover smart-select chains, clickable file links with underlines, and cursor highlights. |
 | Linked editing | implemented | `textDocument/linkedEditingRange` capability/request, range validation, `wordPattern` enforcement, atomic mirrored edits with undo/redo tracking, provider refresh/clear guards, and editor decorations; covered by model and mock-LSP headless tests. |
