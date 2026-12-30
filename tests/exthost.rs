@@ -9392,6 +9392,40 @@ function fileUri(root, rel) {
   return vscode.Uri.file(root + '/' + rel);
 }
 
+function partUriText(value) {
+  return value && typeof value.toString === 'function' ? value.toString() : String(value);
+}
+
+function summarizeWorkspaceEntries(edit) {
+  const entries = edit && typeof edit.entries === 'function' ? edit.entries() : [];
+  return entries.map(function (entry) {
+    return {
+      uri: partUriText(entry.uri),
+      startLine: entry.start.line,
+      startCharacter: entry.start.character,
+      endLine: entry.end.line,
+      endCharacter: entry.end.character,
+      text: entry.text,
+    };
+  });
+}
+
+function summarizeWorkspaceFileOps(edit) {
+  const fileOps = edit && Array.isArray(edit._fileOps) ? edit._fileOps : [];
+  return fileOps.map(function (op) {
+    return {
+      kind: op.kind,
+      path: typeof op.path === 'string' ? op.path : null,
+      oldPath: typeof op.oldPath === 'string' ? op.oldPath : null,
+      newPath: typeof op.newPath === 'string' ? op.newPath : null,
+      overwrite: op.overwrite === true,
+      ignoreIfExists: op.ignoreIfExists === true,
+      recursive: op.recursive === true,
+      ignoreIfNotExists: op.ignoreIfNotExists === true,
+    };
+  });
+}
+
 function historyResponseReport(turn) {
   const response = turn && Array.isArray(turn.response) ? turn.response : [];
   return response.map(function (part) {
@@ -9401,14 +9435,12 @@ function historyResponseReport(turn) {
       return { kind: 'markdown', value: value };
     }
     if (part instanceof vscode.ChatResponseTextEditPart) {
+      const hidden = part._workspaceEdit;
       return {
         kind: 'textEdit',
-        uri:
-          part.uri && typeof part.uri.toString === 'function'
-            ? part.uri.toString()
-            : String(part.uri),
+        uri: partUriText(part.uri),
         isDone: part.isDone === true,
-        hasWorkspaceEdit: part._workspaceEdit !== undefined,
+        hasWorkspaceEdit: hidden !== undefined,
         edits: (part.edits || []).map(function (edit) {
           return {
             startLine: edit.range.start.line,
@@ -9418,41 +9450,22 @@ function historyResponseReport(turn) {
             newText: edit.newText,
           };
         }),
+        workspace:
+          hidden !== undefined
+            ? {
+                entries: summarizeWorkspaceEntries(hidden),
+                fileOps: summarizeWorkspaceFileOps(hidden),
+              }
+            : null,
       };
     }
     if (part instanceof vscode.ChatResponseWorkspaceEditPart) {
-      const edit = part.edit;
-      const entries = edit && typeof edit.entries === 'function' ? edit.entries() : [];
-      const fileOps = edit && Array.isArray(edit._fileOps) ? edit._fileOps : [];
       return {
         kind: 'workspaceEdit',
         hasEdit: Boolean(part.edit),
         editsCount: (part.edits || []).length,
-        entries: entries.map(function (entry) {
-          return {
-            uri:
-              entry.uri && typeof entry.uri.toString === 'function'
-                ? entry.uri.toString()
-                : String(entry.uri),
-            startLine: entry.start.line,
-            startCharacter: entry.start.character,
-            endLine: entry.end.line,
-            endCharacter: entry.end.character,
-            text: entry.text,
-          };
-        }),
-        fileOps: fileOps.map(function (op) {
-          return {
-            kind: op.kind,
-            path: typeof op.path === 'string' ? op.path : null,
-            oldPath: typeof op.oldPath === 'string' ? op.oldPath : null,
-            newPath: typeof op.newPath === 'string' ? op.newPath : null,
-            overwrite: op.overwrite === true,
-            ignoreIfExists: op.ignoreIfExists === true,
-            recursive: op.recursive === true,
-            ignoreIfNotExists: op.ignoreIfNotExists === true,
-          };
-        }),
+        entries: summarizeWorkspaceEntries(part.edit),
+        fileOps: summarizeWorkspaceFileOps(part.edit),
       };
     }
     return {
@@ -9507,15 +9520,31 @@ exports.activate = function () {
       }
       if (request.prompt === 'history') {
         const prior = context.history;
+        const requestTurn = prior.length >= 2 ? prior[prior.length - 2] : undefined;
+        const responseTurn = prior.length >= 2 ? prior[prior.length - 1] : undefined;
         const report = {
           historyLength: prior.length,
-          requestPrompt: prior[0] ? prior[0].prompt : null,
-          parts: historyResponseReport(prior[1]),
+          requestClass:
+            requestTurn && requestTurn.constructor ? requestTurn.constructor.name : null,
+          responseClass:
+            responseTurn && responseTurn.constructor ? responseTurn.constructor.name : null,
+          requestPrompt: requestTurn ? requestTurn.prompt : null,
+          parts: historyResponseReport(responseTurn),
         };
         stream.markdown('HISTORY:' + JSON.stringify(report));
         return { metadata: { mode: 'history', historyLength: report.historyLength } };
       }
       if (request.prompt === 'bounds') {
+        const companion = function () {
+          const edit = new vscode.WorkspaceEdit();
+          edit.replace(
+            fileUri(root, 'bounds/companion-valid.ts'),
+            new vscode.Range(0, 0, 0, 1),
+            'ok'
+          );
+          return edit;
+        };
+        const longPath = root + '/bounds/' + 'p'.repeat(4096);
         stream.markdown('start');
 
         const tooManyEdits = [];
@@ -9541,6 +9570,16 @@ exports.activate = function () {
         ];
         stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'bounds/big.txt'), oversized));
         stream.markdown('drop:oversized-text');
+
+        stream.push(
+          new vscode.ChatResponseTextEditPart(fileUri(root, 'bounds/multibyte.txt'), [
+            new vscode.TextEdit(
+              new vscode.Range(0, 0, 0, 1),
+              '\u00e9'.repeat(32768) + 'a'
+            ),
+          ])
+        );
+        stream.markdown('drop:oversized-text-multibyte');
 
         const untitled = vscode.Uri.parse('untitled:/scratch.txt');
         stream.push(
@@ -9577,6 +9616,16 @@ exports.activate = function () {
         stream.markdown('drop:reversed-range');
 
         stream.push(
+          new vscode.ChatResponseTextEditPart(fileUri(root, 'bounds/reversed-same-line.ts'), [
+            {
+              range: { start: { line: 1, character: 5 }, end: { line: 1, character: 2 } },
+              newText: 'x',
+            },
+          ])
+        );
+        stream.markdown('drop:reversed-same-line-range');
+
+        stream.push(
           new vscode.ChatResponseTextEditPart(fileUri(root, 'bounds/negative.ts'), [
             {
               range: { start: { line: 0, character: -1 }, end: { line: 0, character: 1 } },
@@ -9586,8 +9635,202 @@ exports.activate = function () {
         );
         stream.markdown('drop:negative-range');
 
+        stream.push(
+          new vscode.ChatResponseTextEditPart(fileUri(root, 'bounds/negative-line.ts'), [
+            {
+              range: { start: { line: -1, character: 0 }, end: { line: 0, character: 1 } },
+              newText: 'x',
+            },
+          ])
+        );
+        stream.markdown('drop:negative-start-line');
+
+        // Path is 4090 ASCII bytes (within the 4 KiB path cap) but the
+        // generated file:// URI is 4097 bytes, over the 4 KiB URI cap.
+        const uriCapPath = root + '/' + 'u'.repeat(4090 - root.length - 1);
+        stream.push(
+          new vscode.ChatResponseTextEditPart(vscode.Uri.file(uriCapPath), [
+            new vscode.TextEdit(new vscode.Range(0, 0, 0, 1), 'x'),
+          ])
+        );
+        stream.markdown('drop:oversized-textedit-uri');
+
+        stream.push(
+          new vscode.ChatResponseTextEditPart(fileUri(root, 'bounds/long-entry.rs'), [
+            {
+              path: longPath,
+              range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+              newText: 'x',
+            },
+          ])
+        );
+        stream.markdown('drop:oversized-textedit-path');
+
+        const longEditTarget = companion();
+        longEditTarget.replace(vscode.Uri.file(longPath), new vscode.Range(0, 0, 0, 1), 'bad');
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(longEditTarget));
+        stream.markdown('drop:oversized-workspaceedit-path');
+
+        const longCreate = companion();
+        longCreate.createFile(vscode.Uri.file(longPath));
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(longCreate));
+        stream.markdown('drop:oversized-file-op-create');
+
+        const longDelete = companion();
+        longDelete.deleteFile(vscode.Uri.file(longPath));
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(longDelete));
+        stream.markdown('drop:oversized-file-op-delete');
+
+        const longRenameOld = companion();
+        longRenameOld.renameFile(
+          vscode.Uri.file(longPath),
+          fileUri(root, 'bounds/rename-target.ts')
+        );
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(longRenameOld));
+        stream.markdown('drop:oversized-file-op-rename-old');
+
+        const longRenameNew = companion();
+        longRenameNew.renameFile(
+          fileUri(root, 'bounds/rename-source.ts'),
+          vscode.Uri.file(longPath)
+        );
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(longRenameNew));
+        stream.markdown('drop:oversized-file-op-rename-new');
+
+        stream.push(
+          new vscode.ChatResponseTextEditPart('relative/uri.rs', [
+            new vscode.TextEdit(new vscode.Range(0, 0, 0, 1), 'x'),
+          ])
+        );
+        stream.markdown('drop:relative-textedit-uri');
+
+        stream.push(
+          new vscode.ChatResponseTextEditPart(fileUri(root, 'bounds/relative-entry.rs'), [
+            {
+              path: 'relative/override.rs',
+              range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+              newText: 'x',
+            },
+          ])
+        );
+        stream.markdown('drop:relative-textedit-path');
+
+        const relativeWorkspaceTarget = companion();
+        relativeWorkspaceTarget.replace(
+          'relative/target.ts',
+          new vscode.Range(0, 0, 0, 1),
+          'bad'
+        );
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(relativeWorkspaceTarget));
+        stream.markdown('drop:relative-workspaceedit-target');
+
+        const relativeCreate = companion();
+        relativeCreate.createFile('relative/new.ts');
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(relativeCreate));
+        stream.markdown('drop:relative-file-op-create');
+
+        const relativeDelete = companion();
+        relativeDelete.deleteFile('relative/old.ts');
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(relativeDelete));
+        stream.markdown('drop:relative-file-op-delete');
+
+        const relativeRenameOld = companion();
+        relativeRenameOld.renameFile('relative/old.ts', fileUri(root, 'bounds/renamed.ts'));
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(relativeRenameOld));
+        stream.markdown('drop:relative-file-op-rename-old');
+
+        const relativeRenameNew = companion();
+        relativeRenameNew.renameFile(fileUri(root, 'bounds/rename-source.ts'), 'relative/new.ts');
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(relativeRenameNew));
+        stream.markdown('drop:relative-file-op-rename-new');
+
+        const unknownKind = companion();
+        unknownKind._fileOps.push({ kind: 'move', path: root + '/bounds/moved.ts' });
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(unknownKind));
+        stream.markdown('drop:unknown-file-op-kind');
+
         stream.markdown('end');
         return { metadata: { mode: 'bounds' } };
+      }
+      if (request.prompt === 'workspace-text-edit') {
+        stream.markdown('ws-before');
+        const edit = new vscode.WorkspaceEdit();
+        edit.replace(fileUri(root, 'src/main.ts'), new vscode.Range(3, 2, 3, 7), 'main-edit');
+        edit.replace(fileUri(root, 'src/other.ts'), new vscode.Range(7, 0, 7, 4), 'other-edit');
+        edit.createFile(fileUri(root, 'src/created.ts'), {
+          overwrite: true,
+          ignoreIfExists: false,
+        });
+        edit.deleteFile(fileUri(root, 'src/removed.ts'), {
+          recursive: false,
+          ignoreIfNotExists: true,
+        });
+        edit.renameFile(fileUri(root, 'src/main.ts'), fileUri(root, 'src/renamed.ts'), {
+          overwrite: true,
+          ignoreIfExists: true,
+        });
+        stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'src/main.ts'), edit));
+        stream.markdown('ws-after');
+        return { metadata: { mode: 'workspace-text-edit' } };
+      }
+      if (request.prompt === 'limits') {
+        stream.markdown('limits-start');
+
+        const maxEdits = [];
+        for (let i = 0; i < 64; i++) {
+          maxEdits.push(new vscode.TextEdit(new vscode.Range(i, 0, i, 1), 'e' + i));
+        }
+        stream.push(
+          new vscode.ChatResponseTextEditPart(fileUri(root, 'limits/max-edits.rs'), maxEdits)
+        );
+        stream.markdown('after-max-edits');
+
+        const maxOps = new vscode.WorkspaceEdit();
+        for (let i = 0; i < 16; i++) {
+          maxOps.createFile(fileUri(root, 'limits/op' + i + '.ts'), {
+            overwrite: i % 2 === 0,
+            ignoreIfExists: i % 3 === 0,
+          });
+        }
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(maxOps));
+        stream.markdown('after-max-ops');
+
+        stream.push(
+          new vscode.ChatResponseTextEditPart(fileUri(root, 'limits/max-text.txt'), [
+            new vscode.TextEdit(
+              new vscode.Range(0, 0, 0, 1),
+              '\u00e9'.repeat(32768)
+            ),
+          ])
+        );
+        stream.markdown('after-max-text');
+
+        stream.textEdit(fileUri(root, 'limits/direct-text.rs'), [
+          new vscode.TextEdit(new vscode.Range(3, 1, 3, 4), 'one'),
+          new vscode.TextEdit(new vscode.Range(5, 0, 5, 2), 'two'),
+        ]);
+        stream.markdown('after-direct-text');
+
+        const directWorkspace = new vscode.WorkspaceEdit();
+        directWorkspace.replace(
+          fileUri(root, 'limits/direct-ws-a.ts'),
+          new vscode.Range(0, 1, 0, 2),
+          'A'
+        );
+        directWorkspace.deleteFile(fileUri(root, 'limits/direct-ws-old.ts'), {
+          recursive: true,
+          ignoreIfNotExists: false,
+        });
+        stream.workspaceEdit(directWorkspace);
+        stream.markdown('after-direct-ws');
+
+        stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'limits/empty.rs'), []));
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(new vscode.WorkspaceEdit()));
+        stream.textEdit(fileUri(root, 'limits/empty-direct.rs'), []);
+        stream.markdown('after-empty');
+
+        stream.markdown('limits-end');
+        return { metadata: { mode: 'limits' } };
       }
       return { metadata: { mode: 'unknown' } };
     }
@@ -9781,6 +10024,8 @@ fn chat_participant_streams_typed_edit_parts_and_history() {
         report,
         json!({
             "historyLength": 2,
+            "requestClass": "ChatRequestTurn",
+            "responseClass": "ChatResponseTurn",
             "requestPrompt": "stream",
             "parts": [
                 { "kind": "markdown", "value": "before" },
@@ -9795,7 +10040,8 @@ fn chat_participant_streams_typed_edit_parts_and_history() {
                         "endLine": 2,
                         "endCharacter": 9,
                         "newText": "hello"
-                    }]
+                    }],
+                    "workspace": null
                 },
                 {
                     "kind": "workspaceEdit",
@@ -9885,25 +10131,372 @@ fn chat_participant_drops_invalid_and_oversized_edit_parts() {
         parts.iter().all(|part| part.kind == "markdown"),
         "invalid or oversized edits leaked a typed chat part: {parts:?}"
     );
-    let texts: Vec<(&str, &str)> = parts
+    let expected_markdown = vec![
+        "start",
+        "drop:too-many-edits",
+        "drop:too-many-file-ops",
+        "drop:oversized-text",
+        "drop:oversized-text-multibyte",
+        "drop:nonfile-textedit",
+        "drop:nonfile-workspace-target",
+        "drop:nonfile-file-op",
+        "drop:reversed-range",
+        "drop:reversed-same-line-range",
+        "drop:negative-range",
+        "drop:negative-start-line",
+        "drop:oversized-textedit-uri",
+        "drop:oversized-textedit-path",
+        "drop:oversized-workspaceedit-path",
+        "drop:oversized-file-op-create",
+        "drop:oversized-file-op-delete",
+        "drop:oversized-file-op-rename-old",
+        "drop:oversized-file-op-rename-new",
+        "drop:relative-textedit-uri",
+        "drop:relative-textedit-path",
+        "drop:relative-workspaceedit-target",
+        "drop:relative-file-op-create",
+        "drop:relative-file-op-delete",
+        "drop:relative-file-op-rename-old",
+        "drop:relative-file-op-rename-new",
+        "drop:unknown-file-op-kind",
+        "end",
+    ];
+    let texts: Vec<&str> = parts.iter().map(|part| part.text.as_str()).collect();
+    assert_eq!(texts, expected_markdown, "unexpected chat parts: {parts:?}");
+
+    // Dropped parts must not reappear when the response is reconstructed into
+    // history for a follow-up request.
+    let (history_parts, history_metadata) =
+        send_and_collect_chat(&mut h, timeout, 2, "history");
+    assert_eq!(
+        history_metadata,
+        json!({ "mode": "history", "historyLength": 2 })
+    );
+    assert_eq!(history_parts.len(), 1, "parts: {history_parts:?}");
+    assert_eq!(history_parts[0].kind, "markdown");
+    let report_text = history_parts[0]
+        .text
+        .strip_prefix("HISTORY:")
+        .unwrap_or_else(|| panic!("missing HISTORY report: {}", history_parts[0].text));
+    let report: Value = serde_json::from_str(report_text).expect("history report JSON");
+    let expected_parts: Vec<Value> = expected_markdown
         .iter()
-        .map(|part| (part.kind.as_str(), part.text.as_str()))
+        .map(|text| json!({ "kind": "markdown", "value": text }))
         .collect();
     assert_eq!(
-        texts,
+        report,
+        json!({
+            "historyLength": 2,
+            "requestClass": "ChatRequestTurn",
+            "responseClass": "ChatResponseTurn",
+            "requestPrompt": "bounds",
+            "parts": expected_parts,
+        })
+    );
+
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn chat_participant_handles_edit_limits_variants_and_workspace_history() {
+    let root = temp_root("chat-edit-limits");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    write_typed_chat_edit_fixture(&extensions_dir);
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+
+    // Exactly-at-limit parts are accepted whole; empty non-isDone parts and
+    // direct stream.textEdit/stream.workspaceEdit calls behave as expected.
+    let (limit_parts, limit_metadata) = send_and_collect_chat(&mut h, timeout, 1, "limits");
+    assert_eq!(limit_metadata, json!({ "mode": "limits" }));
+    assert_eq!(limit_parts.len(), 13, "unexpected parts: {limit_parts:?}");
+    let kinds: Vec<&str> = limit_parts
+        .iter()
+        .map(|part| part.kind.as_str())
+        .collect();
+    assert_eq!(
+        kinds,
         vec![
-            ("markdown", "start"),
-            ("markdown", "drop:too-many-edits"),
-            ("markdown", "drop:too-many-file-ops"),
-            ("markdown", "drop:oversized-text"),
-            ("markdown", "drop:nonfile-textedit"),
-            ("markdown", "drop:nonfile-workspace-target"),
-            ("markdown", "drop:nonfile-file-op"),
-            ("markdown", "drop:reversed-range"),
-            ("markdown", "drop:negative-range"),
-            ("markdown", "end"),
+            "markdown",
+            "textEdit",
+            "markdown",
+            "workspaceEdit",
+            "markdown",
+            "textEdit",
+            "markdown",
+            "textEdit",
+            "markdown",
+            "workspaceEdit",
+            "markdown",
+            "markdown",
+            "markdown",
         ],
-        "unexpected chat parts: {parts:?}"
+        "unexpected chat parts: {limit_parts:?}"
+    );
+    for (index, text) in [
+        (0, "limits-start"),
+        (2, "after-max-edits"),
+        (4, "after-max-ops"),
+        (6, "after-max-text"),
+        (8, "after-direct-text"),
+        (10, "after-direct-ws"),
+        (11, "after-empty"),
+        (12, "limits-end"),
+    ] {
+        assert_eq!(limit_parts[index].kind, "markdown");
+        assert_eq!(limit_parts[index].text, text);
+    }
+
+    let max_edits_path = workspace.join("limits/max-edits.rs");
+    let max_edits_uri = chat_edit_uri(&workspace, "limits/max-edits.rs");
+    assert_eq!(limit_parts[1].kind, "textEdit");
+    assert_eq!(limit_parts[1].uri.as_deref(), Some(max_edits_uri.as_str()));
+    assert!(!limit_parts[1].is_done);
+    assert!(limit_parts[1].file_operations.is_empty());
+    let expected_max_edits: Vec<ExtWorkspaceTextEdit> = (0..64u32)
+        .map(|i| ExtWorkspaceTextEdit {
+            path: max_edits_path.clone(),
+            start: ExtPosition::new(i, 0),
+            end: ExtPosition::new(i, 1),
+            text: format!("e{i}"),
+        })
+        .collect();
+    assert_eq!(limit_parts[1].edits, expected_max_edits);
+
+    assert_eq!(limit_parts[3].kind, "workspaceEdit");
+    assert_eq!(limit_parts[3].uri, None);
+    assert!(limit_parts[3].edits.is_empty());
+    let expected_max_ops: Vec<ExtFileOperation> = (0..16u32)
+        .map(|i| ExtFileOperation::Create {
+            path: workspace.join(format!("limits/op{i}.ts")),
+            overwrite: i % 2 == 0,
+            ignore_if_exists: i % 3 == 0,
+        })
+        .collect();
+    assert_eq!(limit_parts[3].file_operations, expected_max_ops);
+
+    let max_text_uri = chat_edit_uri(&workspace, "limits/max-text.txt");
+    let expected_max_text = "\u{e9}".repeat(32768);
+    assert_eq!(expected_max_text.len(), 65536);
+    assert_eq!(limit_parts[5].kind, "textEdit");
+    assert_eq!(limit_parts[5].uri.as_deref(), Some(max_text_uri.as_str()));
+    assert_eq!(
+        limit_parts[5].edits,
+        vec![ExtWorkspaceTextEdit {
+            path: workspace.join("limits/max-text.txt"),
+            start: ExtPosition::new(0, 0),
+            end: ExtPosition::new(0, 1),
+            text: expected_max_text,
+        }]
+    );
+    assert!(limit_parts[5].file_operations.is_empty());
+
+    let direct_text_uri = chat_edit_uri(&workspace, "limits/direct-text.rs");
+    assert_eq!(limit_parts[7].kind, "textEdit");
+    assert_eq!(
+        limit_parts[7].uri.as_deref(),
+        Some(direct_text_uri.as_str())
+    );
+    assert_eq!(
+        limit_parts[7].edits,
+        vec![
+            ExtWorkspaceTextEdit {
+                path: workspace.join("limits/direct-text.rs"),
+                start: ExtPosition::new(3, 1),
+                end: ExtPosition::new(3, 4),
+                text: "one".to_string(),
+            },
+            ExtWorkspaceTextEdit {
+                path: workspace.join("limits/direct-text.rs"),
+                start: ExtPosition::new(5, 0),
+                end: ExtPosition::new(5, 2),
+                text: "two".to_string(),
+            },
+        ]
+    );
+    assert!(limit_parts[7].file_operations.is_empty());
+
+    assert_eq!(limit_parts[9].kind, "workspaceEdit");
+    assert_eq!(limit_parts[9].uri, None);
+    assert_eq!(
+        limit_parts[9].edits,
+        vec![ExtWorkspaceTextEdit {
+            path: workspace.join("limits/direct-ws-a.ts"),
+            start: ExtPosition::new(0, 1),
+            end: ExtPosition::new(0, 2),
+            text: "A".to_string(),
+        }]
+    );
+    assert_eq!(
+        limit_parts[9].file_operations,
+        vec![ExtFileOperation::Delete {
+            path: workspace.join("limits/direct-ws-old.ts"),
+            recursive: true,
+            ignore_if_not_exists: false,
+        }]
+    );
+
+    // ChatResponseTextEditPart constructed from a WorkspaceEdit with multiple
+    // target files and file operations streams all of them as one textEdit.
+    let (ws_parts, ws_metadata) =
+        send_and_collect_chat(&mut h, timeout, 2, "workspace-text-edit");
+    assert_eq!(ws_metadata, json!({ "mode": "workspace-text-edit" }));
+    assert_eq!(ws_parts.len(), 3, "unexpected parts: {ws_parts:?}");
+    assert_eq!(ws_parts[0].kind, "markdown");
+    assert_eq!(ws_parts[0].text, "ws-before");
+    let main_uri = chat_edit_uri(&workspace, "src/main.ts");
+    let other_uri = chat_edit_uri(&workspace, "src/other.ts");
+    assert_eq!(ws_parts[1].kind, "textEdit");
+    assert_eq!(ws_parts[1].uri.as_deref(), Some(main_uri.as_str()));
+    assert!(!ws_parts[1].is_done);
+    assert_eq!(
+        ws_parts[1].edits,
+        vec![
+            ExtWorkspaceTextEdit {
+                path: workspace.join("src/main.ts"),
+                start: ExtPosition::new(3, 2),
+                end: ExtPosition::new(3, 7),
+                text: "main-edit".to_string(),
+            },
+            ExtWorkspaceTextEdit {
+                path: workspace.join("src/other.ts"),
+                start: ExtPosition::new(7, 0),
+                end: ExtPosition::new(7, 4),
+                text: "other-edit".to_string(),
+            },
+        ]
+    );
+    assert_eq!(
+        ws_parts[1].file_operations,
+        vec![
+            ExtFileOperation::Create {
+                path: workspace.join("src/created.ts"),
+                overwrite: true,
+                ignore_if_exists: false,
+            },
+            ExtFileOperation::Delete {
+                path: workspace.join("src/removed.ts"),
+                recursive: false,
+                ignore_if_not_exists: true,
+            },
+            ExtFileOperation::Rename {
+                old_path: workspace.join("src/main.ts"),
+                new_path: workspace.join("src/renamed.ts"),
+                overwrite: true,
+                ignore_if_exists: true,
+            },
+        ]
+    );
+    assert_eq!(ws_parts[2].kind, "markdown");
+    assert_eq!(ws_parts[2].text, "ws-after");
+
+    // History reconstructs that textEdit through the hidden WorkspaceEdit path
+    // so the extra target files and file operations survive.
+    let (history_parts, history_metadata) =
+        send_and_collect_chat(&mut h, timeout, 3, "history");
+    assert_eq!(
+        history_metadata,
+        json!({ "mode": "history", "historyLength": 4 })
+    );
+    assert_eq!(history_parts.len(), 1, "parts: {history_parts:?}");
+    assert_eq!(history_parts[0].kind, "markdown");
+    let report_text = history_parts[0]
+        .text
+        .strip_prefix("HISTORY:")
+        .unwrap_or_else(|| panic!("missing HISTORY report: {}", history_parts[0].text));
+    let report: Value = serde_json::from_str(report_text).expect("history report JSON");
+    let created_path = workspace.join("src/created.ts").display().to_string();
+    let removed_path = workspace.join("src/removed.ts").display().to_string();
+    let main_path = workspace.join("src/main.ts").display().to_string();
+    let renamed_path = workspace.join("src/renamed.ts").display().to_string();
+    assert_eq!(
+        report,
+        json!({
+            "historyLength": 4,
+            "requestClass": "ChatRequestTurn",
+            "responseClass": "ChatResponseTurn",
+            "requestPrompt": "workspace-text-edit",
+            "parts": [
+                { "kind": "markdown", "value": "ws-before" },
+                {
+                    "kind": "textEdit",
+                    "uri": main_uri,
+                    "isDone": false,
+                    "hasWorkspaceEdit": true,
+                    "edits": [{
+                        "startLine": 3,
+                        "startCharacter": 2,
+                        "endLine": 3,
+                        "endCharacter": 7,
+                        "newText": "main-edit"
+                    }],
+                    "workspace": {
+                        "entries": [
+                            {
+                                "uri": main_uri,
+                                "startLine": 3,
+                                "startCharacter": 2,
+                                "endLine": 3,
+                                "endCharacter": 7,
+                                "text": "main-edit"
+                            },
+                            {
+                                "uri": other_uri,
+                                "startLine": 7,
+                                "startCharacter": 0,
+                                "endLine": 7,
+                                "endCharacter": 4,
+                                "text": "other-edit"
+                            }
+                        ],
+                        "fileOps": [
+                            {
+                                "kind": "create",
+                                "path": created_path,
+                                "oldPath": null,
+                                "newPath": null,
+                                "overwrite": true,
+                                "ignoreIfExists": false,
+                                "recursive": false,
+                                "ignoreIfNotExists": false
+                            },
+                            {
+                                "kind": "delete",
+                                "path": removed_path,
+                                "oldPath": null,
+                                "newPath": null,
+                                "overwrite": false,
+                                "ignoreIfExists": false,
+                                "recursive": false,
+                                "ignoreIfNotExists": true
+                            },
+                            {
+                                "kind": "rename",
+                                "path": null,
+                                "oldPath": main_path,
+                                "newPath": renamed_path,
+                                "overwrite": true,
+                                "ignoreIfExists": true,
+                                "recursive": false,
+                                "ignoreIfNotExists": false
+                            }
+                        ]
+                    }
+                },
+                { "kind": "markdown", "value": "ws-after" }
+            ]
+        })
     );
 
     let code = h.shutdown_and_wait(timeout);
