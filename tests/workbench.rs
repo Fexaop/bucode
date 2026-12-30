@@ -11595,6 +11595,78 @@ fn folding_navigation_goto_parent_previous_and_next() {
 }
 
 #[test]
+fn folding_marker_regions_block_comments_and_imports() {
+    let dir = temp_dir("fold-markers");
+    let rust = dir.join("main.rs");
+    std::fs::write(
+        &rust,
+        "// region one\nfn a() {}\n// endregion\n/* block\n   comment\n*/\nfn b() {}\n",
+    )
+    .unwrap();
+    let ts = dir.join("main.ts");
+    std::fs::write(
+        &ts,
+        "import a from 'a';\nimport {\n  b,\n  c\n} from 'b';\n\nconst x = 1;\n",
+    )
+    .unwrap();
+    let cfg = temp_config("fold-markers");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&rust), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        h.update(cx, |wb, _, _| wb.refresh_active_wrap());
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].fold_ranges.contains(&(0, 2)));
+            assert!(wb.docs[0].fold_ranges.contains(&(3, 5)));
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.foldAllMarkerRegions", window, cx);
+        });
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].folds.contains(&0));
+            assert!(!wb.docs[0].folds.contains(&3));
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.unfoldAllMarkerRegions", window, cx);
+            wb.execute_command("editor.foldAllBlockComments", window, cx);
+        });
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.docs[0].folds.contains(&0));
+            assert!(wb.docs[0].folds.contains(&3));
+        }
+
+        let h = open_with_config(cx, Some(&ts), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        h.update(cx, |wb, _, _| wb.refresh_active_wrap());
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].fold_ranges.contains(&(0, 4)));
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.toggleImportFold", window, cx);
+        });
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].folds.contains(&0));
+            assert_eq!(wb.active_row_count(), 4);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.toggleImportFold", window, cx);
+        });
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.docs[0].folds.contains(&0));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn manual_folding_ranges_create_from_selection_and_remove() {
     let dir = temp_dir("manual-fold");
     let file = dir.join("main.rs");

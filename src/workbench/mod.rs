@@ -7389,6 +7389,10 @@ impl Workbench {
             "editor.goto_next_fold" => self.goto_next_fold(),
             "editor.create_manual_fold" => self.create_manual_fold_from_selection(),
             "editor.remove_manual_folds" => self.remove_manual_folding_ranges(),
+            "editor.fold_all_marker_regions" => self.fold_all_marker_regions(),
+            "editor.unfold_all_marker_regions" => self.unfold_all_marker_regions(),
+            "editor.fold_all_block_comments" => self.fold_all_block_comments(),
+            "editor.toggle_import_fold" => self.toggle_import_fold(),
             "expandLineSelection" => self.expand_line_selection(),
             "editor.expand_selection_range" => self.expand_selection_range(cx),
             "editor.shrink_selection_range" => self.shrink_selection_range(cx),
@@ -8507,6 +8511,84 @@ impl Workbench {
         open.fold_ranges_version = None;
         open.wrap_key = None;
         self.finish_fold_change(idx);
+    }
+
+    fn fold_range_starts(&mut self, ranges: &[(usize, usize)], collapse: bool) {
+        let Some(idx) = self.active else { return };
+        let mut changed = false;
+        for &(start, end) in ranges {
+            if end <= start {
+                continue;
+            }
+            let exists = self.docs[idx]
+                .fold_ranges
+                .binary_search_by_key(&start, |r| r.0)
+                .is_ok_and(|i| self.docs[idx].fold_ranges[i].1 >= end);
+            if !exists {
+                continue;
+            }
+            if collapse {
+                changed |= self.docs[idx].folds.insert(start);
+            } else {
+                changed |= self.docs[idx].folds.remove(&start);
+            }
+        }
+        if changed {
+            self.finish_fold_change(idx);
+        }
+    }
+
+    fn set_marker_regions_collapsed(&mut self, collapse: bool) {
+        let Some(idx) = self.active else { return };
+        self.refresh_active_wrap();
+        let ranges = crate::model::viewmap::region_fold_ranges(&self.docs[idx].doc);
+        self.fold_range_starts(&ranges, collapse);
+    }
+
+    /// Fold every `#region` / `// region` / `#pragma region` marker range.
+    pub fn fold_all_marker_regions(&mut self) {
+        self.set_marker_regions_collapsed(true);
+    }
+
+    /// Unfold every region-marker fold range.
+    pub fn unfold_all_marker_regions(&mut self) {
+        self.set_marker_regions_collapsed(false);
+    }
+
+    /// Fold every multi-line block comment range.
+    pub fn fold_all_block_comments(&mut self) {
+        let Some(idx) = self.active else { return };
+        self.refresh_active_wrap();
+        let ranges = crate::model::viewmap::block_comment_fold_ranges(&self.docs[idx].doc);
+        self.fold_range_starts(&ranges, true);
+    }
+
+    /// Toggle folding for the leading import block.
+    pub fn toggle_import_fold(&mut self) {
+        let Some(idx) = self.active else { return };
+        self.refresh_active_wrap();
+        let ranges = crate::model::viewmap::import_fold_ranges(&self.docs[idx].doc);
+        let mut changed = false;
+        for (start, end) in ranges {
+            if end <= start {
+                continue;
+            }
+            let exists = self.docs[idx]
+                .fold_ranges
+                .binary_search_by_key(&start, |r| r.0)
+                .is_ok_and(|i| self.docs[idx].fold_ranges[i].1 >= end);
+            if !exists {
+                continue;
+            }
+            if !self.docs[idx].folds.remove(&start) {
+                changed |= self.docs[idx].folds.insert(start);
+            } else {
+                changed = true;
+            }
+        }
+        if changed {
+            self.finish_fold_change(idx);
+        }
     }
 
     /// Fold the innermost range at each cursor, or its nearest expanded parent

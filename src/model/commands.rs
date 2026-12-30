@@ -580,6 +580,30 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+K Ctrl+."),
     },
     Command {
+        id: "editor.fold_all_marker_regions",
+        title: "Fold All Regions",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+8"),
+    },
+    Command {
+        id: "editor.unfold_all_marker_regions",
+        title: "Unfold All Regions",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+9"),
+    },
+    Command {
+        id: "editor.fold_all_block_comments",
+        title: "Fold All Block Comments",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+/"),
+    },
+    Command {
+        id: "editor.toggle_import_fold",
+        title: "Toggle Import Fold",
+        group: CommandGroup::View,
+        keybinding: None,
+    },
+    Command {
         id: "editor.action.insertCursorAbove",
         title: "Add Cursor Above",
         group: CommandGroup::Selection,
@@ -1561,6 +1585,10 @@ pub fn canonical_command_id(id: &str) -> &str {
         "editor.gotoNextFold" => "editor.goto_next_fold",
         "editor.createFoldingRangeFromSelection" => "editor.create_manual_fold",
         "editor.removeManualFoldingRanges" => "editor.remove_manual_folds",
+        "editor.foldAllMarkerRegions" => "editor.fold_all_marker_regions",
+        "editor.unfoldAllMarkerRegions" => "editor.unfold_all_marker_regions",
+        "editor.foldAllBlockComments" => "editor.fold_all_block_comments",
+        "editor.toggleImportFold" => "editor.toggle_import_fold",
 
         // Find and replace
         "actions.find" => "edit.find",
@@ -1692,6 +1720,10 @@ mod tests {
             ("editor.foldLevel7", "editor.fold_level_7"),
             ("editor.createFoldingRangeFromSelection", "editor.create_manual_fold"),
             ("editor.removeManualFoldingRanges", "editor.remove_manual_folds"),
+            ("editor.foldAllMarkerRegions", "editor.fold_all_marker_regions"),
+            ("editor.unfoldAllMarkerRegions", "editor.unfold_all_marker_regions"),
+            ("editor.foldAllBlockComments", "editor.fold_all_block_comments"),
+            ("editor.toggleImportFold", "editor.toggle_import_fold"),
         ];
         for (alias, expected) in aliases {
             assert_eq!(canonical_command_id(alias), expected, "alias {alias}");

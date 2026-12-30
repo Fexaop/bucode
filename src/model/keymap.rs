@@ -2225,6 +2225,9 @@ mod tests {
             ("ctrl+k ctrl+7", "editor.fold_level_7"),
             ("ctrl+k ctrl+,", "editor.create_manual_fold"),
             ("ctrl+k ctrl+.", "editor.remove_manual_folds"),
+            ("ctrl+k ctrl+8", "editor.fold_all_marker_regions"),
+            ("ctrl+k ctrl+9", "editor.unfold_all_marker_regions"),
+            ("ctrl+k ctrl+/", "editor.fold_all_block_comments"),
         ];
         for (chord, command) in cases {
             let seq = parse_sequence(chord).unwrap();

@@ -473,6 +473,8 @@ pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
             }
     }
     ranges.extend(region_fold_ranges(doc));
+    ranges.extend(block_comment_fold_ranges(doc));
+    ranges.extend(import_fold_ranges(doc));
     // Sort by start ascending, keep the longest range per start.
     ranges.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     let mut out: Vec<(usize, usize)> = Vec::new();
@@ -527,7 +529,8 @@ fn region_marker(line: &str, lang: crate::model::syntax::Language) -> Option<boo
     region_marker_word(rest)
 }
 
-fn region_fold_ranges(doc: &TextDocument) -> Vec<(usize, usize)> {
+/// Fold ranges for region folding markers (`#region` / `// region` / ...).
+pub fn region_fold_ranges(doc: &TextDocument) -> Vec<(usize, usize)> {
     let lang = doc.language;
     if lang.line_comment().is_none() && !matches!(lang, crate::model::syntax::Language::CSharp) {
         return Vec::new();
@@ -547,6 +550,173 @@ fn region_fold_ranges(doc: &TextDocument) -> Vec<(usize, usize)> {
         }
     }
     ranges
+}
+
+/// Multi-line block comment ranges according to the language's configured
+/// block comment delimiters (for example `/* ... */` or Python docstrings).
+pub fn block_comment_fold_ranges(doc: &TextDocument) -> Vec<(usize, usize)> {
+    let Some((open, close)) = doc.language.block_comment() else {
+        return Vec::new();
+    };
+    if open.is_empty() || close.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut in_comment_from: Option<usize> = None;
+    for i in 0..doc.line_count() {
+        let line = doc.line(i);
+        let mut idx = 0usize;
+        if let Some(start_line) = in_comment_from {
+            if let Some(close_pos) = line[idx..].find(&close) {
+                if i > start_line {
+                    ranges.push((start_line, i));
+                }
+                in_comment_from = None;
+                idx += close_pos + close.len();
+            } else {
+                continue;
+            }
+        }
+        while idx < line.len() {
+            let Some(open_rel) = line[idx..].find(&open) else {
+                break;
+            };
+            let open_pos = idx + open_rel;
+            let after_open = open_pos + open.len();
+            if let Some(close_rel) = line[after_open..].find(&close) {
+                let close_pos = after_open + close_rel;
+                idx = close_pos + close.len();
+                if idx >= line.len() {
+                    break;
+                }
+            } else {
+                in_comment_from = Some(i);
+                break;
+            }
+        }
+    }
+    ranges
+}
+
+fn is_import_comment_line(line: &str, lang: crate::model::syntax::Language) -> bool {
+    if let Some(prefix) = lang.line_comment() {
+        let prefix = prefix.trim();
+        if !prefix.is_empty() && line.starts_with(prefix) {
+            return true;
+        }
+    }
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') || trimmed.starts_with("*/") {
+        return true;
+    }
+    matches!(lang, crate::model::syntax::Language::Python) && trimmed.starts_with('#')
+}
+
+fn line_starts_import(line: &str, lang: crate::model::syntax::Language) -> bool {
+    use crate::model::syntax::Language;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match lang {
+        Language::Rust => {
+            trimmed.starts_with("use ")
+                || trimmed.starts_with("pub use ")
+                || trimmed.starts_with("extern crate ")
+        }
+        Language::JavaScript | Language::TypeScript => {
+            trimmed.starts_with("import ")
+                || trimmed.starts_with("import{")
+                || trimmed.starts_with("import\"")
+                || trimmed.starts_with("import'")
+                || trimmed.starts_with("import*")
+                || (trimmed.starts_with("export ") && trimmed.contains(" from "))
+        }
+        Language::Python => {
+            trimmed.starts_with("import ")
+                || (trimmed.starts_with("from ") && trimmed.contains(" import"))
+        }
+        Language::Go => {
+            trimmed == "import"
+                || trimmed.starts_with("import (")
+                || trimmed.starts_with("import \"")
+                || trimmed.starts_with("import `")
+        }
+        Language::Java
+        | Language::CSharp
+        | Language::Swift
+        | Language::Php => {
+            trimmed.starts_with("import ") || trimmed.starts_with("using ")
+        }
+        _ => false,
+    }
+}
+
+fn import_depth_delta(line: &str) -> isize {
+    let mut depth = 0isize;
+    for ch in line.chars() {
+        match ch {
+            '{' | '(' => depth += 1,
+            '}' | ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// Leading import block fold range for languages with import statements.
+pub fn import_fold_ranges(doc: &TextDocument) -> Vec<(usize, usize)> {
+    use crate::model::syntax::Language;
+    let lang = doc.language;
+    if !matches!(
+        lang,
+        Language::Rust
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::Python
+            | Language::Go
+            | Language::Java
+            | Language::CSharp
+            | Language::Swift
+            | Language::Php
+    ) {
+        return Vec::new();
+    }
+    let mut first: Option<usize> = None;
+    let mut last: Option<usize> = None;
+    let mut depth = 0isize;
+    let mut started = false;
+    for i in 0..doc.line_count() {
+        let line = doc.line(i);
+        let trimmed = line.trim();
+        if started && depth > 0 {
+            last = Some(i);
+            depth = (depth + import_depth_delta(&line)).max(0);
+            continue;
+        }
+        if trimmed.is_empty() || is_import_comment_line(&line, lang) {
+            if !started || depth == 0 {
+                // Allow leading comments/blank lines and comments between
+                // consecutive import statements.
+                continue;
+            }
+            continue;
+        }
+        if line_starts_import(&line, lang) {
+            if first.is_none() {
+                first = Some(i);
+            }
+            started = true;
+            last = Some(i);
+            depth = (depth + import_depth_delta(&line)).max(0);
+        } else {
+            break;
+        }
+    }
+    match (first, last) {
+        (Some(start), Some(end)) if end > start => vec![(start, end)],
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -766,5 +936,46 @@ mod tests {
             "#endregion\n# regions\nx = 1\n",
         );
         assert!(detect_folds(&py).is_empty());
+    }
+
+    #[test]
+    fn detects_block_comment_and_import_fold_ranges() {
+        let rs = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "/* block\n   comment\n*/\nfn a() {}\n",
+        );
+        assert_eq!(block_comment_fold_ranges(&rs), vec![(0, 2)]);
+        assert!(detect_folds(&rs).contains(&(0, 2)));
+
+        let py = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.py")),
+            "def f():\n    \"\"\"doc\n    text\n    \"\"\"\n    return 1\n",
+        );
+        assert_eq!(block_comment_fold_ranges(&py), vec![(1, 3)]);
+
+        let single = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "/* one line */\n",
+        );
+        assert!(block_comment_fold_ranges(&single).is_empty());
+
+        let ts = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.ts")),
+            "import a from 'a';\nimport {\n  b,\n  c\n} from 'b';\n\nconst x = 1;\n",
+        );
+        assert_eq!(import_fold_ranges(&ts), vec![(0, 4)]);
+        assert!(detect_folds(&ts).contains(&(0, 4)));
+
+        let py_imports = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.py")),
+            "import os\nfrom x import (\n    a,\n    b,\n)\n\nx = 1\n",
+        );
+        assert_eq!(import_fold_ranges(&py_imports), vec![(0, 4)]);
+
+        let rust_imports = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "use std::fmt;\nuse std::fs::{\n    File,\n};\nfn main() {}\n",
+        );
+        assert_eq!(import_fold_ranges(&rust_imports), vec![(0, 3)]);
     }
 }
