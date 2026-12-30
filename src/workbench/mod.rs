@@ -2647,6 +2647,18 @@ impl Default for Geom {
     }
 }
 
+/// Maximum vertical scroll offset for an editor showing `row_count` rows in a
+/// viewport `vp_h` tall. With `scrollBeyondLastLine` the last line can scroll
+/// to the top of the viewport; otherwise the last row stays at the bottom.
+pub(super) fn editor_max_scroll_y(row_count: usize, vp_h: f32, scroll_beyond: bool) -> f32 {
+    let content_h = row_count as f32 * LINE_H;
+    if scroll_beyond {
+        (content_h - LINE_H).max(0.0)
+    } else {
+        (content_h - vp_h).max(0.0)
+    }
+}
+
 pub struct Workbench {
     pub workspace: Workspace,
     pub docs: Vec<OpenDoc>,
@@ -2717,6 +2729,10 @@ pub struct Workbench {
     pub find: FindState,
     pub terminal_search: TerminalSearchState,
     pub dragging: bool,
+    /// Document whose minimap is being dragged, plus the content offset
+    /// captured on mouse-down so dragging tracks the grabbed slider position.
+    pub(super) minimap_drag: Option<usize>,
+    pub(super) minimap_drag_offset: f32,
 
     pub search_query: String,
     pub search_results: Vec<SearchHit>,
@@ -3095,6 +3111,8 @@ impl Workbench {
             find: FindState::default(),
             terminal_search: TerminalSearchState::default(),
             dragging: false,
+            minimap_drag: None,
+            minimap_drag_offset: 0.0,
             search_query: String::new(),
             search_results: Vec::new(),
             search_searched: false,
@@ -8146,6 +8164,22 @@ impl Workbench {
             .unwrap_or(base)
     }
 
+    /// `editor.scrollBeyondLastLine` for a document, honoring `"[lang]"`.
+    pub fn doc_scroll_beyond_last_line(&self, idx: usize) -> bool {
+        self.doc_bool_setting(
+            idx,
+            "editor.scrollBeyondLastLine",
+            self.settings.scroll_beyond_last_line,
+        )
+    }
+
+    /// `editor.cursorSurroundingLines` for a document, honoring `"[lang]"`.
+    pub fn doc_cursor_surrounding_lines(&self, idx: usize) -> u32 {
+        self.doc_language_id(idx)
+            .and_then(|lang| self.settings.language_u32(lang, "editor.cursorSurroundingLines"))
+            .unwrap_or(self.settings.cursor_surrounding_lines)
+    }
+
     /// Configured ruler columns for a document, honoring `"[lang]"` overrides.
     pub fn doc_rulers(&self, idx: usize) -> std::borrow::Cow<'_, [u32]> {
         if let Some(lang) = self.doc_language_id(idx) {
@@ -9108,6 +9142,16 @@ impl Workbench {
         let char_w = self.char_w;
         let gutter = self.gutter_w;
         let (_, _, vp_w, vp_h) = self.editor_viewport();
+        let (scroll_beyond, surrounding) = match self.active {
+            Some(idx) => (
+                self.doc_scroll_beyond_last_line(idx),
+                self.doc_cursor_surrounding_lines(idx),
+            ),
+            None => (
+                self.settings.scroll_beyond_last_line,
+                self.settings.cursor_surrounding_lines,
+            ),
+        };
         if let Some(open) = self.active_doc_mut() {
             let cursor = open.doc.cursor();
             let row_idx = open
@@ -9123,12 +9167,21 @@ impl Workbench {
                 .unwrap_or(false);
             let y = row_idx as f32 * LINE_H;
             let vh = vp_h.max(LINE_H);
-            if y < open.scroll_y {
-                open.scroll_y = y;
-            } else if y + LINE_H > open.scroll_y + vh - 2.0 {
-                open.scroll_y = y + LINE_H - vh + 2.0;
+            // `cursorSurroundingLines` reserves N lines above and below the
+            // cursor; cap to half the viewport so the two margins never cross.
+            let margin = ((surrounding as f32) * LINE_H).min(((vh - LINE_H).max(0.0)) / 2.0);
+            if y < open.scroll_y + margin {
+                open.scroll_y = y - margin;
+            } else if y + LINE_H > open.scroll_y + vh - margin - 2.0 {
+                open.scroll_y = y + LINE_H - vh + margin + 2.0;
             }
-            open.scroll_y = open.scroll_y.max(0.0);
+            let row_count = open
+                .wrap
+                .as_ref()
+                .map(|w| w.row_count())
+                .unwrap_or_else(|| open.doc.line_count());
+            let max_y = editor_max_scroll_y(row_count, vh, scroll_beyond);
+            open.scroll_y = open.scroll_y.clamp(0.0, max_y);
             let text_w = (vp_w - gutter - TEXT_PAD - 14.0).max(40.0);
             let disp = display_col(&open.doc.line(cursor.line), cursor.col);
             if disp > open.max_line_cols {
@@ -9155,6 +9208,10 @@ impl Workbench {
         let (_, _, vp_w, vp_h) = self.editor_viewport();
         let char_w = self.char_w;
         let gutter = self.gutter_w;
+        let scroll_beyond = match self.active {
+            Some(idx) => self.doc_scroll_beyond_last_line(idx),
+            None => self.settings.scroll_beyond_last_line,
+        };
         if let Some(open) = self.active_doc_mut() {
             let row_count = open
                 .wrap
@@ -9166,8 +9223,7 @@ impl Workbench {
                 .as_ref()
                 .map(|w| w.wrap_cols != usize::MAX)
                 .unwrap_or(false);
-            let content_h = row_count as f32 * LINE_H + 8.0;
-            let max_y = (content_h - vp_h).max(0.0);
+            let max_y = editor_max_scroll_y(row_count, vp_h, scroll_beyond);
             open.scroll_y = open.scroll_y.clamp(0.0, max_y);
             if wrapped {
                 open.scroll_x = 0.0;
@@ -11505,6 +11561,26 @@ mod tests {
             scroll_y: 0.0,
             folds: Vec::new(),
         }
+    }
+
+    #[test]
+    fn max_scroll_honors_scroll_beyond_last_line() {
+        let vp_h = LINE_H * 10.0;
+        // 100 rows: without scroll-beyond the last row stops at the bottom.
+        assert_eq!(
+            editor_max_scroll_y(100, vp_h, false),
+            90.0 * LINE_H
+        );
+        // With scroll-beyond the last row can reach the viewport top.
+        assert_eq!(
+            editor_max_scroll_y(100, vp_h, true),
+            99.0 * LINE_H
+        );
+        // Short documents: scroll-beyond allows moving the last line to the
+        // top; disabled stays pinned at zero.
+        assert_eq!(editor_max_scroll_y(3, vp_h, false), 0.0);
+        assert_eq!(editor_max_scroll_y(3, vp_h, true), 2.0 * LINE_H);
+        assert_eq!(editor_max_scroll_y(0, vp_h, true), 0.0);
     }
 
     #[test]

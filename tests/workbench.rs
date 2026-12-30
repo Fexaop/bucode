@@ -27496,3 +27496,47 @@ fn rulers_canvas_renders_and_whitespace_modes_draw() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn minimap_click_centers_and_drag_scrolls() {
+    let dir = temp_dir("minimap-drag");
+    let file = dir.join("big.txt");
+    let mut body = String::new();
+    for i in 0..400 {
+        body.push_str(&format!("line {i}\n"));
+    }
+    std::fs::write(&file, &body).unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        let mb = cx.element_bounds(w, "minimap").expect("minimap bounds");
+        h.update(cx, |wb, _, cx| {
+            wb.settings.minimap = true;
+            cx.notify();
+        });
+        cx.draw(w);
+        let mid_y = mb.origin.y + mb.size.height * 0.5;
+        cx.simulate_click(w, mb.origin.x + 20.0, mid_y);
+        let scroll_click = wb(&h, cx).docs[0].scroll_y;
+        assert!(scroll_click > 0.0, "click should scroll down: {scroll_click}");
+        // Clicking the middle should place the middle line near the center.
+        let vp_h = wb(&h, cx).geom.vp_h;
+        let expected = 200.0 * LINE_H - (vp_h - LINE_H) * 0.5;
+        assert!(
+            (scroll_click - expected).abs() < LINE_H * 2.0,
+            "clicked scroll {scroll_click} not near centered {expected}"
+        );
+        let before_drag = scroll_click;
+        cx.simulate_drag(
+            w,
+            (mb.origin.x + 20.0, mid_y),
+            (mb.origin.x + 20.0, mb.origin.y + mb.size.height * 0.75),
+        );
+        let scroll_drag = wb(&h, cx).docs[0].scroll_y;
+        assert!(
+            scroll_drag > before_drag,
+            "drag should scroll further: {before_drag} -> {scroll_drag}"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

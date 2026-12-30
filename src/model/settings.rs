@@ -261,6 +261,11 @@ pub struct Settings {
     pub rulers: Vec<u32>,
     /// `editor.renderWhitespace`: whitespace glyph rendering mode.
     pub render_whitespace: RenderWhitespace,
+    /// `editor.scrollBeyondLastLine`: allow scrolling past the last line.
+    pub scroll_beyond_last_line: bool,
+    /// `editor.cursorSurroundingLines`: minimum lines kept visible above and
+    /// below the cursor.
+    pub cursor_surrounding_lines: u32,
     /// `editor.lineNumbers`: show the gutter.
     pub line_numbers: bool,
     /// `breadcrumbs.enabled`: show the breadcrumb row.
@@ -329,6 +334,8 @@ impl Default for Settings {
             highlight_active_indent: true,
             rulers: Vec::new(),
             render_whitespace: RenderWhitespace::None,
+            scroll_beyond_last_line: true,
+            cursor_surrounding_lines: 0,
             line_numbers: true,
             breadcrumbs: true,
             status_bar_visible: true,
@@ -610,6 +617,14 @@ impl Settings {
             .and_then(RenderWhitespace::parse)
     }
 
+    /// Resolve a non-negative integer override for a language.
+    pub fn language_u32(&self, language_id: &str, key: &str) -> Option<u32> {
+        let value = self.language_value(language_id, key)?;
+        value
+            .as_u64()
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX).min(1000))
+    }
+
     /// Resolve a boolean-like setting override for a language, returning
     /// `None` when the language does not override it. Accepts booleans and
     /// `on`/`off`-style strings (used by `editor.wordWrap`, line numbers).
@@ -703,6 +718,21 @@ impl Settings {
                 None => warnings.push(
                     "editor.renderWhitespace: expected \"none\", \"boundary\", \"selection\", \"trailing\", or \"all\""
                         .into(),
+                ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.scrollBeyondLastLine"]) {
+            if let Some(b) = val.as_bool() {
+                self.scroll_beyond_last_line = b;
+            } else {
+                warnings.push("editor.scrollBeyondLastLine: expected a bool".into());
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.cursorSurroundingLines"]) {
+            match val.as_u64() {
+                Some(n) => self.cursor_surrounding_lines = u32::try_from(n).unwrap_or(u32::MAX).min(1000),
+                None => warnings.push(
+                    "editor.cursorSurroundingLines: expected a non-negative number".into(),
                 ),
             }
         }
@@ -925,6 +955,14 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
     ),
     ("editor.rulers", &["editor.rulers"]),
     ("editor.renderWhitespace", &["editor.renderWhitespace"]),
+    (
+        "editor.scrollBeyondLastLine",
+        &["editor.scrollBeyondLastLine"],
+    ),
+    (
+        "editor.cursorSurroundingLines",
+        &["editor.cursorSurroundingLines"],
+    ),
     (
         "editor.lineNumbers",
         &["editor.lineNumbers", "lineNumbers", "line_numbers"],
@@ -2303,6 +2341,41 @@ mod tests {
             warnings.iter().any(|w| w.contains(MAX_RULERS.to_string().as_str())),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn scroll_settings_parse_with_language_overrides() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.scrollBeyondLastLine": false,
+                "editor.cursorSurroundingLines": 3,
+                "[rust]": {
+                    "editor.scrollBeyondLastLine": true,
+                    "editor.cursorSurroundingLines": 5
+                }
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!s.scroll_beyond_last_line);
+        assert_eq!(s.cursor_surrounding_lines, 3);
+        assert_eq!(s.language_bool("rust", "editor.scrollBeyondLastLine"), Some(true));
+        assert_eq!(s.language_u32("rust", "editor.cursorSurroundingLines"), Some(5));
+        assert_eq!(s.language_u32("python", "editor.cursorSurroundingLines"), None);
+
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.scrollBeyondLastLine": "sometimes",
+                "editor.cursorSurroundingLines": -2
+            }),
+            &mut warnings,
+        );
+        assert!(s.scroll_beyond_last_line);
+        assert_eq!(s.cursor_surrounding_lines, 0);
+        assert!(warnings.iter().any(|w| w.contains("editor.scrollBeyondLastLine")));
+        assert!(warnings.iter().any(|w| w.contains("editor.cursorSurroundingLines")));
     }
 
     #[test]

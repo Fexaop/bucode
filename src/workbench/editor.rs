@@ -3748,6 +3748,7 @@ impl Workbench {
             .filter_map(|s| s.range())
             .collect();
         let render_whitespace = self.doc_render_whitespace(idx);
+        let scroll_beyond = self.doc_scroll_beyond_last_line(idx);
         let doc_path = self.docs[idx].doc.path.clone();
         let debug_breakpoints = doc_path
             .as_ref()
@@ -5078,7 +5079,8 @@ impl Workbench {
         }
 
         // vertical scrollbar
-        let content_h = row_count as f32 * LINE_H + 8.0;
+        let content_h = row_count as f32 * LINE_H;
+        let scroll_max_y = super::editor_max_scroll_y(row_count, vp_h, scroll_beyond);
         let mut scrollbar = div().class("scrollbar-track").on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, e: &MouseDownEvent, _, cx| {
@@ -5089,8 +5091,12 @@ impl Workbench {
                 } else {
                     0.0
                 };
-                let content_h = this.active_row_count() as f32 * LINE_H + 8.0;
-                let max_y = (content_h - this.geom.vp_h).max(0.0);
+                let row_count = this.active_row_count();
+                let scroll_beyond = this
+                    .active
+                    .map(|i| this.doc_scroll_beyond_last_line(i))
+                    .unwrap_or(this.settings.scroll_beyond_last_line);
+                let max_y = super::editor_max_scroll_y(row_count, this.geom.vp_h, scroll_beyond);
                 if let Some(open) = this.active_doc_mut() {
                     open.scroll_y = frac * max_y;
                 }
@@ -5099,11 +5105,10 @@ impl Workbench {
                 cx.notify();
             }),
         );
-        if content_h > vp_h {
-            let thumb_h = (vp_h * vp_h / content_h).max(24.0);
+        if scroll_max_y > 0.0 {
+            let thumb_h = (vp_h * vp_h / content_h.max(vp_h)).clamp(24.0, vp_h);
             let travel = (vp_h - thumb_h).max(0.0);
-            let max_y = (content_h - vp_h).max(1.0);
-            let frac = (scroll_y / max_y).clamp(0.0, 1.0);
+            let frac = (scroll_y / scroll_max_y.max(1.0)).clamp(0.0, 1.0);
             let thumb_top = frac * travel;
             scrollbar = scrollbar.child(
                 div()
@@ -5577,36 +5582,98 @@ impl Workbench {
         let vp_h = self.geom.vp_h.max(1.0);
         let row_count = self.docs[idx].doc.line_count().max(1);
         let content_h = row_count as f32 * LINE_H;
-        let slider_top = (scroll_y / content_h.max(1.0)).clamp(0.0, 1.0) * vp_h;
-        let slider_h = (vp_h / content_h.max(1.0) * vp_h).clamp(18.0, vp_h);
+        let scroll_beyond = self.doc_scroll_beyond_last_line(idx);
+        let row_count_total = self.docs[idx]
+            .wrap
+            .as_ref()
+            .map(|w| w.row_count())
+            .unwrap_or_else(|| self.docs[idx].doc.line_count());
+        let max_scroll_y = super::editor_max_scroll_y(row_count_total, vp_h, scroll_beyond);
+        let frac = if max_scroll_y > 0.0 {
+            (scroll_y / max_scroll_y).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let slider_h = (vp_h / content_h.max(vp_h) * vp_h).clamp(18.0, vp_h);
+        let slider_top = frac * (vp_h - slider_h).max(0.0);
         let minimap_id = group_scoped_id("minimap", group);
         let mut minimap = div()
             .id(minimap_id)
             .class("minimap")
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     if this.split.is_some() {
                         this.focus_editor_group(group);
                     }
                     let rel_y = (e.position.y.0 - this.geom.vp_y).clamp(0.0, this.geom.vp_h.max(1.0));
-                    let frac = rel_y / this.geom.vp_h.max(1.0);
+                    let vp_h = this.geom.vp_h.max(1.0);
+                    let frac = rel_y / vp_h;
                     this.refresh_active_wrap();
-                    let line_count = this.docs.get(idx).map(|o| o.doc.line_count()).unwrap_or(0);
-                    let line = ((frac * line_count as f32).floor() as usize)
-                        .min(line_count.saturating_sub(1));
+                    let row_count = this.docs.get(idx).map(|o| o.doc.line_count()).unwrap_or(0);
+                    let scroll_beyond = this
+                        .docs
+                        .get(idx)
+                        .map(|_| this.doc_scroll_beyond_last_line(idx))
+                        .unwrap_or(false);
+                    let rows = this
+                        .docs
+                        .get(idx)
+                        .and_then(|o| o.wrap.as_ref().map(|w| w.row_count()))
+                        .unwrap_or(row_count);
+                    let max_y = super::editor_max_scroll_y(rows, vp_h, scroll_beyond);
+                    // Clicking the minimap centers the clicked line in the
+                    // viewport (VS Code behavior); dragging then keeps the
+                    // pointer anchored to the same content offset.
+                    let line = ((frac * row_count as f32).floor() as usize)
+                        .min(row_count.saturating_sub(1));
                     let row = this
                         .docs
                         .get(idx)
                         .and_then(|o| o.wrap.as_ref().map(|w| w.row_for_line_start(line)))
                         .unwrap_or(line);
+                    let target = (row as f32 * LINE_H - (vp_h - LINE_H) * 0.5)
+                        .clamp(0.0, max_y);
                     if let Some(open) = this.docs.get_mut(idx) {
-                        open.scroll_y = row as f32 * LINE_H;
+                        open.scroll_y = target;
                     }
-                    this.clamp_scroll();
+                    this.minimap_drag = Some(idx);
+                    this.minimap_drag_offset = target - frac * max_y;
+                    window.set_pointer_capture(cx);
                     this.focus = FocusArea::Editor;
                     cx.stop_propagation();
                     cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                if this.minimap_drag != Some(idx)
+                    || e.pressed_button != Some(MouseButton::Left)
+                {
+                    return;
+                }
+                let rel_y = (e.position.y.0 - this.geom.vp_y)
+                    .clamp(0.0, this.geom.vp_h.max(1.0));
+                let frac = rel_y / this.geom.vp_h.max(1.0);
+                let vp_h = this.geom.vp_h.max(1.0);
+                let scroll_beyond = this.doc_scroll_beyond_last_line(idx);
+                let rows = this.docs[idx]
+                    .wrap
+                    .as_ref()
+                    .map(|w| w.row_count())
+                    .unwrap_or_else(|| this.docs[idx].doc.line_count());
+                let max_y = super::editor_max_scroll_y(rows, vp_h, scroll_beyond);
+                if let Some(open) = this.docs.get_mut(idx) {
+                    open.scroll_y =
+                        (frac * max_y + this.minimap_drag_offset).clamp(0.0, max_y);
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.minimap_drag.take().is_some() {
+                        cx.notify();
+                    }
                 }),
             )
             // Paint every bar on one canvas instead of building hundreds of
