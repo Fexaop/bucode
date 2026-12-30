@@ -5260,6 +5260,36 @@ function runBuiltinCommand(command, args) {
   if (id === '_workbench.getRecentlyOpened') {
     return { result: { workspaces: [] } };
   }
+  if (id === 'workbench.action.chat.open') {
+    const raw = Array.isArray(args) ? args[0] : undefined;
+    let opts = null;
+    if (typeof raw === 'string') opts = { query: raw };
+    else if (raw && typeof raw === 'object' && !Array.isArray(raw)) opts = raw;
+    const event = { type: 'chatOpen' };
+    if (opts) {
+      if (typeof opts.query === 'string') event.query = opts.query;
+      if (opts.isPartialQuery === true) event.isPartialQuery = true;
+      if (opts.preserveInput === true) event.preserveInput = true;
+      if (typeof opts.mode === 'string' && opts.mode.trim()) {
+        event.mode = opts.mode.trim();
+      }
+      if (Array.isArray(opts.previousRequests)) {
+        const previousRequests = [];
+        for (const item of opts.previousRequests) {
+          if (!item || typeof item !== 'object') continue;
+          const request =
+            item.request === undefined || item.request === null ? '' : String(item.request);
+          const response =
+            item.response === undefined || item.response === null ? '' : String(item.response);
+          previousRequests.push({ request, response });
+          if (previousRequests.length >= 100) break;
+        }
+        if (previousRequests.length) event.previousRequests = previousRequests;
+      }
+    }
+    send(event);
+    return { result: undefined };
+  }
   let target = null;
   if (id.startsWith('workbench.view.extension.')) {
     const containerId = id.slice('workbench.view.extension.'.length);
@@ -6059,6 +6089,29 @@ function handleChatRequest(msg) {
       });
     }
   });
+}
+
+function handleChatSeedHistory(msg) {
+  const participant = String(
+    msg.participant === undefined || msg.participant === null ? '' : msg.participant
+  );
+  if (!participant) return;
+  const incoming = Array.isArray(msg.requests) ? msg.requests : [];
+  if (!incoming.length) return;
+  const history = chatHistoryFor(participant);
+  for (const item of incoming) {
+    if (!item || typeof item !== 'object') continue;
+    const prompt =
+      item.request === undefined || item.request === null ? '' : String(item.request);
+    const response =
+      item.response === undefined || item.response === null ? '' : String(item.response);
+    history.push(chatHistoryTurnFromRequest(prompt, undefined, participant));
+    const contentParts = response ? [{ kind: 'markdown', text: response }] : [];
+    history.push(
+      chatHistoryTurnFromResponse({ contentParts }, undefined, participant, undefined)
+    );
+  }
+  if (history.length > 100) history.splice(0, history.length - 100);
 }
 
 function handleChatCancel(msg) {
@@ -7373,6 +7426,9 @@ function handleLine(line) {
         break;
       case 'chatCancel':
         handleChatCancel(msg);
+        break;
+      case 'chatSeedHistory':
+        handleChatSeedHistory(msg);
         break;
       case 'shutdown':
         shutdown(0);

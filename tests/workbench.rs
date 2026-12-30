@@ -27429,3 +27429,182 @@ exports.deactivate = function () {};
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn extension_chat_open_forwards_arguments_status_and_history() {
+    let dir = temp_dir("ext-chat-open");
+    let file = dir.join("sample.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let cfg = temp_config("ext-chat-open");
+    let ext_dir = cfg.join("extensions").join("chat-open-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "chat-open-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "contributes": {
+                "commands": [
+                    { "command": "ext.chatOpenPartial", "title": "Chat Open Partial" },
+                    { "command": "ext.chatOpenSend", "title": "Chat Open Send" }
+                ],
+                "chatParticipants": [
+                    {
+                        "id": "acme.chat-open.default",
+                        "name": "helper",
+                        "fullName": "Chat Open Helper",
+                        "description": "Helps in tests",
+                        "isSticky": true,
+                        "commands": [
+                            { "name": "explain", "title": "Explain", "description": "Explain" }
+                        ]
+                    }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+function partText(part) {
+  let value = part && part.value !== undefined ? part.value : '';
+  if (value && typeof value === 'object' && value.value !== undefined) value = value.value;
+  return String(value);
+}
+function historyText(history) {
+  return history.map((turn) => {
+    if (turn && typeof turn.prompt === 'string') return 'Q:' + turn.prompt;
+    if (turn && Array.isArray(turn.response)) return 'A:' + turn.response.map(partText).join('');
+    return '?';
+  }).join('|');
+}
+exports.activate = function () {
+  vscode.chat.createChatParticipant('acme.chat-open.default', async (request, context, stream) => {
+    stream.markdown(
+      'Echo:' + request.prompt +
+      ' cmd=' + (request.command || '') +
+      ' hist=' + historyText(context.history)
+    );
+  });
+  vscode.commands.registerCommand('ext.chatOpenPartial', () =>
+    vscode.commands.executeCommand('workbench.action.chat.open', {
+      query: 'Explain your comment.',
+      isPartialQuery: true,
+      mode: 'ask',
+      previousRequests: [{ request: 'Review my code.', response: 'Prior answer.' }]
+    })
+  );
+  vscode.commands.registerCommand('ext.chatOpenSend', () =>
+    vscode.commands.executeCommand('workbench.action.chat.open', {
+      query: '/explain why bits rotate',
+      preserveInput: true
+    })
+  );
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "ext.chatOpenPartial")
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "ext.chatOpenSend")
+                && wb.extensions.iter().any(|ext| {
+                    ext.chat_participants
+                        .iter()
+                        .any(|p| p.id == "acme.chat-open.default")
+                })
+        });
+        assert!(
+            ready,
+            "extension host or chat participant not ready; status={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+
+        // workbench.action.chat.open with isPartialQuery + previousRequests
+        // prefills the composer and seeds both the transcript and host history
+        // without submitting; the transient command status is cleared.
+        trigger_palette_command(cx, w, "Chat Open Partial");
+        let opened = pump_until(cx, w, &h, timeout, |wb| {
+            wb.chat_sidebar_visible
+                && wb.focus == bucode::workbench::FocusArea::Chat
+                && wb.chat_input == "Explain your comment."
+                && wb.chat_messages.len() == 2
+                && wb.chat_messages[0].role == bucode::workbench::ChatRole::User
+                && wb.chat_messages[0].parts[0].text == "Review my code."
+                && wb.chat_messages[1].role == bucode::workbench::ChatRole::Assistant
+                && wb.chat_messages[1].parts[0].text == "Prior answer."
+                && wb.chat_active_request.is_none()
+                && wb.status_message.is_none()
+        });
+        assert!(
+            opened,
+            "chat open partial failed; visible={} focus={:?} input={:?} messages={:?} status={:?}",
+            wb(&h, cx).chat_sidebar_visible,
+            wb(&h, cx).focus,
+            wb(&h, cx).chat_input,
+            wb(&h, cx).chat_messages,
+            wb(&h, cx).status_message
+        );
+
+        // preserveInput submits the query without replacing the draft, and the
+        // participant sees the previousRequests in context.history.
+        h.root().update(cx, |wb, _| {
+            wb.chat_input = "draft stays".to_string();
+        });
+        trigger_palette_command(cx, w, "Chat Open Send");
+        let sent = pump_until(cx, w, &h, timeout, |wb| {
+            wb.chat_active_request.is_none()
+                && wb.chat_messages.iter().any(|m| {
+                    m.role == bucode::workbench::ChatRole::Assistant
+                        && m.parts.iter().any(|p| {
+                            p.kind == "markdown"
+                                && p.text
+                                    == "Echo:why bits rotate cmd=explain hist=Q:Review my code.|A:Prior answer."
+                        })
+                })
+        });
+        assert!(
+            sent,
+            "chat open send failed; input={:?} messages={:?} status={:?} output={:?}",
+            wb(&h, cx).chat_input,
+            wb(&h, cx).chat_messages,
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        assert_eq!(wb(&h, cx).chat_input, "draft stays");
+        assert_ne!(
+            wb(&h, cx).status_message.as_deref(),
+            Some("Running extension command: ext.chatOpenSend")
+        );
+        assert_eq!(wb(&h, cx).chat_messages.len(), 4);
+        assert_eq!(
+            wb(&h, cx).chat_messages[2].role,
+            bucode::workbench::ChatRole::User
+        );
+        assert_eq!(
+            wb(&h, cx).chat_messages[2].parts[0].text,
+            "why bits rotate"
+        );
+        assert_eq!(
+            wb(&h, cx).chat_messages[2].command.as_deref(),
+            Some("explain")
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

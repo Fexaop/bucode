@@ -2956,6 +2956,8 @@ pub struct Workbench {
     pub chat_model_menu_open: bool,
     pub chat_context: Vec<ChatContextItem>,
     ext_request_counter: i64,
+    /// Transient "Running extension command" status keyed by request id.
+    ext_command_status: Option<(i64, String)>,
     ext_tree_request_counter: i64,
     pub(super) ext_lang_pending: HashMap<i64, crate::services::lsp::LspRequestTag>,
     ext_inline_pending: HashMap<i64, extensions::ExtInlinePending>,
@@ -3283,6 +3285,7 @@ impl Workbench {
             chat_model_menu_open: false,
             chat_context: Vec::new(),
             ext_request_counter: 0,
+            ext_command_status: None,
             ext_tree_request_counter: 0,
             ext_lang_pending: HashMap::new(),
             ext_inline_pending: HashMap::new(),
@@ -7432,7 +7435,7 @@ impl Workbench {
                     self.focus = FocusArea::Editor;
                 }
             }
-            "view.chat" => self.chat_open(cx),
+            "view.chat" => self.chat_open_with_args(args.first(), cx),
             "view.toggle_chat_sidebar" => self.chat_toggle_sidebar(cx),
             "view.debug_console" => self.debug_open_console(cx),
             "terminal.toggle" => {

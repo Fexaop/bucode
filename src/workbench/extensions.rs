@@ -3615,6 +3615,7 @@ impl Workbench {
                 error,
                 result,
             } => {
+                self.clear_ext_command_status(request_id);
                 if self.debug_command_input_result(request_id, ok, error.clone(), result, cx) {
                     return;
                 }
@@ -4262,6 +4263,22 @@ impl Workbench {
                     configuration,
                 );
                 cx.notify();
+            }
+            ExtHostEvent::ChatOpen {
+                query,
+                is_partial_query,
+                preserve_input,
+                mode,
+                previous_requests,
+            } => {
+                self.chat_open_with_options(
+                    query,
+                    is_partial_query,
+                    preserve_input,
+                    mode,
+                    previous_requests,
+                    cx,
+                );
             }
             ExtHostEvent::ChatPart { request_id, part } => {
                 self.on_chat_part(request_id, part);
@@ -5742,11 +5759,28 @@ impl Workbench {
         self.ext_request_counter += 1;
         let request_id = self.ext_request_counter;
         if host.execute_command_with_args(command, args, request_id) {
-            self.status_message = Some(format!("Running extension command: {command}"));
+            let status = format!("Running extension command: {command}");
+            self.status_message = Some(status.clone());
+            self.ext_command_status = Some((request_id, status));
         } else {
             self.status_message = Some("Extension host is not running".into());
         }
         cx.notify();
+    }
+
+    /// Clear the transient extension-command status only when it still
+    /// belongs to this finished request, so later UI statuses are not lost.
+    fn clear_ext_command_status(&mut self, request_id: i64) {
+        let Some((pending_id, text)) = self.ext_command_status.as_ref() else {
+            return;
+        };
+        if *pending_id != request_id {
+            return;
+        }
+        if self.status_message.as_deref() == Some(text.as_str()) {
+            self.status_message = None;
+        }
+        self.ext_command_status = None;
     }
 
     fn ext_position_to_doc(

@@ -4078,6 +4078,9 @@ const commands = {
       const editor = activeEditor();
       if (editor && text !== undefined) return editor.insertSnippet(text);
     }
+    if (id === 'workbench.action.chat.open') {
+      return Promise.resolve().then(() => bridge.executeCommand(id, args));
+    }
     if (
       id.startsWith('workbench.action.') ||
       id.startsWith('vscode.') ||

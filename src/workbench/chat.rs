@@ -9,7 +9,7 @@ use pulldown_cmark::{
     Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
 
-use crate::services::exthost::{ExtChatFollowup, ExtChatPart};
+use crate::services::exthost::{ExtChatFollowup, ExtChatPart, ExtChatPreviousRequest};
 
 use super::icons;
 use super::{FocusArea, Workbench, delete_word_backward, delete_word_forward};
@@ -27,6 +27,7 @@ const MAX_CHAT_SESSIONS: usize = 40;
 const MAX_CHAT_CONTEXT: usize = 8;
 const MAX_CHAT_TITLE_CHARS: usize = 48;
 const MAX_HISTORY_QUERY_BYTES: usize = 512;
+const MAX_CHAT_PREVIOUS_REQUESTS: usize = 100;
 
 pub const CHAT_MODELS: &[&str] = &[
     "Auto",
@@ -1050,6 +1051,15 @@ fn chat_mode_from_participant(id: &str) -> ChatMode {
         ChatMode::Edit
     } else {
         ChatMode::Ask
+    }
+}
+
+fn chat_mode_from_name(name: &str) -> Option<ChatMode> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "ask" => Some(ChatMode::Ask),
+        "edit" | "editing" => Some(ChatMode::Edit),
+        "agent" => Some(ChatMode::Agent),
+        _ => None,
     }
 }
 
@@ -2167,6 +2177,151 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Handle `workbench.action.chat.open` / `view.chat` arguments. A string
+    /// argument is a query; an object follows VS Code's
+    /// `IChatViewOpenOptions` (`query`, `isPartialQuery`, `preserveInput`,
+    /// `mode`, `previousRequests`).
+    pub(super) fn chat_open_with_args(
+        &mut self,
+        arg: Option<&serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut query: Option<String> = None;
+        let mut is_partial_query = false;
+        let mut preserve_input = false;
+        let mut mode: Option<String> = None;
+        let mut previous_requests: Vec<ExtChatPreviousRequest> = Vec::new();
+        match arg {
+            Some(serde_json::Value::String(text)) => query = Some(text.clone()),
+            Some(serde_json::Value::Object(map)) => {
+                if let Some(serde_json::Value::String(text)) = map.get("query") {
+                    query = Some(text.clone());
+                }
+                is_partial_query = map
+                    .get("isPartialQuery")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                preserve_input = map
+                    .get("preserveInput")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(serde_json::Value::String(text)) = map.get("mode") {
+                    if !text.trim().is_empty() {
+                        mode = Some(text.clone());
+                    }
+                }
+                if let Some(serde_json::Value::Array(items)) = map.get("previousRequests") {
+                    for item in items.iter().take(MAX_CHAT_PREVIOUS_REQUESTS) {
+                        let Some(object) = item.as_object() else {
+                            continue;
+                        };
+                        let request = object
+                            .get("request")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let response = object
+                            .get("response")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        previous_requests.push(ExtChatPreviousRequest { request, response });
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.chat_open_with_options(
+            query,
+            is_partial_query,
+            preserve_input,
+            mode,
+            previous_requests,
+            cx,
+        );
+    }
+
+    pub(super) fn chat_open_with_options(
+        &mut self,
+        query: Option<String>,
+        is_partial_query: bool,
+        preserve_input: bool,
+        mode: Option<String>,
+        previous_requests: Vec<ExtChatPreviousRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        let query = query.map(|text| bound_chat_bytes(&text, MAX_CHAT_INPUT_BYTES));
+        self.chat_open(cx);
+        if let Some(mode_name) = mode {
+            let mode_name = mode_name.trim();
+            if let Some(parsed) = chat_mode_from_name(mode_name) {
+                self.chat_mode = parsed;
+                let participants = self.chat_participants();
+                if let Some(id) = chat_participant_for_mode(parsed, &participants) {
+                    self.chat_participant = Some(id);
+                }
+            } else {
+                let participants = self.chat_participants();
+                if let Some(participant) = participants.iter().find(|participant| {
+                    participant.id.eq_ignore_ascii_case(mode_name)
+                        || participant.name.eq_ignore_ascii_case(mode_name)
+                }) {
+                    self.chat_mode = chat_mode_from_participant(&participant.id);
+                    self.chat_participant = Some(participant.id.clone());
+                }
+            }
+        }
+        if !previous_requests.is_empty() {
+            let participant = self.chat_selected_participant_id();
+            let bounded: Vec<ExtChatPreviousRequest> = previous_requests
+                .into_iter()
+                .take(MAX_CHAT_PREVIOUS_REQUESTS)
+                .map(|entry| ExtChatPreviousRequest {
+                    request: bound_chat_text(&entry.request),
+                    response: bound_chat_text(&entry.response),
+                })
+                .collect();
+            if let Some(host) = self.exthost.clone() {
+                host.seed_chat_history(&participant, &bounded);
+            }
+            for entry in bounded {
+                let user = ChatMessage::user(&entry.request, None);
+                push_chat_message(&mut self.chat_messages, user);
+                let mut assistant = ChatMessage::assistant(participant.clone(), None, 0);
+                assistant.pending = false;
+                assistant.request_id = None;
+                if !entry.response.is_empty() {
+                    assistant.parts.push(ChatPart {
+                        kind: "markdown".to_string(),
+                        text: entry.response,
+                        ..Default::default()
+                    });
+                }
+                push_chat_message(&mut self.chat_messages, assistant);
+            }
+        }
+        let Some(query) = query else {
+            cx.notify();
+            return;
+        };
+        if is_partial_query {
+            if !query.is_empty() {
+                self.chat_input = bound_chat_bytes(&query, MAX_CHAT_INPUT_BYTES);
+            }
+        } else if !query.is_empty() {
+            if preserve_input {
+                let raw = query.trim().to_string();
+                if !raw.is_empty() {
+                    self.submit_chat_query(&raw, cx);
+                }
+            } else {
+                self.chat_input = bound_chat_bytes(&query, MAX_CHAT_INPUT_BYTES);
+                self.submit_chat_input(cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn chat_toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.chat_sidebar_visible = !self.chat_sidebar_visible;
         self.chat_participant_menu_open = false;
@@ -2333,11 +2488,18 @@ impl Workbench {
         }
         self.chat_input.clear();
         self.chat_context.clear();
+        self.submit_chat_query(&raw, cx);
+    }
+
+    fn submit_chat_query(&mut self, raw: &str, cx: &mut Context<Self>) {
+        self.chat_participant_menu_open = false;
+        self.chat_mode_menu_open = false;
+        self.chat_model_menu_open = false;
         self.chat_history_open = false;
         self.chat_history_query.clear();
         let participant = self.chat_selected_participant_id();
         let mut command = None;
-        let mut prompt = raw.clone();
+        let mut prompt = raw.to_string();
         if let Some(rest) = raw.strip_prefix('/') {
             let mut split = rest.splitn(2, char::is_whitespace);
             let name = split.next().unwrap_or("").trim();
@@ -3482,6 +3644,73 @@ mod tests {
         push_bounded_chat_input(&mut input, "é");
         assert_eq!(input.len(), MAX_CHAT_INPUT_BYTES - 1);
         assert!("a".repeat(MAX_CHAT_INPUT_BYTES - 1) == input);
+    }
+
+    #[test]
+    fn chat_open_options_prefill_previous_requests_and_preserve_input() {
+        let cfg = temp_config("open-options");
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(600.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(None, Some(cfg.clone())))
+                })
+                .unwrap();
+            h.root().update(cx, |wb, cx| {
+                // Partial query with mode and previousRequests, like Copilot's
+                // continue-in-chat action.
+                wb.chat_open_with_args(
+                    Some(&serde_json::json!({
+                        "query": "Explain your comment.",
+                        "isPartialQuery": true,
+                        "mode": "agent",
+                        "previousRequests": [{
+                            "request": "Review my code.",
+                            "response": "In file `a.rs` at line 1:  note"
+                        }]
+                    })),
+                    cx,
+                );
+                assert!(wb.chat_sidebar_visible);
+                assert_eq!(wb.focus, FocusArea::Chat);
+                assert_eq!(wb.chat_input, "Explain your comment.");
+                assert_eq!(wb.chat_mode, ChatMode::Agent);
+                assert_eq!(wb.chat_messages.len(), 2);
+                assert_eq!(wb.chat_messages[0].role, ChatRole::User);
+                assert_eq!(wb.chat_messages[0].parts[0].text, "Review my code.");
+                assert_eq!(wb.chat_messages[1].role, ChatRole::Assistant);
+                assert_eq!(
+                    wb.chat_messages[1].parts[0].text,
+                    "In file `a.rs` at line 1:  note"
+                );
+                assert!(!wb.chat_messages[1].pending);
+                assert!(wb.chat_active_request.is_none());
+
+                // preserveInput submits the query without replacing the draft.
+                wb.chat_input = "draft stays".to_string();
+                wb.chat_open_with_args(
+                    Some(&serde_json::json!({
+                        "query": "/explain selected code",
+                        "preserveInput": true
+                    })),
+                    cx,
+                );
+                assert_eq!(wb.chat_input, "draft stays");
+                assert_eq!(wb.chat_messages.len(), 4);
+                assert_eq!(wb.chat_messages[2].role, ChatRole::User);
+                assert_eq!(
+                    wb.chat_messages[2].parts[0].text,
+                    "/explain selected code"
+                );
+            });
+        });
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 
     #[test]

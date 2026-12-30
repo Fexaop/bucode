@@ -1153,6 +1153,13 @@ LanguageRequest {
     /// Cancel an in-flight chat request.
     #[serde(rename = "chatCancel")]
     ChatCancel { id: i64 },
+    /// Seed a participant's conversation history with complete prior turns
+    /// (`workbench.action.chat.open` `previousRequests`).
+    #[serde(rename = "chatSeedHistory")]
+    ChatSeedHistory {
+        participant: String,
+        requests: Vec<ExtChatPreviousRequest>,
+    },
 AckTask {
         id: i64,
         ok: bool,
@@ -1314,6 +1321,17 @@ pub struct ExtChatFollowup {
     pub participant: Option<String>,
     #[serde(default)]
     pub command: Option<String>,
+}
+
+/// One historical request/response pair injected through
+/// `workbench.action.chat.open`'s `previousRequests`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtChatPreviousRequest {
+    #[serde(default)]
+    pub request: String,
+    #[serde(default)]
+    pub response: String,
 }
 
 /// Events emitted by the Bun extension host (plus `Exited`, generated when
@@ -1563,6 +1581,14 @@ LanguageResponse {
         ok: bool,
         result: Value,
         error: Option<String>,
+    },
+    /// `workbench.action.chat.open` invoked by an extension.
+    ChatOpen {
+        query: Option<String>,
+        is_partial_query: bool,
+        preserve_input: bool,
+        mode: Option<String>,
+        previous_requests: Vec<ExtChatPreviousRequest>,
     },
     /// Streaming part emitted by a chat participant.
     ChatPart {
@@ -2379,6 +2405,21 @@ impl ExtensionHost {
     /// Request cancellation of an in-flight chat request.
     pub fn cancel_chat(&self, id: i64) -> bool {
         self.send(ExtHostMessage::ChatCancel { id })
+    }
+
+    /// Seed a participant's history with prior request/response turns.
+    pub fn seed_chat_history(
+        &self,
+        participant: &str,
+        requests: &[ExtChatPreviousRequest],
+    ) -> bool {
+        if requests.is_empty() {
+            return true;
+        }
+        self.send(ExtHostMessage::ChatSeedHistory {
+            participant: participant.to_string(),
+            requests: requests.to_vec(),
+        })
     }
 
     /// Notify extensions that the workbench color theme kind changed.
@@ -3758,6 +3799,21 @@ struct RawLanguageResponse {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawChatOpen {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    is_partial_query: bool,
+    #[serde(default)]
+    preserve_input: bool,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    previous_requests: Vec<ExtChatPreviousRequest>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawChatPart {
     #[serde(default)]
     request_id: i64,
@@ -4382,6 +4438,17 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 ok: raw.ok,
                 result: raw.result,
                 error: raw.error,
+            }
+        }
+        "chatOpen" => {
+            let raw: RawChatOpen = serde_json::from_value(value)
+                .map_err(|e| format!("bad chatOpen event: {e}"))?;
+            ExtHostEvent::ChatOpen {
+                query: raw.query,
+                is_partial_query: raw.is_partial_query,
+                preserve_input: raw.preserve_input,
+                mode: raw.mode,
+                previous_requests: raw.previous_requests,
             }
         }
         "chatPart" => {
@@ -5115,6 +5182,41 @@ mod tests {
 
     #[test]
     fn parse_chat_events() {
+        // chatOpen
+        let event = parse_event(json!({
+            "type": "chatOpen",
+            "query": "Explain your comment.",
+            "isPartialQuery": true,
+            "preserveInput": false,
+            "mode": "agent",
+            "previousRequests": [
+                { "request": "Review my code.", "response": "In file `a.rs` at line 3:  note" }
+            ],
+        }))
+        .unwrap()
+        .unwrap();
+        match event {
+            ExtHostEvent::ChatOpen {
+                query,
+                is_partial_query,
+                preserve_input,
+                mode,
+                previous_requests,
+            } => {
+                assert_eq!(query.as_deref(), Some("Explain your comment."));
+                assert!(is_partial_query);
+                assert!(!preserve_input);
+                assert_eq!(mode.as_deref(), Some("agent"));
+                assert_eq!(previous_requests.len(), 1);
+                assert_eq!(previous_requests[0].request, "Review my code.");
+                assert_eq!(
+                    previous_requests[0].response,
+                    "In file `a.rs` at line 3:  note"
+                );
+            }
+            other => panic!("expected ChatOpen, got {other:?}"),
+        }
+
         // chatPart
         let event = parse_event(json!({
             "type": "chatPart",

@@ -3251,6 +3251,7 @@ fn event_type_name(event: &ExtHostEvent) -> &'static str {
         ExtHostEvent::FocusViewContainer { .. } => "focusViewContainer",
         ExtHostEvent::LanguageConfiguration { .. } => "languageConfiguration",
         ExtHostEvent::LanguageResponse { .. } => "languageResponse",
+        ExtHostEvent::ChatOpen { .. } => "chatOpen",
         ExtHostEvent::ChatPart { .. } => "chatPart",
         ExtHostEvent::ChatFollowups { .. } => "chatFollowups",
         ExtHostEvent::ChatDone { .. } => "chatDone",
