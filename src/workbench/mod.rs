@@ -8164,6 +8164,15 @@ impl Workbench {
             .unwrap_or(base)
     }
 
+    /// `editor.stickyScroll.maxLineCount` for a document, honoring `"[lang]"`.
+    pub fn doc_sticky_scroll_max_lines(&self, idx: usize) -> usize {
+        let n = self
+            .doc_language_id(idx)
+            .and_then(|lang| self.settings.language_u32(lang, "editor.stickyScroll.maxLineCount"))
+            .unwrap_or(self.settings.sticky_scroll_max_lines);
+        n.clamp(1, 20) as usize
+    }
+
     /// `editor.guides.bracketPairs` for a document, honoring `"[lang]"`.
     pub fn doc_bracket_pair_guides(&self, idx: usize) -> crate::model::settings::BracketPairGuides {
         self.doc_language_id(idx)

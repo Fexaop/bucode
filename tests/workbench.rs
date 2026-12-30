@@ -27576,3 +27576,44 @@ fn bracket_guides_canvas_renders_and_respects_mode() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sticky_scroll_pins_enclosing_headers_and_respects_setting() {
+    let dir = temp_dir("sticky-scroll");
+    let file = dir.join("a.rs");
+    let mut body = String::from("mod outer {\n    fn inner() {\n");
+    for i in 0..80 {
+        body.push_str(&format!("        let x{i} = {i};\n"));
+    }
+    body.push_str("    }\n}\n");
+    std::fs::write(&file, body).unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].scroll_y = 30.0 * LINE_H;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "sticky-scroll").is_some());
+        assert!(cx.element_bounds(w, "sticky-line-0").is_some());
+        assert!(cx.element_bounds(w, "sticky-line-1").is_some());
+
+        h.update(cx, |wb, _, cx| {
+            wb.settings.sticky_scroll = false;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "sticky-scroll").is_none());
+
+        h.update(cx, |wb, _, cx| {
+            wb.settings.sticky_scroll = true;
+            wb.settings.sticky_scroll_max_lines = 1;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "sticky-line-0").is_some());
+        assert!(cx.element_bounds(w, "sticky-line-1").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

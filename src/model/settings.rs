@@ -298,6 +298,11 @@ pub struct Settings {
     /// `editor.bracketPairColorization.enabled`: color matching brackets by
     /// nesting depth.
     pub bracket_pair_colorization: bool,
+    /// `editor.stickyScroll.enabled`: pin enclosing scope headers at the top
+    /// of the editor viewport.
+    pub sticky_scroll: bool,
+    /// `editor.stickyScroll.maxLineCount`: maximum pinned headers.
+    pub sticky_scroll_max_lines: u32,
     /// `editor.lineNumbers`: show the gutter.
     pub line_numbers: bool,
     /// `breadcrumbs.enabled`: show the breadcrumb row.
@@ -370,6 +375,8 @@ impl Default for Settings {
             cursor_surrounding_lines: 0,
             bracket_pair_guides: BracketPairGuides::Off,
             bracket_pair_colorization: true,
+            sticky_scroll: true,
+            sticky_scroll_max_lines: 5,
             line_numbers: true,
             breadcrumbs: true,
             status_bar_visible: true,
@@ -792,6 +799,21 @@ impl Settings {
                 );
             }
         }
+        if let Some(val) = Self::lookup(v, &["editor.stickyScroll.enabled"]) {
+            if let Some(b) = val.as_bool() {
+                self.sticky_scroll = b;
+            } else {
+                warnings.push("editor.stickyScroll.enabled: expected a bool".into());
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.stickyScroll.maxLineCount"]) {
+            match val.as_u64() {
+                Some(n) if n >= 1 => self.sticky_scroll_max_lines = u32::try_from(n).unwrap_or(20).min(20),
+                _ => warnings.push(
+                    "editor.stickyScroll.maxLineCount: expected a positive number".into(),
+                ),
+            }
+        }
         if let Some(val) = Self::lookup(v, &["editor.lineNumbers", "lineNumbers", "line_numbers"]) {
             self.line_numbers = match val {
                 Value::Bool(b) => *b,
@@ -1026,6 +1048,14 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
     (
         "editor.bracketPairColorization.enabled",
         &["editor.bracketPairColorization.enabled"],
+    ),
+    (
+        "editor.stickyScroll.enabled",
+        &["editor.stickyScroll.enabled"],
+    ),
+    (
+        "editor.stickyScroll.maxLineCount",
+        &["editor.stickyScroll.maxLineCount"],
     ),
     (
         "editor.lineNumbers",
@@ -2497,6 +2527,42 @@ mod tests {
         assert!(warnings
             .iter()
             .any(|w| w.contains("editor.bracketPairColorization.enabled")));
+    }
+
+    #[test]
+    fn sticky_scroll_settings_parse_with_language_overrides() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.stickyScroll.enabled": false,
+                "editor.stickyScroll.maxLineCount": 3,
+                "[rust]": {
+                    "editor.stickyScroll.enabled": true,
+                    "editor.stickyScroll.maxLineCount": 8
+                }
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!s.sticky_scroll);
+        assert_eq!(s.sticky_scroll_max_lines, 3);
+        assert_eq!(s.language_bool("rust", "editor.stickyScroll.enabled"), Some(true));
+        assert_eq!(s.language_u32("rust", "editor.stickyScroll.maxLineCount"), Some(8));
+
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.stickyScroll.enabled": "yes",
+                "editor.stickyScroll.maxLineCount": 0
+            }),
+            &mut warnings,
+        );
+        assert!(s.sticky_scroll);
+        assert_eq!(s.sticky_scroll_max_lines, 5);
+        assert!(warnings.iter().any(|w| w.contains("editor.stickyScroll.enabled")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("editor.stickyScroll.maxLineCount")));
     }
 
     #[test]

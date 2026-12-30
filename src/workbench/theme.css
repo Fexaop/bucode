@@ -1256,6 +1256,41 @@ html, body {
   pointer-events: none;
 }
 
+.sticky-scroll {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  z-index: 7;
+  pointer-events: none;
+}
+
+.sticky-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 19px;
+  line-height: 19px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 13px;
+  white-space: pre;
+  overflow: hidden;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.sticky-label {
+  color: var(--fg-dim);
+}
+
+.sticky-range {
+  margin-left: 8px;
+  color: var(--line-number);
+  font-size: 11px;
+}
+
 .ws {
   color: var(--whitespace);
 }

@@ -485,6 +485,165 @@ fn analyze_brackets(
     out
 }
 
+const STICKY_SCAN_LINES: usize = 300;
+const STICKY_SCAN_CHARS: usize = 96_000;
+
+/// One pinned enclosing-scope header shown at the top of the viewport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StickyHeader {
+    line: usize,
+    label: String,
+}
+
+/// Collapse a header line to a single-line label capped at 200 characters.
+fn sticky_label(line: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = true;
+    for ch in line.trim().chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+        if out.chars().count() >= 200 {
+            break;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Indentation display column of the next non-empty line after `line_idx`,
+/// looking ahead at most `max_scan` lines.
+fn sticky_next_non_empty_indent(
+    doc: &TextDocument,
+    line_idx: usize,
+    max_scan: usize,
+) -> Option<usize> {
+    let line_count = doc.line_count();
+    let end = (line_idx + max_scan).min(line_count.saturating_sub(1));
+    for idx in line_idx..=end {
+        let text = doc.line(idx);
+        if !text.trim().is_empty() {
+            return Some(leading_indent_display(&text, 512));
+        }
+    }
+    None
+}
+
+/// Heuristic scope-header test: an indented block opener. Requires the next
+/// non-empty line to be more indented and rejects obvious continuation lines
+/// (`foo +`, `let x =`, trailing commas/semicolons).
+fn sticky_is_header(line: &str, indent: usize, next_indent: Option<usize>) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(next) = next_indent else {
+        return false;
+    };
+    if next <= indent {
+        return false;
+    }
+    let trimmed = trimmed.trim_end();
+    if trimmed.ends_with(',')
+        || trimmed.ends_with(';')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with('=')
+        || trimmed.ends_with('(')
+        || trimmed.ends_with('+')
+        || trimmed.ends_with('-')
+        || trimmed.ends_with('*')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with("&&")
+        || trimmed.ends_with("||")
+    {
+        return false;
+    }
+    if trimmed.ends_with('{') || trimmed.ends_with(':') {
+        return true;
+    }
+    if Workbench::scope_symbol_header(line).is_some() {
+        return true;
+    }
+    let first_word = trimmed
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    matches!(
+        first_word,
+        "if" | "else"
+            | "for"
+            | "while"
+            | "loop"
+            | "match"
+            | "switch"
+            | "try"
+            | "catch"
+            | "finally"
+            | "do"
+            | "with"
+            | "mod"
+            | "namespace"
+            | "class"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "fn"
+            | "def"
+            | "function"
+            | "interface"
+    )
+}
+
+/// Walk backwards from the visible anchor line collecting enclosing scope
+/// headers (outermost first). Bounded by lines and characters scanned so a
+/// huge block cannot stall a frame.
+fn sticky_headers_for(
+    doc: &TextDocument,
+    anchor_line: usize,
+    anchor_indent: usize,
+    max_headers: usize,
+) -> Vec<StickyHeader> {
+    let mut out: Vec<StickyHeader> = Vec::new();
+    let mut target_indent = anchor_indent;
+    let mut search = anchor_line;
+    let mut scanned_lines = 0usize;
+    let mut scanned_chars = 0usize;
+    while out.len() < max_headers
+        && search > 0
+        && scanned_lines < STICKY_SCAN_LINES
+        && scanned_chars < STICKY_SCAN_CHARS
+    {
+        search -= 1;
+        scanned_lines += 1;
+        let line = doc.line(search);
+        scanned_chars += line.len();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = leading_indent_display(&line, 512);
+        if indent >= target_indent {
+            continue;
+        }
+        let next_indent = sticky_next_non_empty_indent(doc, search + 1, 8);
+        if sticky_is_header(&line, indent, next_indent) {
+            out.push(StickyHeader {
+                line: search,
+                label: sticky_label(&line),
+            });
+            target_indent = indent;
+        }
+    }
+    out.reverse();
+    out
+}
+
 /// Display column of raw column `col` measured from the start of the row
 /// segment (tabs expand from the segment start, matching wrap layout).
 fn segment_disp(rv: &RowView, col: usize) -> usize {
@@ -4013,6 +4172,25 @@ impl Workbench {
             bracket_guide_mode != crate::model::settings::BracketPairGuides::Off,
         );
         let bracket_row_empty: [(usize, usize); 0] = [];
+        let sticky_headers = if self.doc_bool_setting(
+            idx,
+            "editor.stickyScroll.enabled",
+            self.settings.sticky_scroll,
+        ) {
+            let max_headers = self.doc_sticky_scroll_max_lines(idx);
+            let anchor = rows.iter().find(|rv| !rv.text.trim().is_empty()).map(|rv| {
+                let line_text = self.docs[idx].doc.line(rv.line);
+                (rv.line, leading_indent_display(&line_text, 512))
+            });
+            match anchor {
+                Some((line, indent)) => {
+                    sticky_headers_for(&self.docs[idx].doc, line, indent, max_headers)
+                }
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         // Find matches first: `find_matches_for` mutably borrows the open
         // document cache. Then borrow the per-line provider overlays (built
         // once when LSP responses arrive) for the rest of the frame.
@@ -5509,6 +5687,57 @@ impl Workbench {
         for layer in layers {
             viewport = viewport.child(layer);
         }
+        if !sticky_headers.is_empty() {
+            let sticky_id = group_scoped_id("sticky-scroll", group);
+            let mut sticky = div()
+                .id(sticky_id)
+                .class("sticky-scroll")
+                .h(px(sticky_headers.len() as f32 * LINE_H));
+            for (i, header) in sticky_headers.iter().enumerate() {
+                let row_id = if group == 0 {
+                    format!("sticky-line-{i}")
+                } else {
+                    format!("sticky-line-{i}-g{group}")
+                };
+                let header_line = header.line;
+                sticky = sticky.child(
+                    div()
+                        .id(row_id)
+                        .class("sticky-row")
+                        .top(px(i as f32 * LINE_H))
+                        .pl(px(gutter_w + TEXT_PAD))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.refresh_active_wrap();
+                                let row = this
+                                    .docs
+                                    .get(idx)
+                                    .and_then(|o| {
+                                        o.wrap
+                                            .as_ref()
+                                            .map(|w| w.row_for_line_start(header_line))
+                                    })
+                                    .unwrap_or(header_line);
+                                if let Some(open) = this.docs.get_mut(idx) {
+                                    open.scroll_y = row as f32 * LINE_H;
+                                }
+                                this.clamp_scroll();
+                                this.focus = FocusArea::Editor;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .child(span().class("sticky-label").child(header.label.clone()))
+                        .child(
+                            span()
+                                .class("sticky-range")
+                                .child(format!(":{}", header.line + 1)),
+                        ),
+                );
+            }
+            viewport = viewport.child(sticky);
+        }
         // Put the wrap layout and provider indexes back after the frame's
         // layer building.
         self.docs[idx].wrap = wrap;
@@ -5993,6 +6222,29 @@ mod tests {
         assert_eq!(active_indent_guide_col(4), Some(0));
         assert_eq!(active_indent_guide_col(8), Some(4));
         assert_eq!(active_indent_guide_col(12), Some(8));
+    }
+
+    #[test]
+    fn sticky_headers_follow_nested_scopes_and_reject_continuations() {
+        let doc = TextDocument::from_text(
+            None,
+            "mod outer {\n    fn inner() {\n        let x = 1;\n    }\n}\n",
+        );
+        let headers = sticky_headers_for(&doc, 2, 8, 5);
+        let lines: Vec<usize> = headers.iter().map(|h| h.line).collect();
+        assert_eq!(lines, vec![0, 1]);
+        assert!(headers[0].label.starts_with("mod outer"));
+        assert!(headers[1].label.starts_with("fn inner"));
+        let capped = sticky_headers_for(&doc, 2, 8, 1);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].line, 1);
+
+        // Continuation lines (`let x =`) are not scope headers, and an anchor
+        // at top level has no enclosing scopes.
+        let doc = TextDocument::from_text(None, "let x =\n    foo();\n    bar();\n");
+        assert!(sticky_headers_for(&doc, 1, 4, 5).is_empty());
+        assert!(sticky_headers_for(&doc, 0, 0, 5).is_empty());
+        assert_eq!(sticky_label("  fn   foo() {  "), "fn foo() {");
     }
 
     #[test]

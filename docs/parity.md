@@ -278,6 +278,8 @@ scope's `"[lang]"` block (with a removable language chip).
 | `editor.cursorSurroundingLines` | — | `0` | user, workspace, language | implemented |
 | `editor.guides.bracketPairs` | — | `false` (accepts `true`/`false`/`"active"`) | user, workspace, language | implemented |
 | `editor.bracketPairColorization.enabled` | — | `true` | user, workspace, language | implemented |
+| `editor.stickyScroll.enabled` | — | `true` | user, workspace, language | implemented |
+| `editor.stickyScroll.maxLineCount` | — | `5` (clamped to 1–20) | user, workspace, language | implemented |
 | `editor.lineNumbers` | `lineNumbers`, `line_numbers` | `true` | user, workspace | implemented |
 | `breadcrumbs.enabled` | `breadcrumbs` | `true` | user, workspace | implemented |
 | `workbench.statusBar.visible` | — | `true` | user, workspace | implemented |
@@ -343,7 +345,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | --- | --- | --- |
 | Activity bar, sidebar, status bar, title bar menus | implemented | Visibility toggles, menu bar modes, zen mode, panel maximize. |
 | Editor groups, split/move/close | implemented | Horizontal/vertical splits, group focus, close group, move tab commands. |
-| Editor visual surface | partial | Indentation guides with active-guide highlighting, rulers (`editor.rulers` columns and `{ column }` objects), whitespace rendering (`editor.renderWhitespace` none/boundary/selection/trailing/all with `·`/`→` markers), scroll past end (`editor.scrollBeyondLastLine`), surrounding cursor lines (`editor.cursorSurroundingLines`), word wrap, minimap click-centering and drag with viewport shading; ruler/whitespace/scroll/bracket settings are language-overridable. Bracket-pair coloring (`editor.bracketPairColorization.enabled`, 6 theme colors) and cross-line bracket guide overlays (`editor.guides.bracketPairs` off/active/all). Sticky scroll, smooth caret, and minimap decorations remain gaps. |
+| Editor visual surface | partial | Indentation guides with active-guide highlighting, rulers (`editor.rulers` columns and `{ column }` objects), whitespace rendering (`editor.renderWhitespace` none/boundary/selection/trailing/all with `·`/`→` markers), scroll past end (`editor.scrollBeyondLastLine`), surrounding cursor lines (`editor.cursorSurroundingLines`), word wrap, minimap click-centering and drag with viewport shading; ruler/whitespace/scroll/bracket settings are language-overridable. Bracket-pair coloring (`editor.bracketPairColorization.enabled`, 6 theme colors) and cross-line bracket guide overlays (`editor.guides.bracketPairs` off/active/all). Sticky scroll pins nested enclosing scope headers with line labels (`editor.stickyScroll.enabled`, `editor.stickyScroll.maxLineCount`; click-to-scroll). Smooth caret and minimap decorations remain gaps. |
 | Tab drag/reorder | implemented | Pointer drag reorders single-group tabs and moves tabs between split groups with a drop marker; empty source groups collapse. |
 | Tab overflow scrolling | implemented | Tab strip scrolls horizontally with the wheel and reveals the active tab on activation; bar actions stay pinned. |
 | Explorer file operations | partial | Create/rename/delete/copy path/reveal active/open to side/reveal in OS/cut/copy/paste with incremental naming/cut-move rebasing, File: Duplicate/Rename active file, multi-select (click/Ctrl/Shift/keyboard), batch copy/cut/paste/delete, VS Code root/folder/paste menu gating, pointer drag/drop move and copy with multi-select sources and root/folder targets; undo gaps. |
