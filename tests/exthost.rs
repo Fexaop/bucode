@@ -14,9 +14,10 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use bucode::services::exthost::{
-    ActiveEditorSnapshot, CommandContribution, ExtDebugBreakpoint, ExtDebugSession, ExtEdit,
-    ExtFileOperation, ExtHostEvent, ExtHostMessage, ExtPosition, ExtSelection, ExtTextChange,
-    ExtWorkspaceTextEdit, ExtensionHost, ExtensionHostOptions, ExtensionInfo, ViewRemoteName,
+    ActiveEditorSnapshot, CommandContribution, ExtChatEditorContext, ExtDebugBreakpoint,
+    ExtDebugSession, ExtEdit, ExtFileOperation, ExtHostEvent, ExtHostMessage, ExtPosition,
+    ExtRange, ExtSelection, ExtTextChange, ExtWorkspaceTextEdit, ExtensionHost,
+    ExtensionHostOptions, ExtensionInfo, ViewRemoteName,
 };
 use serde_json::{Value, json};
 
@@ -9381,6 +9382,480 @@ exports.activate = function () {
 
     let code = h.shutdown_and_wait(timeout);
     assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn inline_chat_start_commands_forward_options_and_aliases() {
+    let root = temp_root("inline-chat-start");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  vscode.commands.registerCommand('acme.inline.startEditor', async function () {
+    await vscode.commands.executeCommand('vscode.editorChat.start', {
+      message: '/fix this',
+      autoSend: true,
+      initialRange: {
+        start: { line: 2, character: 5 },
+        end: { line: 1, character: 2 },
+      },
+      initialSelection: {
+        anchor: { line: 3, character: 4 },
+        active: { line: 0, character: 1 },
+      },
+      position: { line: 2, character: 7 },
+      attachments: ['/tmp/a.txt', { fsPath: '/tmp/b.txt' }],
+    });
+  });
+  vscode.commands.registerCommand('acme.inline.startAlias1', async function () {
+    await vscode.commands.executeCommand('inlineChat.start', { message: 'next' });
+  });
+  vscode.commands.registerCommand('acme.inline.startAlias2', async function () {
+    await vscode.commands.executeCommand('interactiveEditor.start', { message: 'third' });
+  });
+  vscode.commands.registerCommand('acme.inline.startMalformed', async function () {
+    await vscode.commands.executeCommand('vscode.editorChat.start', {
+      message: 'bad',
+      autoSend: 'yes',
+      attachments: ['/tmp/a.txt'],
+    });
+  });
+  vscode.commands.registerCommand('acme.inline.startMalformedAttachments', async function () {
+    await vscode.commands.executeCommand('vscode.editorChat.start', {
+      message: 'bad attachments',
+      attachments: ['/tmp/a.txt', 42],
+    });
+  });
+  vscode.commands.registerCommand('acme.inline.startBare', async function () {
+    await vscode.commands.executeCommand('vscode.editorChat.start');
+  });
+  return {};
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "inline-chat-start",
+        &json!({
+            "name": "inline-chat-start-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": [],
+            "contributes": {
+                "commands": [
+                    { "command": "acme.inline.startEditor", "title": "Start Editor Inline Chat" },
+                    { "command": "acme.inline.startAlias1", "title": "Start Inline Chat Alias" },
+                    { "command": "acme.inline.startAlias2", "title": "Start Interactive Editor Alias" },
+                    { "command": "acme.inline.startMalformed", "title": "Start Malformed Inline Chat" },
+                    { "command": "acme.inline.startMalformedAttachments", "title": "Start Malformed Inline Chat Attachments" },
+                    { "command": "acme.inline.startBare", "title": "Start Bare Inline Chat" }
+                ]
+            }
+        }),
+        "extension.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+
+    let run = |h: &mut HostHarness, command: &str, request_id: i64| {
+        assert!(h
+            .host
+            .execute_command_with_args(command, vec![], request_id));
+        let inline = h
+            .wait_for(timeout, |e| {
+                matches!(e, ExtHostEvent::InlineChatStart { .. })
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing InlineChatStart for {command}; events: {:?}",
+                    h.events
+                )
+            });
+        let result = h
+            .wait_for(timeout, |e| {
+                matches!(
+                    e,
+                    ExtHostEvent::CommandResult { request_id: id, .. } if *id == request_id
+                )
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing CommandResult for {command}; events: {:?}",
+                    h.events
+                )
+            });
+        match result {
+            ExtHostEvent::CommandResult { ok, error, .. } => {
+                assert!(ok, "command {command} failed: {error:?}");
+            }
+            other => unreachable!("unexpected event: {other:?}"),
+        }
+        match inline {
+            ExtHostEvent::InlineChatStart {
+                message,
+                auto_send,
+                initial_range,
+                initial_selection,
+                position,
+                attachments,
+            } => (
+                message,
+                auto_send,
+                initial_range,
+                initial_selection,
+                position,
+                attachments,
+            ),
+            other => unreachable!("unexpected event: {other:?}"),
+        }
+    };
+    let assert_inline_defaults = |fields: (
+        Option<String>,
+        bool,
+        Option<ExtRange>,
+        Option<ExtSelection>,
+        Option<ExtPosition>,
+        Vec<String>,
+    ),
+                                 label: &str| {
+        let (message, auto_send, range, selection, position, attachments) = fields;
+        assert_eq!(message, None, "{label} message");
+        assert!(!auto_send, "{label} auto_send");
+        assert_eq!(range, None, "{label} initial_range");
+        assert_eq!(selection, None, "{label} initial_selection");
+        assert_eq!(position, None, "{label} position");
+        assert!(attachments.is_empty(), "{label} attachments: {attachments:?}");
+    };
+
+    let (message, auto_send, range, selection, position, attachments) =
+        run(&mut h, "acme.inline.startEditor", 1);
+    assert_eq!(message.as_deref(), Some("/fix this"));
+    assert!(auto_send);
+    assert_eq!(
+        range,
+        Some(ExtRange {
+            start: ExtPosition::new(1, 2),
+            end: ExtPosition::new(2, 5),
+        })
+    );
+    assert_eq!(
+        selection,
+        Some(ExtSelection::new(
+            ExtPosition::new(3, 4),
+            ExtPosition::new(0, 1),
+        ))
+    );
+    assert_eq!(position, Some(ExtPosition::new(2, 7)));
+    assert_eq!(
+        attachments,
+        vec!["/tmp/a.txt".to_string(), "/tmp/b.txt".to_string()]
+    );
+
+    let (message, auto_send, range, selection, position, attachments) =
+        run(&mut h, "acme.inline.startAlias1", 2);
+    assert_eq!(message.as_deref(), Some("next"));
+    assert!(!auto_send);
+    assert_eq!(range, None);
+    assert_eq!(selection, None);
+    assert_eq!(position, None);
+    assert!(attachments.is_empty());
+
+    let (message, auto_send, range, selection, position, attachments) =
+        run(&mut h, "acme.inline.startAlias2", 3);
+    assert_eq!(message.as_deref(), Some("third"));
+    assert!(!auto_send);
+    assert_eq!(range, None);
+    assert_eq!(selection, None);
+    assert_eq!(position, None);
+    assert!(attachments.is_empty());
+
+    // Any malformed field rejects the whole options object; the inline chat
+    // still opens with all defaults.
+    assert_inline_defaults(
+        run(&mut h, "acme.inline.startMalformed", 4),
+        "malformed autoSend",
+    );
+    assert_inline_defaults(
+        run(&mut h, "acme.inline.startMalformedAttachments", 5),
+        "malformed attachments",
+    );
+    assert_inline_defaults(run(&mut h, "acme.inline.startBare", 6), "bare command");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn chat_request_editor_context_location_and_data() {
+    let root = temp_root("chat-editor-context");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  vscode.chat.createChatParticipant(
+    'acme.inline.assistant',
+    async function (request, context, stream, token) {
+      const data = request.location2;
+      const hasEditorData = data instanceof vscode.ChatRequestEditorData;
+      const summary = {
+        location: request.location,
+        editorLocation: request.location === vscode.ChatLocation.Editor,
+        panelLocation: request.location === vscode.ChatLocation.Panel,
+        hasEditorData,
+        location2Defined: request.location2 !== undefined,
+        command: request.command || '',
+        prompt: request.prompt,
+      };
+      if (hasEditorData) {
+        const selection = data.selection;
+        const whole = data.wholeRange;
+        summary.fileName = data.document.fileName;
+        summary.uri = data.document.uri.fsPath;
+        summary.languageId = data.document.languageId;
+        summary.version = data.document.version;
+        summary.text = data.document.getText();
+        summary.anchor = [selection.anchor.line, selection.anchor.character];
+        summary.active = [selection.active.line, selection.active.character];
+        summary.whole = [
+          [whole.start.line, whole.start.character],
+          [whole.end.line, whole.end.character],
+        ];
+      }
+      stream.markdown(JSON.stringify(summary));
+      return {};
+    }
+  );
+  return {};
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "inline-chat",
+        &json!({
+            "name": "inline-chat-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": [],
+            "contributes": {
+                "chatParticipants": [{
+                    "id": "acme.inline.assistant",
+                    "name": "assistant",
+                    "fullName": "Inline Assistant",
+                    "description": "Inline chat fixture",
+                    "locations": ["editor"],
+                    "commands": [{
+                        "name": "fix",
+                        "title": "Fix",
+                        "description": "Fix the selection"
+                    }]
+                }]
+            }
+        }),
+        "extension.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+
+    let wait_summary = |h: &mut HostHarness, request_id: i64| -> Value {
+        let part = h
+            .wait_for(timeout, |e| {
+                matches!(
+                    e,
+                    ExtHostEvent::ChatPart { request_id: rid, part }
+                        if *rid == request_id && part.kind == "markdown"
+                )
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing markdown summary for {request_id}; events: {:?}",
+                    h.events
+                )
+            });
+        let text = match part {
+            ExtHostEvent::ChatPart { part, .. } => part.text,
+            other => unreachable!("unexpected event: {other:?}"),
+        };
+        let summary: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|err| panic!("invalid JSON summary for {request_id}: {err}: {text}"));
+        let done = h
+            .wait_for(timeout, |e| {
+                matches!(e, ExtHostEvent::ChatDone { request_id: rid, .. } if *rid == request_id)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing ChatDone for {request_id}; events: {:?}",
+                    h.events
+                )
+            });
+        match done {
+            ExtHostEvent::ChatDone {
+                ok,
+                error,
+                cancelled,
+                ..
+            } => {
+                assert!(ok, "chat request {request_id} failed: {error:?}");
+                assert_eq!(error, None);
+                assert!(!cancelled);
+            }
+            other => unreachable!("unexpected event: {other:?}"),
+        }
+        summary
+    };
+
+    // Editor-located request carries ChatLocation.Editor and a real
+    // ChatRequestEditorData with the full document snapshot, selection and
+    // whole range.
+    let inline_path = workspace.join("inline.rs");
+    assert!(h.host.send_chat_request_in_editor(
+        101,
+        "acme.inline.assistant",
+        Some("fix"),
+        "change beta",
+        ExtChatEditorContext {
+            path: inline_path.clone(),
+            language_id: "rust".into(),
+            text: "alpha\nbeta line\ngamma".into(),
+            version: 7,
+            selection: Some(ExtSelection::new(
+                ExtPosition::new(1, 2),
+                ExtPosition::new(1, 6),
+            )),
+            whole_range: Some(ExtRange {
+                start: ExtPosition::new(0, 0),
+                end: ExtPosition::new(2, 5),
+            }),
+        },
+    ));
+    let summary = wait_summary(&mut h, 101);
+    let inline_path_text = inline_path.to_string_lossy().to_string();
+    assert_eq!(summary["location"], json!(4));
+    assert_eq!(summary["editorLocation"], json!(true));
+    assert_eq!(summary["panelLocation"], json!(false));
+    assert_eq!(summary["hasEditorData"], json!(true));
+    assert_eq!(summary["location2Defined"], json!(true));
+    assert_eq!(
+        summary["fileName"].as_str(),
+        Some(inline_path_text.as_str())
+    );
+    assert_eq!(summary["uri"].as_str(), Some(inline_path_text.as_str()));
+    assert_eq!(summary["languageId"], json!("rust"));
+    assert_eq!(summary["version"], json!(7));
+    assert_eq!(summary["text"], json!("alpha\nbeta line\ngamma"));
+    assert_eq!(summary["anchor"], json!([1, 2]));
+    assert_eq!(summary["active"], json!([1, 6]));
+    assert_eq!(summary["whole"], json!([[0, 0], [2, 5]]));
+    assert_eq!(summary["command"], json!("fix"));
+    assert_eq!(summary["prompt"], json!("change beta"));
+
+    // Panel requests keep the panel location and have no editor data.
+    assert!(h.host.send_chat_request(
+        102,
+        "acme.inline.assistant",
+        None,
+        "panel prompt",
+    ));
+    let summary = wait_summary(&mut h, 102);
+    assert_eq!(summary["location"], json!(1));
+    assert_eq!(summary["panelLocation"], json!(true));
+    assert_eq!(summary["editorLocation"], json!(false));
+    assert_eq!(summary["hasEditorData"], json!(false));
+    assert_eq!(summary["location2Defined"], json!(false));
+    assert_eq!(summary["command"], json!(""));
+    assert_eq!(summary["prompt"], json!("panel prompt"));
+    assert!(summary.get("fileName").is_none());
+
+    // Absent optional fields fall back to (0,0)-(0,0) selection and the full
+    // document range.
+    let defaults_path = workspace.join("inline_defaults.rs");
+    assert!(h.host.send_chat_request_in_editor(
+        103,
+        "acme.inline.assistant",
+        None,
+        "defaults",
+        ExtChatEditorContext {
+            path: defaults_path.clone(),
+            language_id: "rust".into(),
+            text: "one\ntwo".into(),
+            version: 1,
+            selection: None,
+            whole_range: None,
+        },
+    ));
+    let summary = wait_summary(&mut h, 103);
+    let defaults_path_text = defaults_path.to_string_lossy().to_string();
+    assert_eq!(summary["location"], json!(4));
+    assert_eq!(summary["editorLocation"], json!(true));
+    assert_eq!(summary["hasEditorData"], json!(true));
+    assert_eq!(
+        summary["fileName"].as_str(),
+        Some(defaults_path_text.as_str())
+    );
+    assert_eq!(summary["languageId"], json!("rust"));
+    assert_eq!(summary["version"], json!(1));
+    assert_eq!(summary["text"], json!("one\ntwo"));
+    assert_eq!(summary["anchor"], json!([0, 0]));
+    assert_eq!(summary["active"], json!([0, 0]));
+    assert_eq!(summary["whole"], json!([[0, 0], [1, 3]]));
+    assert_eq!(summary["command"], json!(""));
+    assert_eq!(summary["prompt"], json!("defaults"));
+
+    // Missing/invalid editor context leaves location2 undefined but still
+    // completes the editor request without crashing or hanging.
+    assert!(h.host.send_chat_request_in_editor(
+        104,
+        "acme.inline.assistant",
+        Some("fix"),
+        "invalid context",
+        ExtChatEditorContext {
+            path: PathBuf::new(),
+            language_id: "rust".into(),
+            text: "ignored".into(),
+            version: 3,
+            selection: Some(ExtSelection::new(
+                ExtPosition::new(0, 0),
+                ExtPosition::new(0, 1),
+            )),
+            whole_range: None,
+        },
+    ));
+    let summary = wait_summary(&mut h, 104);
+    assert_eq!(summary["location"], json!(4));
+    assert_eq!(summary["editorLocation"], json!(true));
+    assert_eq!(summary["panelLocation"], json!(false));
+    assert_eq!(summary["hasEditorData"], json!(false));
+    assert_eq!(summary["location2Defined"], json!(false));
+    assert_eq!(summary["command"], json!("fix"));
+    assert_eq!(summary["prompt"], json!("invalid context"));
+    assert!(summary.get("fileName").is_none());
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
     let _ = fs::remove_dir_all(&root);
 }
 
