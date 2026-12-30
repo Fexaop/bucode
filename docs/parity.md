@@ -338,7 +338,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Testing / Comments / Notebooks | gap | Core UI surfaces and extension contracts still to be built. |
 | Chat | partial | Built-in participant UI and context; full agent/tool/extension LM integration depends on extension track. |
 | Diff and merge editors | partial | Side-by-side and inline diff views with hunk navigation, accept left/right, swap, compare with saved/clipboard, save; three-way merge with current/incoming/base panes, conflict navigation, accept current/incoming/both/base/all, base comparison, completion and result saving; editable text buffers and full VS Code inline editor actions remain gaps. |
-| Session restore / hot exit | partial | Editors/groups/scroll/selection restore; untitled backup and crash recovery prompts partial. |
+| Session restore / hot exit | partial | Editors/groups/scroll/selection/folds restore; untitled buffers and dirty saved files restore dirty from hot-exit backups (captured after a quiet period and on shutdown); native close prompt and explicit crash-recovery UI remain gaps. |
 
 ## Platform, CLI, and lifecycle
 

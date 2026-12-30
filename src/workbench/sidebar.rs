@@ -2184,6 +2184,7 @@ impl Workbench {
                     match self.docs[idx].doc.revert_from_disk() {
                         Ok(true) => {
                             self.docs[idx].reset_caches_after_reload();
+                            self.clear_doc_backup(idx);
                             let lang = self.docs[idx].doc.language;
                             self.lsp_did_close(&path, lang);
                             self.lsp_did_open(idx);

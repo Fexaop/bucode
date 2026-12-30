@@ -1662,6 +1662,7 @@ impl Workbench {
                             if !name.is_empty() {
                                 self.status_message = Some(format!("Saved {name}"));
                             }
+                            self.clear_doc_backup(idx);
                             if let Some(path) = path {
                                 self.on_saved_path(&path);
                                 self.lsp_did_save(&path);

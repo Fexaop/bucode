@@ -2194,6 +2194,131 @@ fn session_restores_tabs_untitled_cursor_and_sidebar() {
 }
 
 #[test]
+fn session_restores_dirty_saved_file_from_hot_exit_backup() {
+    let dir = temp_dir("session-hot-exit");
+    let root = dir.canonicalize().unwrap();
+    let file = root.join("note.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("session-hot-exit");
+    Application::headless().run(|cx| {
+        {
+            let h = open_with_config(cx, Some(&root), &cfg);
+            h.update(cx, |wb, _, _| {
+                wb.load_file(&file);
+                wb.docs[0].doc.apply_edit(
+                    Position::new(0, 0),
+                    Position::new(0, 5),
+                    "changed",
+                );
+                assert!(wb.docs[0].doc.dirty);
+                wb.save_session_now();
+            })
+            .unwrap();
+        }
+        let backup_dir =
+            bucode::model::session::session_backup_dir(&cfg, Some(&root));
+        let backups = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        assert_eq!(backups, 1, "dirty saved file should have a backup");
+
+        // Disk content changed after the backup; the dirty backup must win.
+        std::fs::write(&file, "disk changed\n").unwrap();
+        let h2 = open_with_config(cx, Some(&root), &cfg);
+        cx.draw(h2.id);
+        {
+            let restored = wb(&h2, cx);
+            assert_eq!(restored.docs.len(), 1);
+            assert_eq!(restored.docs[0].doc.text(), "changed\n");
+            assert!(restored.docs[0].doc.dirty);
+            assert_eq!(restored.docs[0].doc.path.as_deref(), Some(file.as_path()));
+        }
+
+        // Saving clears dirty state and removes the backup file.
+        h2.update(cx, |wb, window, cx| {
+            wb.execute_command("file.save", window, cx);
+        })
+        .unwrap();
+        cx.draw(h2.id);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed\n");
+        {
+            let saved = wb(&h2, cx);
+            assert!(!saved.docs[0].doc.dirty);
+        }
+        let backups = std::fs::read_dir(&backup_dir)
+            .map(|entries| entries.filter_map(Result::ok).count())
+            .unwrap_or(0);
+        assert_eq!(backups, 0, "save should remove the hot-exit backup");
+
+        // A clean session restore now reads the saved file from disk.
+        let h3 = open_with_config(cx, Some(&root), &cfg);
+        cx.draw(h3.id);
+        let clean = wb(&h3, cx);
+        assert_eq!(clean.docs.len(), 1);
+        assert_eq!(clean.docs[0].doc.text(), "changed\n");
+        assert!(!clean.docs[0].doc.dirty);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn session_restores_inactive_dirty_backup_after_deferred_hydration() {
+    let dir = temp_dir("session-hot-exit-inactive");
+    let root = dir.canonicalize().unwrap();
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    std::fs::write(&a, "A\n").unwrap();
+    std::fs::write(&b, "B\n").unwrap();
+    let cfg = temp_config("session-hot-exit-inactive");
+    Application::headless().run(|cx| {
+        {
+            let h = open_with_config(cx, Some(&root), &cfg);
+            h.update(cx, |wb, _, _| {
+                wb.load_file(&a);
+                wb.docs[0].doc.apply_edit(
+                    Position::new(0, 0),
+                    Position::new(0, 1),
+                    "A changed",
+                );
+                wb.load_file(&b);
+                assert_eq!(wb.active, Some(1));
+                wb.save_session_now();
+            })
+            .unwrap();
+        }
+        let h2 = open_with_config(cx, Some(&root), &cfg);
+        let w = h2.id;
+        assert!(
+            pump_until(cx, w, &h2, std::time::Duration::from_secs(5), |wb| {
+                wb.docs
+                    .iter()
+                    .all(|open| open.restore_token.is_none())
+            }),
+            "deferred dirty backup did not hydrate"
+        );
+        let restored = wb(&h2, cx);
+        let a_doc = restored
+            .docs
+            .iter()
+            .find(|open| open.doc.name() == "a.txt")
+            .expect("a.txt restored");
+        assert_eq!(a_doc.doc.text(), "A changed\n");
+        assert!(a_doc.doc.dirty);
+        let b_doc = restored
+            .docs
+            .iter()
+            .find(|open| open.doc.name() == "b.txt")
+            .expect("b.txt restored");
+        assert_eq!(b_doc.doc.text(), "B\n");
+        assert!(!b_doc.doc.dirty);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn session_restores_folds_for_active_and_reopened_tabs() {
     let dir = temp_dir("session-folds");
     let fold_file = dir.join("a.rs");

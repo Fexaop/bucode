@@ -213,6 +213,7 @@ impl OpenDoc {
             scroll_y,
             untitled,
             restore_token,
+            backup_version: None,
             max_line_cols,
             minimap: None,
             find_cache: None,
@@ -445,6 +446,8 @@ struct DeferredDoc {
     scroll_x: f32,
     scroll_y: f32,
     folds: Vec<usize>,
+    /// Hot-exit backup to read instead of the on-disk file, if restored dirty.
+    backup_path: Option<PathBuf>,
 }
 
 /// Maximum number of recently closed editors available to Reopen Closed Editor.
@@ -738,6 +741,74 @@ impl Drop for AutosaveScheduler {
     }
 }
 
+/// Coalesces dirty-file backup snapshots after a short quiet period so active
+/// typing never copies a large buffer on every frame for hot exit.
+struct HotExitScheduler {
+    tx: Option<Sender<Instant>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl HotExitScheduler {
+    fn new(tx: Sender<Instant>, thread: JoinHandle<()>) -> Self {
+        Self {
+            tx: Some(tx),
+            thread: Some(thread),
+        }
+    }
+
+    fn schedule(&self, deadline: Instant) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(deadline).is_ok())
+    }
+
+    fn shutdown(&mut self) {
+        self.tx.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for HotExitScheduler {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn hot_exit_worker(
+    rx: mpsc::Receiver<Instant>,
+    ui: UiSender,
+    weak: WeakEntity<Workbench>,
+) {
+    let mut deadline: Option<Instant> = None;
+    loop {
+        if let Some(due) = deadline {
+            let now = Instant::now();
+            if due <= now {
+                deadline = None;
+                let _ = ui.send(move |app| {
+                    weak.update(app, |wb, cx| {
+                        wb.flush_hot_exit_backups();
+                        cx.notify();
+                    });
+                });
+                continue;
+            }
+            match rx.recv_timeout(due.saturating_duration_since(now)) {
+                Ok(next) => deadline = Some(next),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(next) => deadline = Some(next),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
 fn send_autosave_due(ui: &UiSender, weak: WeakEntity<Workbench>, target: PathBuf, version: u64) {
     let _ = ui.send(move |app| {
         weak.update(app, |wb, cx| {
@@ -846,6 +917,8 @@ pub struct OpenDoc {
     /// Set while this is a deferred-restore placeholder awaiting its
     /// background load result. Cleared when the real document is installed.
     pub restore_token: Option<u64>,
+    /// Document version captured in the hot-exit backup file, if one exists.
+    pub(super) backup_version: Option<u64>,
     /// Cached maximum display width over the first 5,000 lines; clamp_scroll
     /// uses it so each wheel event does O(1) work instead of rescanning lines.
     pub max_line_cols: usize,
@@ -927,6 +1000,19 @@ impl OpenDoc {
         self.extra_cursors.clear();
         self.extra_selections.clear();
     }
+}
+
+/// Load a restored document from its hot-exit backup when present, marking it
+/// dirty; otherwise open the clean copy from disk.
+fn load_restored_document(path: &Path, backup_path: Option<&Path>) -> std::io::Result<TextDocument> {
+    if let Some(backup_path) = backup_path {
+        if let Ok(text) = std::fs::read_to_string(backup_path) {
+            let mut doc = TextDocument::from_text(Some(path.to_path_buf()), &text);
+            doc.dirty = true;
+            return Ok(doc);
+        }
+    }
+    TextDocument::open(path)
 }
 
 /// Sorted explicit fold starts for deterministic session output.
@@ -2700,6 +2786,7 @@ pub struct Workbench {
     autosave_scheduler: Option<AutosaveScheduler>,
     autosave_seen: HashMap<PathBuf, u64>,
     focus_was_editor: bool,
+    hot_exit_scheduler: Option<HotExitScheduler>,
 
     pub panel_visible: bool,
     pub panel_maximized: bool,
@@ -3040,6 +3127,7 @@ impl Workbench {
             autosave_scheduler: None,
             autosave_seen: HashMap::new(),
             focus_was_editor: true,
+            hot_exit_scheduler: None,
             panel_visible: false,
             panel_maximized: false,
             panel_h_restore: PANEL_H,
@@ -3234,6 +3322,7 @@ impl Workbench {
         scroll_x: f32,
         scroll_y: f32,
         folds: Vec<usize>,
+        backup_path: Option<PathBuf>,
     ) -> OpenDoc {
         let token = self.next_deferred_token;
         self.next_deferred_token = self.next_deferred_token.wrapping_add(1);
@@ -3246,6 +3335,7 @@ impl Workbench {
                 scroll_x,
                 scroll_y,
                 folds: folds.clone(),
+                backup_path,
             },
         );
         let mut open = OpenDoc::placeholder(path.to_path_buf(), token, scroll_x, scroll_y);
@@ -3267,7 +3357,7 @@ impl Workbench {
             self.remove_doc_everywhere(idx);
             return false;
         };
-        match TextDocument::open(&meta.path) {
+        match load_restored_document(&meta.path, meta.backup_path.as_deref()) {
             Ok(doc) => {
                 self.install_hydrated_doc(idx, token, &meta, doc);
                 true
@@ -3314,6 +3404,7 @@ impl Workbench {
         );
         open.folds = meta.folds.iter().copied().collect();
         open.wrap_key = None;
+        open.backup_version = open.doc.dirty.then_some(open.doc.version);
         self.docs[idx] = open;
         if lsp_active {
             self.lsp_did_open(idx);
@@ -3356,6 +3447,7 @@ impl Workbench {
             return;
         }
         self.forget_deferred_doc(idx);
+        self.clear_doc_backup(idx);
         self.docs.remove(idx);
         let old_active = self.active;
         if let Some(mut split) = self.split.take() {
@@ -3446,20 +3538,20 @@ impl Workbench {
         if self.deferred_docs.is_empty() {
             return;
         }
-        let mut pending: Vec<(u64, PathBuf)> = self
+        let mut pending: Vec<(u64, PathBuf, Option<PathBuf>)> = self
             .deferred_docs
             .iter()
-            .map(|(&token, meta)| (token, meta.path.clone()))
+            .map(|(&token, meta)| (token, meta.path.clone(), meta.backup_path.clone()))
             .collect();
-        pending.sort_unstable_by_key(|(token, _)| *token);
+        pending.sort_unstable_by_key(|(token, _, _)| *token);
         let fallback = pending.clone();
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
         let spawned = std::thread::Builder::new()
             .name("bucode-hydrate".into())
             .spawn(move || {
-                for (token, path) in pending {
-                    let result = TextDocument::open(&path);
+                for (token, path, backup) in pending {
+                    let result = load_restored_document(&path, backup.as_deref());
                     let sender = sender.clone();
                     let sent = sender.send(move |app| {
                         weak.update(app, |wb, cx| {
@@ -3472,9 +3564,9 @@ impl Workbench {
                 }
             });
         if spawned.is_err() {
-            for (token, path) in fallback {
+            for (token, path, backup) in fallback {
                 if self.deferred_docs.contains_key(&token) {
-                    let result = TextDocument::open(&path);
+                    let result = load_restored_document(&path, backup.as_deref());
                     self.on_deferred_doc_loaded(token, result, cx);
                 }
             }
@@ -4610,6 +4702,7 @@ impl Workbench {
             return;
         }
         self.forget_deferred_doc(idx);
+        self.clear_doc_backup(idx);
         self.docs.remove(idx);
         self.active = match self.active {
             None => None,
@@ -4909,6 +5002,7 @@ impl Workbench {
             match self.docs[idx].doc.save() {
                 Ok(()) => {
                     let name = self.docs[idx].doc.name().to_string();
+                    self.clear_doc_backup(idx);
                     if let Some(path) = self.docs[idx].doc.path.clone() {
                         self.on_saved_path(&path);
                         self.lsp_did_save(&path);
@@ -4971,6 +5065,7 @@ impl Workbench {
         match self.docs[idx].doc.revert_from_disk() {
             Ok(true) => {
                 self.docs[idx].reset_caches_after_reload();
+                self.clear_doc_backup(idx);
                 self.lsp_did_close(&path, lang);
                 self.lsp_did_open(idx);
                 self.find.index = 0;
@@ -5020,7 +5115,7 @@ impl Workbench {
         self.lsp_shutdown_all();
         self.workspace.close();
         self.ensure_watcher(cx);
-        self.close_all_now();
+        self.close_all_now_with_backups(true);
         // `close_all_now` schedules a save; suppress that until the empty
         // no-workspace state is written below.
         self.session_dirty = false;
@@ -5071,6 +5166,18 @@ impl Workbench {
     }
 
     pub(crate) fn close_all_now(&mut self) {
+        self.close_all_now_with_backups(false);
+    }
+
+    /// Close all editors. Workspace switches preserve backups because the
+    /// outgoing session still references them; an explicit close-all discards
+    /// them like closing each tab.
+    fn close_all_now_with_backups(&mut self, preserve_backups: bool) {
+        if !preserve_backups {
+            for idx in 0..self.docs.len() {
+                self.clear_doc_backup(idx);
+            }
+        }
         for idx in 0..self.docs.len() {
             self.record_closed_editor(idx);
         }
@@ -5229,6 +5336,7 @@ impl Workbench {
         match self.docs[idx].doc.save() {
             Ok(()) => {
                 self.status_message = Some(format!("Saved {}", self.docs[idx].doc.name()));
+                self.clear_doc_backup(idx);
                 if let Some(saved) = self.docs[idx].doc.path.clone() {
                     self.on_saved_path(&saved);
                     self.lsp_did_save(&saved);
@@ -7644,7 +7752,7 @@ impl Workbench {
                 self.lsp_shutdown_all();
                 match self.workspace.open(path.clone()) {
                     Ok(()) => {
-                        self.close_all_now();
+                        self.close_all_now_with_backups(true);
                         // `close_all_now` schedules a save; the root already
                         // changed, so suppress that until the new session is
                         // restored or its initial save is scheduled below.
@@ -7727,6 +7835,16 @@ impl Workbench {
                     }
                 }
                 if saved {
+                    if let Some(old) = old_path.as_deref() {
+                        if old != path.as_path() {
+                            self.remove_backup_for_path(old);
+                        }
+                    }
+                    if let Some(idx) = active_idx {
+                        if let Some(open) = self.docs.get_mut(idx) {
+                            open.backup_version = None;
+                        }
+                    }
                     self.navigation
                         .remap_saved_as(old_path.as_deref(), old_untitled.as_deref(), &path);
                     if was_new {
@@ -9800,6 +9918,133 @@ impl Workbench {
         self.session_dirty = true;
     }
 
+    fn backup_path_for_path(&self, path: &Path) -> Option<PathBuf> {
+        let name = crate::model::session::session_backup_name(path);
+        crate::model::session::session_backup_path(
+            &self.config_dir,
+            self.workspace.root.as_deref(),
+            &name,
+        )
+    }
+
+    fn remove_backup_for_path(&self, path: &Path) {
+        if let Some(backup) = self.backup_path_for_path(path) {
+            let _ = std::fs::remove_file(backup);
+        }
+    }
+
+    /// Drop the backup for one document and mark it as not backed up.
+    fn clear_doc_backup(&mut self, idx: usize) {
+        let path = self.docs.get(idx).and_then(|open| open.doc.path.clone());
+        if let Some(path) = path {
+            self.remove_backup_for_path(&path);
+        }
+        if let Some(open) = self.docs.get_mut(idx) {
+            open.backup_version = None;
+        }
+    }
+
+    /// Snapshot dirty saved files into hot-exit backup files. Asynchronous
+    /// callers leave serialization to the background writer; synchronous
+    /// callers (shutdown, tests) write atomically before the session JSON.
+    fn capture_hot_exit_backups(&mut self, synchronous: bool) {
+        let root = self.workspace.root.clone();
+        let config = self.config_dir.clone();
+        let mut writes: Vec<(PathBuf, String)> = Vec::new();
+        for open in &mut self.docs {
+            if open.restore_token.is_some() || !open.doc.dirty {
+                continue;
+            }
+            let Some(path) = open.doc.path.clone() else {
+                continue;
+            };
+            if open.backup_version == Some(open.doc.version) {
+                continue;
+            }
+            let name = crate::model::session::session_backup_name(&path);
+            let Some(backup_path) =
+                crate::model::session::session_backup_path(&config, root.as_deref(), &name)
+            else {
+                continue;
+            };
+            let text = open.doc.text();
+            open.backup_version = Some(open.doc.version);
+            writes.push((backup_path, text));
+        }
+        for (path, text) in writes {
+            if synchronous {
+                let _ = crate::services::persist::write_atomic(&path, &text);
+            } else {
+                self.session_saver.schedule(path, text);
+            }
+        }
+    }
+
+    fn flush_hot_exit_backups(&mut self) {
+        let root = self.workspace.root.clone();
+        let config = self.config_dir.clone();
+        let needs = self.docs.iter().any(|open| {
+            open.restore_token.is_none()
+                && open.doc.path.is_some()
+                && open.doc.dirty
+                && open.backup_version != Some(open.doc.version)
+        });
+        if !needs {
+            return;
+        }
+        self.capture_hot_exit_backups(false);
+        let state = self.build_session_state(root.as_deref());
+        let path = session_path(&config, root.as_deref());
+        self.session_saver
+            .schedule_deferred(path, move || encode_session(&state));
+        self.session_dirty = false;
+    }
+
+    fn start_hot_exit_scheduler(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = mpsc::channel::<Instant>();
+        let ui = cx.ui_sender();
+        let weak = cx.weak_entity();
+        match std::thread::Builder::new()
+            .name("bucode-hot-exit".into())
+            .spawn(move || hot_exit_worker(rx, ui, weak))
+        {
+            Ok(thread) => {
+                self.hot_exit_scheduler = Some(HotExitScheduler::new(tx, thread));
+            }
+            Err(_) => {
+                self.hot_exit_scheduler = None;
+            }
+        }
+    }
+
+    fn hot_exit_after_render(&mut self, cx: &mut Context<Self>) {
+        let needs = self.docs.iter().any(|open| {
+            open.restore_token.is_none()
+                && open.doc.path.is_some()
+                && open.doc.dirty
+                && open.backup_version != Some(open.doc.version)
+        });
+        if !needs {
+            return;
+        }
+        if self.hot_exit_scheduler.is_none() {
+            self.start_hot_exit_scheduler(cx);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let sent = self
+            .hot_exit_scheduler
+            .as_ref()
+            .is_some_and(|scheduler| scheduler.schedule(deadline));
+        if !sent {
+            if let Some(mut scheduler) = self.hot_exit_scheduler.take() {
+                scheduler.shutdown();
+            }
+            self.capture_hot_exit_backups(false);
+            self.schedule_session_save();
+            self.flush_session_if_dirty();
+        }
+    }
+
     fn build_session_state(&self, root: Option<&Path>) -> SessionState {
         let mut files = Vec::with_capacity(self.docs.len());
         for open in &self.docs {
@@ -9831,10 +10076,23 @@ impl Workbench {
             } else {
                 None
             };
+            let backup = if open.doc.path.is_some()
+                && open.doc.dirty
+                && open.backup_version.is_some()
+            {
+                open.doc
+                    .path
+                    .as_deref()
+                    .map(crate::model::session::session_backup_name)
+            } else {
+                None
+            };
             files.push(SessionFile {
                 path,
                 untitled: open.untitled.clone(),
                 text,
+                dirty: open.doc.dirty,
+                backup,
                 cursor_line: cursor.line,
                 cursor_col: cursor.col,
                 anchor_line: anchor.line,
@@ -10023,8 +10281,11 @@ impl Workbench {
             source_idx: usize,
             file: &'a SessionFile,
             path: Option<PathBuf>,
+            backup: Option<PathBuf>,
         }
-        let root_dir = self.workspace.root.clone().unwrap_or_default();
+        let workspace_root = self.workspace.root.clone();
+        let root_dir = workspace_root.clone().unwrap_or_default();
+        let config_dir = self.config_dir.clone();
         let mut entries: Vec<RestoreEntry<'_>> = Vec::new();
         for (source_idx, file) in state.files.iter().enumerate() {
             if let Some(p) = &file.path {
@@ -10033,11 +10294,26 @@ impl Workbench {
                 } else {
                     root_dir.join(p)
                 };
-                if path.is_file() {
+                let backup = if file.dirty {
+                    file.backup
+                        .as_deref()
+                        .and_then(|name| {
+                            crate::model::session::session_backup_path(
+                                &config_dir,
+                                workspace_root.as_deref(),
+                                name,
+                            )
+                        })
+                        .filter(|backup| backup.is_file())
+                } else {
+                    None
+                };
+                if path.is_file() || backup.is_some() {
                     entries.push(RestoreEntry {
                         source_idx,
                         file,
                         path: Some(path),
+                        backup,
                     });
                 }
             } else if file.untitled.is_some() {
@@ -10045,6 +10321,7 @@ impl Workbench {
                     source_idx,
                     file,
                     path: None,
+                    backup: None,
                 });
             }
         }
@@ -10068,7 +10345,8 @@ impl Workbench {
                 let Some(path) = entry.path.clone() else {
                     break;
                 };
-                match TextDocument::open(&path) {
+                let backup = entry.backup.clone();
+                match load_restored_document(&path, backup.as_deref()) {
                     Ok(doc) => {
                         active_doc = Some(doc);
                         break;
@@ -10099,21 +10377,35 @@ impl Workbench {
                                 );
                                 open.folds = folds.into_iter().collect();
                                 open.wrap_key = None;
+                                open.backup_version =
+                                    open.doc.dirty.then_some(open.doc.version);
                                 open
                             } else {
                                 self.deferred_placeholder(
-                                    path, anchor, cursor, scroll_x, scroll_y, folds,
+                                    path,
+                                    anchor,
+                                    cursor,
+                                    scroll_x,
+                                    scroll_y,
+                                    folds,
+                                    entry.backup.clone(),
                                 )
                             }
                         } else {
                             self.deferred_placeholder(
-                                path, anchor, cursor, scroll_x, scroll_y, folds,
+                                path,
+                                anchor,
+                                cursor,
+                                scroll_x,
+                                scroll_y,
+                                folds,
+                                entry.backup.clone(),
                             )
                         }
                     } else if let Some(name) = &file.untitled {
                         let text = file.text.as_deref().unwrap_or("");
                         let mut doc = TextDocument::from_text(None, text);
-                        if !text.is_empty() {
+                        if file.dirty || !text.is_empty() {
                             doc.dirty = true;
                         }
                         if let Some(num) = name
@@ -10166,6 +10458,7 @@ impl Workbench {
     /// Flush the session synchronously (tests, shutdown).
     pub fn save_session_now(&mut self) {
         self.session_dirty = false;
+        self.capture_hot_exit_backups(true);
         let root = self.workspace.root.clone();
         let state = self.build_session_state(root.as_deref());
         if let Some(json) = encode_session(&state) {
@@ -10716,6 +11009,7 @@ impl Render for Workbench {
         self.sync_navigation_location(navigation::NavReason::Normal);
         let hydration_done = self.first_paint_done && self.deferred_docs.is_empty();
         self.flush_session_if_dirty();
+        self.hot_exit_after_render(cx);
         if hydration_done {
             self.ensure_lsp_services(cx);
         }
@@ -10971,6 +11265,9 @@ impl Drop for Workbench {
         if let Some(mut scheduler) = self.autosave_scheduler.take() {
             scheduler.shutdown();
         }
+        if let Some(mut scheduler) = self.hot_exit_scheduler.take() {
+            scheduler.shutdown();
+        }
         if let Some(mut scheduler) = self.search_scheduler.take() {
             // Cancel any in-flight scan before joining the worker.
             self.search_token.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -10984,7 +11281,12 @@ impl Drop for Workbench {
         if let Some(mut scheduler) = self.ext_marketplace_scheduler.take() {
             scheduler.shutdown();
         }
-        if self.session_dirty {
+        let unsaved_backups = self.docs.iter().any(|open| {
+            open.doc.path.is_some()
+                && open.doc.dirty
+                && open.backup_version != Some(open.doc.version)
+        });
+        if self.session_dirty || unsaved_backups {
             self.save_session_now();
         }
         let deferred_debug_acks = self.debug.shutdown();
@@ -11020,6 +11322,8 @@ mod tests {
             path: Some(path.to_string()),
             untitled: None,
             text: None,
+            dirty: false,
+            backup: None,
             cursor_line: 0,
             cursor_col: 0,
             anchor_line: 0,

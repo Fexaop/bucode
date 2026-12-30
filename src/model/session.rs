@@ -1,5 +1,6 @@
-//! Session restore: open tabs, untitled buffer contents, cursors, selections
-//! and scroll offsets, stored per workspace under `<config>/User/sessions/`.
+//! Session restore: open tabs, untitled buffer contents, dirty-file backups,
+//! cursors, selections and scroll offsets, stored per workspace under
+//! `<config>/User/sessions/` (backups under `<config>/User/backups/`).
 
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,13 @@ pub struct SessionFile {
     /// Text of an untitled buffer, so unsaved work survives a restart.
     #[serde(default)]
     pub text: Option<String>,
+    /// Whether the buffer had unsaved changes when the session was saved.
+    #[serde(default)]
+    pub dirty: bool,
+    /// Backup file name under the workspace backup directory for a dirty
+    /// saved file. Untitled buffers keep their text inline above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
     #[serde(default)]
     pub cursor_line: usize,
     #[serde(default)]
@@ -150,16 +158,52 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Session file for a workspace root (or `no-workspace` when there is none).
-pub fn session_path(config: &Path, root: Option<&Path>) -> PathBuf {
-    let key = match root {
+fn workspace_key(root: Option<&Path>) -> String {
+    match root {
         Some(root) => format!("{:016x}", fnv1a(root.to_string_lossy().as_bytes())),
         None => "no-workspace".to_string(),
-    };
+    }
+}
+
+/// Session file for a workspace root (or `no-workspace` when there is none).
+pub fn session_path(config: &Path, root: Option<&Path>) -> PathBuf {
+    let key = workspace_key(root);
     config
         .join("User")
         .join("sessions")
         .join(format!("{key}.json"))
+}
+
+/// Directory holding hot-exit backup files for a workspace.
+pub fn session_backup_dir(config: &Path, root: Option<&Path>) -> PathBuf {
+    config
+        .join("User")
+        .join("backups")
+        .join(workspace_key(root))
+}
+
+/// Deterministic backup file name for a saved file path.
+pub fn session_backup_name(path: &Path) -> String {
+    format!("file-{:016x}.bak", fnv1a(path.to_string_lossy().as_bytes()))
+}
+
+/// Whether a session-supplied backup name is a single safe path segment.
+pub fn is_safe_backup_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Resolve a validated backup file name inside the workspace backup dir.
+pub fn session_backup_path(config: &Path, root: Option<&Path>, name: &str) -> Option<PathBuf> {
+    if !is_safe_backup_name(name) {
+        return None;
+    }
+    Some(session_backup_dir(config, root).join(name))
 }
 
 pub fn load_session(config: &Path, root: Option<&Path>) -> Option<SessionState> {
@@ -188,6 +232,8 @@ mod tests {
                 path: Some("src/main.rs".into()),
                 untitled: None,
                 text: None,
+                dirty: true,
+                backup: Some(session_backup_name(Path::new("src/main.rs"))),
                 cursor_line: 3,
                 cursor_col: 7,
                 anchor_line: 1,
@@ -239,6 +285,15 @@ mod tests {
         // Different roots get different files.
         assert_ne!(session_path(&dir, Some(&root)), session_path(&dir, Some(&dir)));
         assert_ne!(session_path(&dir, None), session_path(&dir, Some(&root)));
+        assert!(is_safe_backup_name("file-0123.bak"));
+        assert!(!is_safe_backup_name("../escape"));
+        assert!(!is_safe_backup_name("nested/file"));
+        assert!(!is_safe_backup_name(""));
+        assert!(session_backup_path(&dir, Some(&root), "../escape").is_none());
+        assert_eq!(
+            session_backup_path(&dir, Some(&root), "file-0123.bak").unwrap(),
+            session_backup_dir(&dir, Some(&root)).join("file-0123.bak")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
