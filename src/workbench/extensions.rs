@@ -8726,6 +8726,7 @@ impl Workbench {
     pub(super) fn open_webview_context_menu(
         &mut self,
         webview_id: &str,
+        data_context: Option<&serde_json::Map<String, Value>>,
         x: f32,
         y: f32,
         cx: &mut Context<Self>,
@@ -8744,7 +8745,27 @@ impl Workbench {
         ] {
             ctx.extra.insert(key.to_string(), value);
         }
-        self.open_ext_menu_at("webview/context", &ctx, Vec::new(), x, y, cx)
+        // `data-vscode-context` fields overlay the defaults, then webviewId is
+        // forced to the provided view type as VS Code's context overlay does.
+        if let Some(context) = data_context {
+            for (key, value) in context {
+                ctx.extra.insert(key.clone(), value.clone());
+            }
+        }
+        ctx.extra
+            .insert("webviewId".to_string(), serde_json::json!(webview_id));
+        // Command arguments mirror VS Code getActionsContext: the merged data
+        // context plus a forced `webview` view id.
+        let mut action_context = data_context.cloned().unwrap_or_default();
+        action_context.insert("webview".to_string(), serde_json::json!(webview_id));
+        self.open_ext_menu_at(
+            "webview/context",
+            &ctx,
+            vec![Value::Object(action_context)],
+            x,
+            y,
+            cx,
+        )
     }
 
     pub(super) fn open_remote_indicator_menu(

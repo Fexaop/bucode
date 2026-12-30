@@ -15545,6 +15545,10 @@ fn write_extension_surface_fixture(cfg: &Path) {
                     { "command": "ext.webviewContextMatch", "title": "Webview Context Match" },
                     { "command": "ext.webviewContextWrong", "title": "Webview Context Wrong" },
                     { "command": "ext.webviewContextWrongViewId", "title": "Webview Context Wrong View Id" },
+                    { "command": "ext.webviewDataMatch", "title": "Webview Data Match" },
+                    { "command": "ext.webviewDataOuterOnly", "title": "Webview Data Outer Only" },
+                    { "command": "ext.webviewDataWrong", "title": "Webview Data Wrong" },
+                    { "command": "ext.webviewDataSpoofed", "title": "Webview Data Spoofed" },
                     { "command": "ext.openWebview", "title": "Open Test Webview" },
                     { "command": "ext.remoteVisible", "title": "Remote Visible" },
                     { "command": "ext.remoteNoRepo", "title": "Remote No Repo" },
@@ -15577,9 +15581,13 @@ fn write_extension_surface_fixture(cfg: &Path) {
                         { "command": "ext.webviewTabSchemeWrong", "when": "activeWebviewPanelId == test.webview && resourceScheme == file", "group": "1_modification@3" }
                     ],
                     "webview/context": [
+                        { "command": "ext.webviewDataMatch", "when": "webview == test.webview && webviewId == test.webview && webviewItem =~ /gitlens:branch\\b(?=.*?\\+ahead\\b)/ && listMultiSelection && outerKey == outer && webviewInstance == inst-1", "group": "1_modification@0" },
                         { "command": "ext.webviewContextMatch", "when": "webview == test.webview && webviewId == test.webview", "group": "1_modification@1" },
                         { "command": "ext.webviewContextWrong", "when": "webview == other.webview", "group": "1_modification@2" },
-                        { "command": "ext.webviewContextWrongViewId", "when": "webviewId == other.webview", "group": "1_modification@3" }
+                        { "command": "ext.webviewContextWrongViewId", "when": "webviewId == other.webview", "group": "1_modification@3" },
+                        { "command": "ext.webviewDataOuterOnly", "when": "webviewItem == outer && outerKey == outer", "group": "1_modification@4" },
+                        { "command": "ext.webviewDataWrong", "when": "webviewItem == gitlens:branch+ahead+tracking && !listMultiSelection", "group": "1_modification@5" },
+                        { "command": "ext.webviewDataSpoofed", "when": "webviewId == other.webview", "group": "1_modification@6" }
                     ],
                     "statusBar/remoteIndicator": [
                         { "command": "ext.remoteVisible", "when": "!isWeb && workspaceFolderCount != 0 && !remoteName && !hideConnectCommands", "group": "1_remote@1" },
@@ -15660,14 +15668,40 @@ exports.activate = function (context) {
   register('ext.editorTitlePyMore', () => show('TITLE_PY_MORE'));
   register('ext.openWebview', () => {
     const panel = vscode.window.createWebviewPanel('test.webview', 'Test Webview', vscode.ViewColumn.One, {});
-    panel.webview.html = '<html><body><h1>Webview Context</h1><p>Panel</p></body></html>';
+    panel.webview.html = `<html><body data-vscode-context='{"webview":"test.webview","webviewInstance":"inst-1"}'>
+      <h1>Webview Context</h1><p>Panel</p>
+      <div data-vscode-context='{"outerKey":"outer","webviewItem":"outer"}'>
+        <button id="plain-btn">Plain</button>
+        <button id="ctx-btn" data-message="ctx" data-vscode-context='{"webviewItem":"gitlens:branch+ahead+tracking","webviewItemValue":{"type":"branch","ref":"main"},"listMultiSelection":true,"webviewId":"other.webview"}'>Ctx</button>
+      </div>
+    </body></html>`;
   });
   register('ext.webviewTabMatch', (...args) => show('WEBVIEW_TAB|argc=' + args.length));
   register('ext.webviewTabWrong', () => show('WEBVIEW_TAB_WRONG'));
   register('ext.webviewTabSchemeWrong', () => show('WEBVIEW_TAB_SCHEME_WRONG'));
-  register('ext.webviewContextMatch', (...args) => show('WEBVIEW_CTX|argc=' + args.length));
+  register('ext.webviewContextMatch', (...args) => {
+    const ctx = args[0] || {};
+    show('WEBVIEW_CTX|argc=' + args.length + '|webview=' + ctx.webview);
+  });
   register('ext.webviewContextWrong', () => show('WEBVIEW_CTX_WRONG'));
   register('ext.webviewContextWrongViewId', () => show('WEBVIEW_CTX_WRONG_VIEW'));
+  register('ext.webviewDataMatch', (...args) => {
+    const ctx = args[0] || {};
+    show('WEBVIEW_DATA|argc=' + args.length +
+      '|webview=' + ctx.webview +
+      '|item=' + ctx.webviewItem +
+      '|outer=' + ctx.outerKey +
+      '|multi=' + ctx.listMultiSelection +
+      '|value=' + (ctx.webviewItemValue && ctx.webviewItemValue.ref) +
+      '|instance=' + ctx.webviewInstance +
+      '|spoofWebviewId=' + ctx.webviewId);
+  });
+  register('ext.webviewDataOuterOnly', (...args) => {
+    const ctx = args[0] || {};
+    show('WEBVIEW_DATA_OUTER|argc=' + args.length + '|item=' + ctx.webviewItem + '|outer=' + ctx.outerKey + '|webview=' + ctx.webview);
+  });
+  register('ext.webviewDataWrong', () => show('WEBVIEW_DATA_WRONG'));
+  register('ext.webviewDataSpoofed', () => show('WEBVIEW_DATA_SPOOFED'));
   for (const id of [
     'ext.remoteVisible',
     'ext.remoteNoRepo',
@@ -15888,11 +15922,99 @@ fn extension_editor_title_webview_and_remote_indicator_menus() {
         cx.draw(w);
         let context_ran = pump_until(cx, w, &h, timeout, |wb| {
             wb.context_menu.is_none()
-                && wb.lsp_output.iter().any(|line| line.contains("WEBVIEW_CTX|argc=0"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("WEBVIEW_CTX|argc=1|webview=test.webview"))
         });
         assert!(
             context_ran,
-            "webview/context command did not run with empty args; output={:?}",
+            "webview/context command did not receive the actions context arg; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // A plain descendant inherits the nearest ancestor's data-vscode-context
+        // (outer div -> body), while the inner button's own context overrides
+        // inherited keys and webviewId is forced to the provided view type.
+        let plain_button_id = format!("webview-button-{panel_id}-0");
+        let plain_button = cx
+            .element_bounds(w, &plain_button_id)
+            .unwrap_or_else(|| panic!("plain webview button missing: {plain_button_id}"));
+        cx.simulate_button(
+            w,
+            plain_button.origin.x + 12.0,
+            plain_button.origin.y + 10.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.webviewDataOuterOnly")
+                .is_some(),
+            "ancestor data-vscode-context menu entry missing; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        for absent in [
+            "ext.webviewDataMatch",
+            "ext.webviewDataWrong",
+            "ext.webviewDataSpoofed",
+        ] {
+            assert!(
+                cx.element_bounds(w, &format!("context-menu-ext-{absent}"))
+                    .is_none(),
+                "ancestor context leaked {absent}"
+            );
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu").is_none(),
+            "context menu did not close after Escape"
+        );
+
+        let ctx_button_id = format!("webview-button-{panel_id}-1");
+        let ctx_button = cx
+            .element_bounds(w, &ctx_button_id)
+            .unwrap_or_else(|| panic!("context webview button missing: {ctx_button_id}"));
+        cx.simulate_button(
+            w,
+            ctx_button.origin.x + 12.0,
+            ctx_button.origin.y + 10.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.webviewDataMatch")
+                .is_some(),
+            "element data-vscode-context menu entry missing; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        for absent in [
+            "ext.webviewDataOuterOnly",
+            "ext.webviewDataWrong",
+            "ext.webviewDataSpoofed",
+        ] {
+            assert!(
+                cx.element_bounds(w, &format!("context-menu-ext-{absent}"))
+                    .is_none(),
+                "element context leaked {absent}"
+            );
+        }
+        let data_row = cx
+            .element_bounds(w, "context-menu-ext-ext.webviewDataMatch")
+            .unwrap();
+        cx.simulate_click(w, data_row.origin.x + 20.0, data_row.origin.y + 10.0);
+        cx.draw(w);
+        let data_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb.lsp_output.iter().any(|line| {
+                    line.contains(
+                        "WEBVIEW_DATA|argc=1|webview=test.webview|item=gitlens:branch+ahead+tracking|outer=outer|multi=true|value=main|instance=inst-1|spoofWebviewId=other.webview",
+                    )
+                })
+        });
+        assert!(
+            data_ran,
+            "webview data context command did not receive merged args; output={:?}",
             wb(&h, cx).lsp_output
         );
 

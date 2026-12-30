@@ -26,6 +26,9 @@ struct HtmlElement {
     tag: String,
     attrs: Vec<(String, String)>,
     children: Vec<HtmlNode>,
+    /// Effective `data-vscode-context` map for elements that declare a valid
+    /// attribute, already merged with ancestor contexts (inner wins).
+    context_menu: Option<Rc<serde_json::Map<String, Value>>>,
 }
 
 impl HtmlElement {
@@ -123,9 +126,26 @@ fn push_text(stack: &mut [HtmlElement], root: &mut HtmlElement, text: &str) {
 
 const MAX_WEBVIEW_DEPTH: usize = 64;
 const MAX_WEBVIEW_NODES: usize = 10_000;
+/// Bounds for `data-vscode-context` JSON attributes. Context is cold UI data
+/// parsed once with the cached HTML tree, never per frame.
+const MAX_WEBVIEW_CONTEXT_BYTES: usize = 16 * 1024;
+const MAX_WEBVIEW_CONTEXT_KEYS: usize = 64;
 /// Upper bound on HTML accepted from an extension and parsed/rendered.
 pub(super) const MAX_WEBVIEW_HTML_BYTES: usize = 1024 * 1024;
 const HTML_TRUNCATION_NOTICE: &str = "<p><em>Webview HTML truncated.</em></p>";
+
+fn parse_webview_context_attr(raw: &str) -> Option<serde_json::Map<String, Value>> {
+    if raw.len() > MAX_WEBVIEW_CONTEXT_BYTES {
+        return None;
+    }
+    let Value::Object(map) = serde_json::from_str::<Value>(raw).ok()? else {
+        return None;
+    };
+    if map.len() > MAX_WEBVIEW_CONTEXT_KEYS {
+        return None;
+    }
+    Some(map)
+}
 
 /// Truncate extension-provided HTML on a UTF-8 boundary before storing it.
 pub(super) fn bound_webview_html(html: String) -> String {
@@ -371,6 +391,7 @@ fn parse_html(html: &str) -> HtmlElement {
         tag: "body".to_string(),
         attrs: Vec::new(),
         children: Vec::new(),
+        context_menu: None,
     };
     let bounded = bound_html_for_parse(html);
     let sanitized = sanitize_html_for_tl(&bounded);
@@ -391,11 +412,13 @@ fn parse_html(html: &str) -> HtmlElement {
         .map(|handle| Task::Node(*handle, 1))
         .collect();
     let mut open: Vec<HtmlElement> = Vec::new();
+    let mut context_stack: Vec<Option<Rc<serde_json::Map<String, Value>>>> = Vec::new();
     let mut node_count = 0usize;
 
     while let Some(task) = tasks.pop() {
         match task {
             Task::Close => {
+                context_stack.pop();
                 let Some(el) = open.pop() else {
                     continue;
                 };
@@ -426,7 +449,7 @@ fn parse_html(html: &str) -> HtmlElement {
                         }
                         node_count += 1;
                         if depth <= MAX_WEBVIEW_DEPTH + 1 {
-                            let attrs = tag
+                            let mut attrs: Vec<(String, String)> = tag
                                 .attributes()
                                 .iter()
                                 .map(|(key, value)| {
@@ -436,12 +459,33 @@ fn parse_html(html: &str) -> HtmlElement {
                                     (key.to_ascii_lowercase(), value)
                                 })
                                 .collect();
+                            let own_context = attrs
+                                .iter()
+                                .find(|(key, _)| key == "data-vscode-context")
+                                .and_then(|(_, value)| parse_webview_context_attr(value));
+                            // Keep attributes only for the renderer; context is
+                            // merged now so descendants do not inherit it twice.
+                            attrs.retain(|(key, _)| key != "data-vscode-context");
+                            let inherited = context_stack.last().cloned().unwrap_or(None);
+                            let context_menu = own_context.map(|own| {
+                                let mut merged = inherited
+                                    .as_deref()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                for (key, value) in own {
+                                    merged.insert(key, value);
+                                }
+                                Rc::new(merged)
+                            });
+                            let effective = context_menu.clone().or(inherited);
                             let el = HtmlElement {
                                 tag: name,
                                 attrs,
                                 children: Vec::new(),
+                                context_menu,
                             };
                             open.push(el);
+                            context_stack.push(effective);
                             tasks.push(Task::Close);
                             let tag_children = tag.children();
                             let children = tag_children.top();
@@ -465,6 +509,7 @@ fn parse_html(html: &str) -> HtmlElement {
         }
     }
     while let Some(el) = open.pop() {
+        context_stack.pop();
         if let Some(parent) = open.last_mut() {
             parent.children.push(HtmlNode::Element(el));
         } else {
@@ -722,15 +767,39 @@ impl WebviewTarget {
 
 impl Workbench {
     fn render_webview_children(
-        target: &WebviewTarget,
+        target: &Rc<WebviewTarget>,
+        webview_id: &Rc<str>,
         children: &[HtmlNode],
         cx: &mut Context<Self>,
         button_counter: &mut usize,
     ) -> Vec<AnyElement> {
         children
             .iter()
-            .map(|node| Self::render_webview_node(target, node, cx, button_counter))
+            .map(|node| Self::render_webview_node(target, webview_id, node, cx, button_counter))
             .collect()
+    }
+
+    fn attach_webview_context_menu(
+        element: Div,
+        context_menu: Option<&Rc<serde_json::Map<String, Value>>>,
+        webview_id: &Rc<str>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(context) = context_menu else {
+            return element;
+        };
+        let context = Rc::clone(context);
+        let webview_id = Rc::clone(webview_id);
+        element.on_context_menu(cx.listener(move |this, e: &ContextMenuEvent, _, cx| {
+            cx.stop_propagation();
+            let _ = this.open_webview_context_menu(
+                &webview_id,
+                Some(context.as_ref()),
+                e.position.x.0,
+                e.position.y.0,
+                cx,
+            );
+        }))
     }
 
     fn send_webview_target_message(
@@ -746,7 +815,8 @@ impl Workbench {
     }
 
     fn render_webview_node(
-        target: &WebviewTarget,
+        target: &Rc<WebviewTarget>,
+        webview_id: &Rc<str>,
         node: &HtmlNode,
         cx: &mut Context<Self>,
         button_counter: &mut usize,
@@ -763,17 +833,37 @@ impl Workbench {
             HtmlNode::Element(el) => {
                 let tag = el.tag.as_str();
                 if tag == "br" {
-                    return div().class("webview-br").into_any_element();
+                    let element = div().class("webview-br");
+                    return Self::attach_webview_context_menu(
+                        element,
+                        el.context_menu.as_ref(),
+                        webview_id,
+                        cx,
+                    )
+                    .into_any_element();
                 }
                 if tag == "hr" {
-                    return div().class("webview-hr").into_any_element();
+                    let element = div().class("webview-hr");
+                    return Self::attach_webview_context_menu(
+                        element,
+                        el.context_menu.as_ref(),
+                        webview_id,
+                        cx,
+                    )
+                    .into_any_element();
                 }
                 if tag == "img" {
                     let alt = el.attr("alt").unwrap_or("image");
-                    return span()
+                    let element = span()
                         .class("webview-img-placeholder")
-                        .child(format!("[image: {alt}]"))
-                        .into_any_element();
+                        .child(format!("[image: {alt}]"));
+                    return Self::attach_webview_context_menu(
+                        element,
+                        el.context_menu.as_ref(),
+                        webview_id,
+                        cx,
+                    )
+                    .into_any_element();
                 }
                 if tag == "input" || tag == "textarea" {
                     let placeholder = el
@@ -789,10 +879,14 @@ impl Workbench {
                     } else {
                         placeholder.to_string()
                     };
-                    return div()
-                        .class("webview-input")
-                        .child(label)
-                        .into_any_element();
+                    let element = div().class("webview-input").child(label);
+                    return Self::attach_webview_context_menu(
+                        element,
+                        el.context_menu.as_ref(),
+                        webview_id,
+                        cx,
+                    )
+                    .into_any_element();
                 }
                 if tag == "button" {
                     let index = *button_counter;
@@ -809,9 +903,14 @@ impl Workbench {
                         "data": data_message,
                         "text": text,
                     });
-                    let children =
-                        Self::render_webview_children(target, &el.children, cx, button_counter);
-                    let target_for_click = target.clone();
+                    let children = Self::render_webview_children(
+                        target,
+                        webview_id,
+                        &el.children,
+                        cx,
+                        button_counter,
+                    );
+                    let target_for_click = Rc::clone(target);
                     let button_id = target.button_id(index);
                     let mut button = div()
                         .id(button_id)
@@ -826,11 +925,22 @@ impl Workbench {
                     if let Some(attr_id) = el.attr("id") {
                         button = button.title(attr_id.to_string());
                     }
+                    let button = Self::attach_webview_context_menu(
+                        button,
+                        el.context_menu.as_ref(),
+                        webview_id,
+                        cx,
+                    );
                     return button.children(children).into_any_element();
                 }
 
-                let children =
-                    Self::render_webview_children(target, &el.children, cx, button_counter);
+                let children = Self::render_webview_children(
+                    target,
+                    webview_id,
+                    &el.children,
+                    cx,
+                    button_counter,
+                );
                 let class = webview_class_for_tag(tag);
                 if tag == "li" {
                     let mut item =
@@ -841,6 +951,12 @@ impl Workbench {
                     if let Some(href) = el.attr("href") {
                         item = item.title(href.to_string());
                     }
+                    let item = Self::attach_webview_context_menu(
+                        item,
+                        el.context_menu.as_ref(),
+                        webview_id,
+                        cx,
+                    );
                     return item.into_any_element();
                 }
                 if matches!(
@@ -854,6 +970,12 @@ impl Workbench {
                     if let Some(href) = el.attr("href") {
                         span_el = span_el.title(href.to_string());
                     }
+                    let span_el = Self::attach_webview_context_menu(
+                        span_el,
+                        el.context_menu.as_ref(),
+                        webview_id,
+                        cx,
+                    );
                     return span_el.into_any_element();
                 }
                 let mut block = div().class(class);
@@ -873,6 +995,12 @@ impl Workbench {
                 for child in children {
                     block = block.child(child);
                 }
+                let block = Self::attach_webview_context_menu(
+                    block,
+                    el.context_menu.as_ref(),
+                    webview_id,
+                    cx,
+                );
                 block.into_any_element()
             }
         }
@@ -887,19 +1015,22 @@ impl Workbench {
         empty_text: &str,
         cx: &mut Context<Self>,
     ) -> Div {
-        let menu_webview_id = webview_id.to_string();
+        let menu_webview_id: Rc<str> = Rc::from(webview_id);
+        let surface_webview_id = Rc::clone(&menu_webview_id);
         let mut surface = div()
             .id(target.container_id())
             .class(target.container_class())
             .on_context_menu(cx.listener(move |this, e: &ContextMenuEvent, _, cx| {
                 cx.stop_propagation();
                 let _ = this.open_webview_context_menu(
-                    &menu_webview_id,
+                    &surface_webview_id,
+                    None,
                     e.position.x.0,
                     e.position.y.0,
                     cx,
                 );
             }));
+        let target = Rc::new(target.clone());
         let mut content = div()
             .id(target.content_id())
             .class("webview-content");
@@ -912,8 +1043,13 @@ impl Workbench {
         } else {
             let root = parse_html_cached(html);
             let mut counter = 0usize;
-            let children =
-                Self::render_webview_children(target, &root.children, cx, &mut counter);
+            let children = Self::render_webview_children(
+                &target,
+                &menu_webview_id,
+                &root.children,
+                cx,
+                &mut counter,
+            );
             let mut body = div().class("webview-body");
             for child in children {
                 body = body.child(child);
@@ -1158,6 +1294,114 @@ mod tests {
         let root = parse_html(&format!("<div>{huge}</div>"));
         let text = node_text(&HtmlNode::Element(root));
         assert!(text.len() <= MAX_WEBVIEW_HTML_BYTES);
+    }
+
+    fn collect_elements<'a>(el: &'a HtmlElement, out: &mut Vec<&'a HtmlElement>) {
+        for child in &el.children {
+            if let HtmlNode::Element(child) = child {
+                out.push(child);
+                collect_elements(child, out);
+            }
+        }
+    }
+
+    #[test]
+    fn data_vscode_context_parses_merges_and_bounds() {
+        let root = parse_html(
+            r#"<div id="outer" data-vscode-context='{"outerKey":"outer","webviewItem":"outer"}'><span><button id="inner" data-vscode-context='{"webviewItem":"gitlens:branch+ahead","listMultiSelection":true}'>x</button></span></div><div id="bad" data-vscode-context='not json'>bad</div><div id="array" data-vscode-context='[1,2]'>arr</div>"#,
+        );
+        let mut elements = Vec::new();
+        collect_elements(&root, &mut elements);
+        let by_id = |id: &str| {
+            elements
+                .iter()
+                .copied()
+                .find(|el| el.attr("id") == Some(id))
+                .unwrap_or_else(|| panic!("missing element {id}"))
+        };
+        let outer = by_id("outer").context_menu.as_ref().expect("outer context");
+        assert_eq!(outer.get("outerKey"), Some(&json!("outer")));
+        assert_eq!(outer.get("webviewItem"), Some(&json!("outer")));
+        let inner = by_id("inner").context_menu.as_ref().expect("inner context");
+        assert_eq!(inner.get("outerKey"), Some(&json!("outer")));
+        assert_eq!(inner.get("webviewItem"), Some(&json!("gitlens:branch+ahead")));
+        assert_eq!(inner.get("listMultiSelection"), Some(&json!(true)));
+        assert!(by_id("bad").context_menu.is_none());
+        assert!(by_id("array").context_menu.is_none());
+
+        let too_many_keys = (0..=MAX_WEBVIEW_CONTEXT_KEYS)
+            .map(|idx| format!("\"k{idx}\":true"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let html = format!(
+            r#"<div id="many" data-vscode-context='{{{too_many_keys}}}'>many</div>"#
+        );
+        let root = parse_html(&html);
+        let mut elements = Vec::new();
+        collect_elements(&root, &mut elements);
+        assert!(elements
+            .iter()
+            .find(|el| el.attr("id") == Some("many"))
+            .expect("many element")
+            .context_menu
+            .is_none());
+
+        let huge_value = "x".repeat(MAX_WEBVIEW_CONTEXT_BYTES + 1);
+        let html = format!(
+            r#"<div id="huge" data-vscode-context='{{"a":"{huge_value}"}}'>huge</div>"#
+        );
+        let root = parse_html(&html);
+        let mut elements = Vec::new();
+        collect_elements(&root, &mut elements);
+        assert!(elements
+            .iter()
+            .find(|el| el.attr("id") == Some("huge"))
+            .expect("huge element")
+            .context_menu
+            .is_none());
+    }
+
+    #[test]
+    fn data_vscode_context_on_body_inherits_into_children() {
+        let root = parse_html(
+            r#"<html><body data-vscode-context='{"webview":"test.view","count":1}'><div data-vscode-context='{"inner":true}'><section><button id="btn">Go</button></section></div></body></html>"#,
+        );
+        let mut elements = Vec::new();
+        collect_elements(&root, &mut elements);
+        let body = elements
+            .iter()
+            .copied()
+            .find(|el| el.tag == "body")
+            .expect("body element");
+        let body_ctx = body.context_menu.as_ref().expect("body context");
+        assert_eq!(body_ctx.get("webview"), Some(&json!("test.view")));
+        assert_eq!(body_ctx.get("count"), Some(&json!(1)));
+        let context_div = elements
+            .iter()
+            .copied()
+            .find(|el| el.tag == "div")
+            .expect("context div");
+        let div_ctx = context_div
+            .context_menu
+            .as_ref()
+            .expect("div context");
+        assert_eq!(div_ctx.get("webview"), Some(&json!("test.view")));
+        assert_eq!(div_ctx.get("count"), Some(&json!(1)));
+        assert_eq!(div_ctx.get("inner"), Some(&json!(true)));
+        let section = elements
+            .iter()
+            .copied()
+            .find(|el| el.tag == "section")
+            .expect("section");
+        // Elements without their own attribute do not attach a handler; the
+        // right-click bubbles to the context-bearing ancestor.
+        assert!(section.context_menu.is_none());
+        let btn = elements
+            .iter()
+            .copied()
+            .find(|el| el.attr("id") == Some("btn"))
+            .expect("button");
+        assert!(btn.context_menu.is_none());
     }
 
     #[test]
