@@ -39,7 +39,7 @@ use std::rc::Rc;
 
 use blenderui::prelude::*;
 
-pub use diff::{DiffEditorState, MergeEditorState};
+pub use diff::{DiffEditorState, GitDiffContext, GitDiffMode, MergeEditorState};
 pub use keybindings::KeybindingRecording;
 pub use notifications::{
     EXTENSION_NOTIFICATION_SOURCE, NotificationCenter, NotificationFilter, NotificationRecord,
