@@ -616,6 +616,10 @@ const BASE_DARK: &[(&str, &str)] = &[
     ("find-current", "rgba(81, 92, 106, 0.85)"),
     ("find-current-border", "#c8c8c8"),
     ("bracket-match", "#888888"),
+    ("indent-guide", "rgba(255, 255, 255, 0.09)"),
+    ("indent-guide-active", "rgba(255, 255, 255, 0.36)"),
+    ("ruler", "rgba(255, 255, 255, 0.12)"),
+    ("whitespace", "#3b3b3b"),
     ("scrollbar", "rgba(121, 121, 121, 0.4)"),
     ("scrollbar-hover", "rgba(160, 160, 160, 0.6)"),
     ("shadow", "rgba(0, 0, 0, 0.5)"),
@@ -687,6 +691,10 @@ const BASE_LIGHT: &[(&str, &str)] = &[
     ("find-current", "rgba(255, 150, 50, 0.5)"),
     ("find-current-border", "#f38518"),
     ("bracket-match", "#8a8a8a"),
+    ("indent-guide", "rgba(0, 0, 0, 0.09)"),
+    ("indent-guide-active", "rgba(0, 0, 0, 0.36)"),
+    ("ruler", "rgba(0, 0, 0, 0.12)"),
+    ("whitespace", "#b3b3b3"),
     ("scrollbar", "rgba(100, 100, 100, 0.4)"),
     ("scrollbar-hover", "rgba(100, 100, 100, 0.7)"),
     ("shadow", "rgba(0, 0, 0, 0.2)"),
@@ -752,6 +760,10 @@ const BASE_HC: &[(&str, &str)] = &[
     ("match-active", "#ffffff"),
     ("find-current-border", "#f38518"),
     ("bracket-match", "#ffffff"),
+    ("indent-guide", "rgba(212, 212, 212, 0.3)"),
+    ("indent-guide-active", "rgba(255, 255, 255, 0.8)"),
+    ("ruler", "rgba(212, 212, 212, 0.4)"),
+    ("whitespace", "#9d9d9d"),
     ("error", "#f48771"),
     ("warning", "#cca700"),
     ("info", "#3794ff"),
@@ -1248,6 +1260,12 @@ fn vscode_color_var(key: &str) -> Option<&'static str> {
         "editor.findMatchBackground" | "editor.findMatchHighlightBackground" => "find-match",
         "editor.findMatchBorder" | "editor.findMatchHighlightBorder" => "find-current-border",
         "editorBracketMatch.border" => "bracket-match",
+        "editorIndentGuide.background" | "editorIndentGuide.background1" => "indent-guide",
+        "editorIndentGuide.activeBackground" | "editorIndentGuide.activeBackground1" => {
+            "indent-guide-active"
+        }
+        "editorRuler.foreground" => "ruler",
+        "editorWhitespace.foreground" => "whitespace",
         "focusBorder"
         | "sideBar.border"
         | "panel.border"

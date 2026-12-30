@@ -27429,3 +27429,114 @@ exports.deactivate = function () {};
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn indent_guides_canvas_renders_and_respects_setting() {
+    let dir = temp_dir("indent-guides");
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "fn main() {\n    let x = 1;\n}\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        assert!(cx.element_bounds(w, "editor-guides").is_some());
+        h.update(cx, |wb, _, cx| {
+            wb.settings.indent_guides = false;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-guides").is_none());
+        h.update(cx, |wb, _, cx| {
+            wb.settings.indent_guides = true;
+            wb.settings.highlight_active_indent = false;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-guides").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rulers_canvas_renders_and_whitespace_modes_draw() {
+    let dir = temp_dir("rulers-ws");
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "fn main() {  \n    let x = 1;  \n}\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        assert!(cx.element_bounds(w, "editor-rulers").is_none());
+        h.update(cx, |wb, _, cx| {
+            wb.settings.rulers = vec![20];
+            wb.settings.render_whitespace =
+                bucode::model::settings::RenderWhitespace::All;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-rulers").is_some());
+
+        for mode in [
+            bucode::model::settings::RenderWhitespace::Boundary,
+            bucode::model::settings::RenderWhitespace::Selection,
+            bucode::model::settings::RenderWhitespace::Trailing,
+            bucode::model::settings::RenderWhitespace::None,
+        ] {
+            h.update(cx, |wb, _, cx| {
+                wb.settings.render_whitespace = mode;
+                cx.notify();
+            });
+            cx.draw(w);
+        }
+
+        h.update(cx, |wb, _, cx| {
+            wb.settings.rulers.clear();
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-rulers").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn minimap_click_centers_and_drag_scrolls() {
+    let dir = temp_dir("minimap-drag");
+    let file = dir.join("big.txt");
+    let mut body = String::new();
+    for i in 0..400 {
+        body.push_str(&format!("line {i}\n"));
+    }
+    std::fs::write(&file, &body).unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        let mb = cx.element_bounds(w, "minimap").expect("minimap bounds");
+        h.update(cx, |wb, _, cx| {
+            wb.settings.minimap = true;
+            cx.notify();
+        });
+        cx.draw(w);
+        let mid_y = mb.origin.y + mb.size.height * 0.5;
+        cx.simulate_click(w, mb.origin.x + 20.0, mid_y);
+        let scroll_click = wb(&h, cx).docs[0].scroll_y;
+        assert!(scroll_click > 0.0, "click should scroll down: {scroll_click}");
+        // Clicking the middle should place the middle line near the center.
+        let vp_h = wb(&h, cx).geom.vp_h;
+        let expected = 200.0 * LINE_H - (vp_h - LINE_H) * 0.5;
+        assert!(
+            (scroll_click - expected).abs() < LINE_H * 2.0,
+            "clicked scroll {scroll_click} not near centered {expected}"
+        );
+        let before_drag = scroll_click;
+        cx.simulate_drag(
+            w,
+            (mb.origin.x + 20.0, mid_y),
+            (mb.origin.x + 20.0, mb.origin.y + mb.size.height * 0.75),
+        );
+        let scroll_drag = wb(&h, cx).docs[0].scroll_y;
+        assert!(
+            scroll_drag > before_drag,
+            "drag should scroll further: {before_drag} -> {scroll_drag}"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

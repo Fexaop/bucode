@@ -14,6 +14,73 @@ use crate::model::workspace::IncrementalNaming;
 
 const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_AUTO_SAVE_DELAY_MS: u64 = 3_600_000;
+/// Upper bound on configured ruler columns accepted from settings; extra
+/// entries are ignored so a pathological ruler list cannot slow rendering.
+pub const MAX_RULERS: usize = 64;
+
+/// `editor.renderWhitespace`: which whitespace characters are drawn with
+/// visible glyphs in the editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RenderWhitespace {
+    #[default]
+    None,
+    Boundary,
+    Selection,
+    Trailing,
+    All,
+}
+
+impl RenderWhitespace {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "boundary" => Some(Self::Boundary),
+            "selection" => Some(Self::Selection),
+            "trailing" => Some(Self::Trailing),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+/// Parse `editor.rulers`: a list of 1-based column numbers or `{ "column": N }`
+/// objects (VS Code also allows an optional `color`, which is ignored here).
+/// Invalid entries are reported and dropped; the result is deduplicated,
+/// sorted, and capped at [`MAX_RULERS`].
+fn parse_rulers(v: &Value, key: &str, warnings: &mut Vec<String>) -> Vec<u32> {
+    let Some(items) = v.as_array() else {
+        warnings.push(format!(
+            "{key}: expected an array of column numbers or {{ column }} objects"
+        ));
+        return Vec::new();
+    };
+    let mut cols = Vec::with_capacity(items.len().min(MAX_RULERS));
+    for item in items {
+        let col = match item {
+            Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
+            Value::Object(map) => map
+                .get("column")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok()),
+            _ => None,
+        };
+        match col {
+            Some(c) if c >= 1 => cols.push(c),
+            _ => warnings.push(format!(
+                "{key}: expected 1-based column numbers or {{ \"column\": N }} objects"
+            )),
+        }
+    }
+    cols.sort_unstable();
+    cols.dedup();
+    if cols.len() > MAX_RULERS {
+        warnings.push(format!(
+            "{key}: more than {MAX_RULERS} rulers configured; extra entries ignored"
+        ));
+        cols.truncate(MAX_RULERS);
+    }
+    cols
+}
 
 /// Read a settings file without following unbounded input: reject non-regular
 /// files and cap the size so a huge workspace settings file cannot exhaust
@@ -185,6 +252,20 @@ pub struct Settings {
     pub word_wrap: bool,
     /// `editor.minimap.enabled`: draw the minimap column.
     pub minimap: bool,
+    /// `editor.guides.indentation`: draw vertical indentation guides.
+    pub indent_guides: bool,
+    /// `editor.guides.highlightActiveIndentation`: highlight the active
+    /// indentation guide (VS Code also accepts `"always"`/`"lag"`).
+    pub highlight_active_indent: bool,
+    /// `editor.rulers`: 1-based vertical ruler columns.
+    pub rulers: Vec<u32>,
+    /// `editor.renderWhitespace`: whitespace glyph rendering mode.
+    pub render_whitespace: RenderWhitespace,
+    /// `editor.scrollBeyondLastLine`: allow scrolling past the last line.
+    pub scroll_beyond_last_line: bool,
+    /// `editor.cursorSurroundingLines`: minimum lines kept visible above and
+    /// below the cursor.
+    pub cursor_surrounding_lines: u32,
     /// `editor.lineNumbers`: show the gutter.
     pub line_numbers: bool,
     /// `breadcrumbs.enabled`: show the breadcrumb row.
@@ -249,6 +330,12 @@ impl Default for Settings {
             icon_theme: "Bucode Classic".to_string(),
             word_wrap: false,
             minimap: true,
+            indent_guides: true,
+            highlight_active_indent: true,
+            rulers: Vec::new(),
+            render_whitespace: RenderWhitespace::None,
+            scroll_beyond_last_line: true,
+            cursor_surrounding_lines: 0,
             line_numbers: true,
             breadcrumbs: true,
             status_bar_visible: true,
@@ -512,6 +599,32 @@ impl Settings {
         bucket.get(canonical_setting_key(key)?)
     }
 
+    /// Resolve `editor.rulers` for a language override. Returns `None` when
+    /// the language does not define a valid ruler list.
+    pub fn language_rulers(&self, language_id: &str) -> Option<Vec<u32>> {
+        let value = self.language_value(language_id, "editor.rulers")?;
+        if !value.is_array() {
+            return None;
+        }
+        let mut warnings = Vec::new();
+        Some(parse_rulers(value, "editor.rulers", &mut warnings))
+    }
+
+    /// Resolve `editor.renderWhitespace` for a language override.
+    pub fn language_render_whitespace(&self, language_id: &str) -> Option<RenderWhitespace> {
+        self.language_value(language_id, "editor.renderWhitespace")?
+            .as_str()
+            .and_then(RenderWhitespace::parse)
+    }
+
+    /// Resolve a non-negative integer override for a language.
+    pub fn language_u32(&self, language_id: &str, key: &str) -> Option<u32> {
+        let value = self.language_value(language_id, key)?;
+        value
+            .as_u64()
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX).min(1000))
+    }
+
     /// Resolve a boolean-like setting override for a language, returning
     /// `None` when the language does not override it. Accepts booleans and
     /// `on`/`off`-style strings (used by `editor.wordWrap`, line numbers).
@@ -574,6 +687,53 @@ impl Settings {
         if let Some(val) = Self::lookup(v, &["editor.minimap.enabled", "minimap"]) {
             if let Some(b) = val.as_bool() {
                 self.minimap = b;
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.guides.indentation"]) {
+            if let Some(b) = val.as_bool() {
+                self.indent_guides = b;
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.guides.highlightActiveIndentation"]) {
+            match val {
+                Value::Bool(b) => self.highlight_active_indent = *b,
+                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "always" | "true" | "lag" => self.highlight_active_indent = true,
+                    "false" | "never" => self.highlight_active_indent = false,
+                    _ => warnings.push(
+                        "editor.guides.highlightActiveIndentation: expected bool, \"always\", \"lag\", or \"false\"".into(),
+                    ),
+                },
+                _ => warnings.push(
+                    "editor.guides.highlightActiveIndentation: expected bool or string".into(),
+                ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.rulers"]) {
+            self.rulers = parse_rulers(val, "editor.rulers", warnings);
+        }
+        if let Some(val) = Self::lookup(v, &["editor.renderWhitespace"]) {
+            match val.as_str().and_then(RenderWhitespace::parse) {
+                Some(mode) => self.render_whitespace = mode,
+                None => warnings.push(
+                    "editor.renderWhitespace: expected \"none\", \"boundary\", \"selection\", \"trailing\", or \"all\""
+                        .into(),
+                ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.scrollBeyondLastLine"]) {
+            if let Some(b) = val.as_bool() {
+                self.scroll_beyond_last_line = b;
+            } else {
+                warnings.push("editor.scrollBeyondLastLine: expected a bool".into());
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.cursorSurroundingLines"]) {
+            match val.as_u64() {
+                Some(n) => self.cursor_surrounding_lines = u32::try_from(n).unwrap_or(u32::MAX).min(1000),
+                None => warnings.push(
+                    "editor.cursorSurroundingLines: expected a non-negative number".into(),
+                ),
             }
         }
         if let Some(val) = Self::lookup(v, &["editor.lineNumbers", "lineNumbers", "line_numbers"]) {
@@ -785,6 +945,24 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
         &["editor.wordWrap", "wordWrap", "word_wrap"],
     ),
     ("editor.minimap.enabled", &["editor.minimap.enabled", "minimap"]),
+    (
+        "editor.guides.indentation",
+        &["editor.guides.indentation"],
+    ),
+    (
+        "editor.guides.highlightActiveIndentation",
+        &["editor.guides.highlightActiveIndentation"],
+    ),
+    ("editor.rulers", &["editor.rulers"]),
+    ("editor.renderWhitespace", &["editor.renderWhitespace"]),
+    (
+        "editor.scrollBeyondLastLine",
+        &["editor.scrollBeyondLastLine"],
+    ),
+    (
+        "editor.cursorSurroundingLines",
+        &["editor.cursorSurroundingLines"],
+    ),
     (
         "editor.lineNumbers",
         &["editor.lineNumbers", "lineNumbers", "line_numbers"],
@@ -2033,6 +2211,171 @@ mod tests {
                 .any(|w| w.contains("explorer.incrementalNaming")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn indent_guide_settings_parse_bool_and_vscode_string_modes() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.guides.indentation": false,
+                "editor.guides.highlightActiveIndentation": "lag",
+                "[rust]": { "editor.guides.indentation": true },
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!s.indent_guides);
+        assert!(s.highlight_active_indent);
+        assert_eq!(s.language_bool("rust", "editor.guides.indentation"), Some(true));
+
+        for (raw, expected) in [
+            (serde_json::json!("always"), true),
+            (serde_json::json!("true"), true),
+            (serde_json::json!("false"), false),
+            (serde_json::json!("never"), false),
+            (serde_json::json!(false), false),
+            (serde_json::json!(true), true),
+        ] {
+            let mut warnings = Vec::new();
+            let s = Settings::from_value(
+                &serde_json::json!({ "editor.guides.highlightActiveIndentation": raw }),
+                &mut warnings,
+            );
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(s.highlight_active_indent, expected);
+        }
+
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({ "editor.guides.highlightActiveIndentation": "sometimes" }),
+            &mut warnings,
+        );
+        assert!(s.highlight_active_indent);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("highlightActiveIndentation")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn rulers_and_render_whitespace_parse_vscode_forms() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.rulers": [80, 120, { "column": 60 }, { "column": 80, "color": "#ff0000" }],
+                "editor.renderWhitespace": "boundary",
+                "[rust]": {
+                    "editor.rulers": [{ "column": 40 }],
+                    "editor.renderWhitespace": "trailing"
+                }
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(s.rulers, vec![60, 80, 120]);
+        assert_eq!(s.render_whitespace, RenderWhitespace::Boundary);
+        assert_eq!(s.language_rulers("rust"), Some(vec![40]));
+        assert_eq!(s.language_rulers("RUST"), Some(vec![40]));
+        assert_eq!(
+            s.language_render_whitespace("rust"),
+            Some(RenderWhitespace::Trailing)
+        );
+        assert_eq!(s.language_rulers("python"), None);
+        assert_eq!(s.language_render_whitespace("python"), None);
+
+        for (raw, mode) in [
+            ("none", RenderWhitespace::None),
+            ("boundary", RenderWhitespace::Boundary),
+            ("selection", RenderWhitespace::Selection),
+            ("trailing", RenderWhitespace::Trailing),
+            ("all", RenderWhitespace::All),
+            (" ALL ", RenderWhitespace::All),
+        ] {
+            let mut warnings = Vec::new();
+            let s = Settings::from_value(
+                &serde_json::json!({ "editor.renderWhitespace": raw }),
+                &mut warnings,
+            );
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(s.render_whitespace, mode);
+        }
+
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.rulers": [0, -4, "80", { "foo": 1 }, 10],
+                "editor.renderWhitespace": "sometimes"
+            }),
+            &mut warnings,
+        );
+        assert_eq!(s.rulers, vec![10]);
+        assert_eq!(s.render_whitespace, RenderWhitespace::None);
+        assert!(
+            warnings.iter().any(|w| w.contains("editor.rulers")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("editor.renderWhitespace")),
+            "{warnings:?}"
+        );
+
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({ "editor.rulers": 80 }),
+            &mut warnings,
+        );
+        assert!(s.rulers.is_empty());
+        assert!(warnings.iter().any(|w| w.contains("editor.rulers")));
+
+        let many: Vec<u32> = (1..=(MAX_RULERS as u32 + 5)).collect();
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({ "editor.rulers": many }),
+            &mut warnings,
+        );
+        assert_eq!(s.rulers.len(), MAX_RULERS);
+        assert!(
+            warnings.iter().any(|w| w.contains(MAX_RULERS.to_string().as_str())),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_settings_parse_with_language_overrides() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.scrollBeyondLastLine": false,
+                "editor.cursorSurroundingLines": 3,
+                "[rust]": {
+                    "editor.scrollBeyondLastLine": true,
+                    "editor.cursorSurroundingLines": 5
+                }
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!s.scroll_beyond_last_line);
+        assert_eq!(s.cursor_surrounding_lines, 3);
+        assert_eq!(s.language_bool("rust", "editor.scrollBeyondLastLine"), Some(true));
+        assert_eq!(s.language_u32("rust", "editor.cursorSurroundingLines"), Some(5));
+        assert_eq!(s.language_u32("python", "editor.cursorSurroundingLines"), None);
+
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.scrollBeyondLastLine": "sometimes",
+                "editor.cursorSurroundingLines": -2
+            }),
+            &mut warnings,
+        );
+        assert!(s.scroll_beyond_last_line);
+        assert_eq!(s.cursor_surrounding_lines, 0);
+        assert!(warnings.iter().any(|w| w.contains("editor.scrollBeyondLastLine")));
+        assert!(warnings.iter().any(|w| w.contains("editor.cursorSurroundingLines")));
     }
 
     #[test]

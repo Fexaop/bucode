@@ -14,7 +14,7 @@ use crate::model::document::{
     byte_of_col, char_col_from_utf16, display_col, expand_tabs_with_width,
 };
 use crate::model::keymap::{Chord, Lookup, normalize_key};
-use crate::model::settings::Theme;
+use crate::model::settings::{RenderWhitespace, Theme};
 use crate::model::syntax::{Language, Token, TokenKind};
 use crate::model::theme::ColorTheme;
 
@@ -48,6 +48,267 @@ struct RowView {
     folded: bool,
     line_len: usize,
     text: Rc<String>,
+}
+
+/// Maximum display columns scanned for leading indentation per visible row.
+/// Long whitespace-only runs beyond this cannot produce visible guides after
+/// the viewport width cap and must not make rendering O(line length).
+const MAX_INDENT_SCAN_DISP: usize = 4096;
+/// Hard cap on guide lines emitted for one row (covers very narrow glyphs).
+const MAX_GUIDES_PER_ROW: usize = 256;
+
+/// Display width of a line's leading spaces/tabs, bounded to `limit_disp`
+/// display columns (stops once it reaches the limit; callers only draw
+/// guides inside the visible viewport range).
+fn leading_indent_display(text: &str, limit_disp: usize) -> usize {
+    let limit_disp = limit_disp.max(TAB_WIDTH);
+    let mut disp = 0usize;
+    for ch in text.chars() {
+        match ch {
+            ' ' => disp += 1,
+            '\t' => disp += TAB_WIDTH - (disp % TAB_WIDTH),
+            _ => break,
+        }
+        if disp >= limit_disp {
+            break;
+        }
+    }
+    disp
+}
+
+/// Guide column highlighted for the active line: the deepest indentation
+/// stop strictly inside the line's leading indentation.
+fn active_indent_guide_col(indent_disp: usize) -> Option<usize> {
+    (indent_disp > 0).then(|| ((indent_disp - 1) / TAB_WIDTH) * TAB_WIDTH)
+}
+
+/// Indent guide colors derived from the active color theme.
+fn indent_guide_colors(theme: &ColorTheme) -> (Rgba, Rgba) {
+    let (guide, active) = match theme.kind {
+        Theme::Light => (rgb(0x000000).opacity(0.09), rgb(0x000000).opacity(0.36)),
+        Theme::HighContrast => (rgb(0xd4d4d4).opacity(0.3), rgb(0xffffff).opacity(0.8)),
+        _ => (rgb(0xffffff).opacity(0.09), rgb(0xffffff).opacity(0.36)),
+    };
+    let color = |var: &str, fallback: Rgba| -> Rgba {
+        theme
+            .vars
+            .get(var)
+            .and_then(|s| parse_color(s))
+            .unwrap_or(fallback)
+    };
+    (
+        color("indent-guide", guide),
+        color("indent-guide-active", active),
+    )
+}
+
+/// Ruler line color derived from the active color theme.
+fn ruler_color(theme: &ColorTheme) -> Rgba {
+    let fallback = match theme.kind {
+        Theme::Light => rgb(0x000000).opacity(0.12),
+        Theme::HighContrast => rgb(0xd4d4d4).opacity(0.4),
+        _ => rgb(0xffffff).opacity(0.12),
+    };
+    theme
+        .vars
+        .get("ruler")
+        .and_then(|s| parse_color(s))
+        .unwrap_or(fallback)
+}
+
+/// Marker glyph used for a rendered space and tab.
+const WS_DOT: char = '·';
+const WS_TAB: char = '→';
+
+/// Whether a whitespace character at `byte` (into the full line `text`)
+/// should be drawn with a visible marker under `mode`.
+fn whitespace_marker_visible(
+    ch: char,
+    text: &str,
+    byte: usize,
+    mode: RenderWhitespace,
+    trailing_start: usize,
+    selection: &[(usize, usize)],
+) -> bool {
+    if ch != ' ' && ch != '\t' {
+        return false;
+    }
+    match mode {
+        RenderWhitespace::None => false,
+        RenderWhitespace::All => true,
+        RenderWhitespace::Trailing => byte >= trailing_start,
+        RenderWhitespace::Selection => selection
+            .iter()
+            .any(|&(start, end)| byte >= start && byte < end),
+        RenderWhitespace::Boundary => {
+            if ch == '\t' {
+                return true;
+            }
+            // Boundary hides only a single space between non-whitespace
+            // characters; runs of spaces, tabs, and edge whitespace render.
+            let bytes = text.as_bytes();
+            let prev_ws = byte > 0 && matches!(bytes[byte - 1], b' ' | b'\t');
+            let next_ws = bytes
+                .get(byte + 1)
+                .is_some_and(|b| matches!(*b, b' ' | b'\t'));
+            prev_ws || next_ws || byte == 0 || byte + 1 >= bytes.len()
+        }
+    }
+}
+
+/// Per-row whitespace rendering parameters (precomputed once per visible row
+/// so the span generator does no line-level scanning per token run).
+struct WsRow {
+    mode: RenderWhitespace,
+    /// First byte of trailing whitespace within this row segment, or
+    /// `usize::MAX` when the row has no rendered trailing whitespace.
+    trailing_start: usize,
+    /// Selection byte ranges for `selection` mode (clipped to this row).
+    selection: Vec<(usize, usize)>,
+}
+
+impl WsRow {
+    fn for_row(
+        rv: &RowView,
+        sel_range: Option<(Position, Position)>,
+        extra: &[(Position, Position)],
+        mode: RenderWhitespace,
+    ) -> Self {
+        let mut row = Self {
+            mode,
+            trailing_start: usize::MAX,
+            selection: Vec::new(),
+        };
+        match mode {
+            RenderWhitespace::None
+            | RenderWhitespace::All
+            | RenderWhitespace::Boundary => {}
+            RenderWhitespace::Trailing => {
+                // Trailing whitespace only exists at the end of the logical
+                // line, so wrapped segments that stop earlier contribute none.
+                // Scanning backward is bounded to this visible row segment.
+                if rv.end_col == rv.line_len {
+                    let bytes = rv.text.as_bytes();
+                    let start_byte = byte_of_col(&rv.text, rv.start_col);
+                    let mut i = rv.text.len();
+                    while i > start_byte && matches!(bytes[i - 1], b' ' | b'\t') {
+                        i -= 1;
+                    }
+                    row.trailing_start = i;
+                }
+            }
+            RenderWhitespace::Selection => {
+                for (s, e) in sel_range.into_iter().chain(extra.iter().copied()) {
+                    if rv.line < s.line || rv.line > e.line {
+                        continue;
+                    }
+                    let sc_raw = if rv.line == s.line { s.col } else { 0 };
+                    let ec_raw = if rv.line == e.line { e.col } else { rv.line_len };
+                    let sc = sc_raw.max(rv.start_col);
+                    let ec = ec_raw.min(rv.end_col);
+                    if ec > sc {
+                        let start_byte = byte_of_col(&rv.text, sc);
+                        let end_byte = byte_of_col(&rv.text, ec);
+                        if end_byte > start_byte {
+                            row.selection.push((start_byte, end_byte));
+                        }
+                    }
+                }
+            }
+        }
+        row
+    }
+
+    fn active(&self) -> bool {
+        self.mode != RenderWhitespace::None
+    }
+
+    fn marks(&self, text: &str, byte: usize, ch: char) -> bool {
+        whitespace_marker_visible(
+            ch,
+            text,
+            byte,
+            self.mode,
+            self.trailing_start,
+            &self.selection,
+        )
+    }
+}
+
+/// Expand tabs and push styled spans for `text[s..e]`, optionally replacing
+/// spaces/tabs with visible whitespace markers (`·`/`→`). When whitespace
+/// rendering is off this is exactly `expand_tabs_with_width` plus one span.
+fn push_expanded_chunk(
+    spans: &mut Vec<AnyElement>,
+    text: &str,
+    s: usize,
+    e: usize,
+    disp: &mut usize,
+    style: SpanStyle,
+    id: Option<String>,
+    ws: &WsRow,
+) {
+    if e <= s {
+        return;
+    }
+    if !ws.active() {
+        let (expanded, next) = expand_tabs_with_width(&text[s..e], *disp);
+        *disp = next;
+        spans.push(styled_span(style, expanded, id));
+        return;
+    }
+    let mut id = id;
+    let mut normal = String::new();
+    let mut marker = String::new();
+    let mut cur_disp = *disp;
+    let mut byte = s;
+    for ch in text[s..e].chars() {
+        let this_byte = byte;
+        byte += ch.len_utf8();
+        if ch == '\t' {
+            let width = TAB_WIDTH - (cur_disp % TAB_WIDTH);
+            if ws.marks(text, this_byte, ch) {
+                if !normal.is_empty() {
+                    let content = std::mem::take(&mut normal);
+                    spans.push(styled_span(style, content, id.take()));
+                }
+                marker.push(WS_TAB);
+                for _ in 1..width {
+                    marker.push(' ');
+                }
+            } else {
+                for _ in 0..width {
+                    normal.push(' ');
+                }
+            }
+            cur_disp += width;
+        } else if ch == ' ' && ws.marks(text, this_byte, ch) {
+            if !normal.is_empty() {
+                let content = std::mem::take(&mut normal);
+                spans.push(styled_span(style, content, id.take()));
+            }
+            marker.push(WS_DOT);
+            cur_disp += 1;
+        } else {
+            if !marker.is_empty() {
+                let content = std::mem::take(&mut marker);
+                spans.push(styled_span(SpanStyle::class("ws"), content, None));
+            }
+            normal.push(ch);
+            cur_disp += 1;
+        }
+    }
+    if !normal.is_empty() {
+        spans.push(styled_span(style, std::mem::take(&mut normal), id.take()));
+    }
+    if !marker.is_empty() {
+        spans.push(styled_span(
+            SpanStyle::class("ws"),
+            std::mem::take(&mut marker),
+            None,
+        ));
+    }
+    *disp = cur_disp;
 }
 
 /// Display column of raw column `col` measured from the start of the row
@@ -3480,6 +3741,14 @@ impl Workbench {
                 open.doc.selection,
             )
         };
+        let sel_range = selection.range();
+        let extra_selection_ranges: Vec<(Position, Position)> = self.docs[idx]
+            .extra_selections
+            .iter()
+            .filter_map(|s| s.range())
+            .collect();
+        let render_whitespace = self.doc_render_whitespace(idx);
+        let scroll_beyond = self.doc_scroll_beyond_last_line(idx);
         let doc_path = self.docs[idx].doc.path.clone();
         let debug_breakpoints = doc_path
             .as_ref()
@@ -3632,7 +3901,6 @@ impl Workbench {
         };
 
 
-        let sel_range = selection.range();
         let text_left = gutter_w + TEXT_PAD - scroll_x;
         let current_row = if let Some(w) = &wrap {
             w.row_of_position(cursor.line, cursor.col)
@@ -3696,6 +3964,113 @@ impl Workbench {
                             .h(px(LINE_H)),
                     );
                 }
+            }
+        }
+
+        // Indentation guides (under selection rects and text). One canvas
+        // overlay avoids allocating per-guide divs on every frame.
+        if self.doc_bool_setting(idx, "editor.guides.indentation", self.settings.indent_guides) {
+            let highlight_active = self.doc_bool_setting(
+                idx,
+                "editor.guides.highlightActiveIndentation",
+                self.settings.highlight_active_indent,
+            );
+            let char_w_safe = char_w.max(1.0);
+            let max_scan_disp = (((scroll_x + vp_w) / char_w_safe).ceil() as usize)
+                .saturating_add(TAB_WIDTH)
+                .clamp(TAB_WIDTH, MAX_INDENT_SCAN_DISP);
+            let active_col = if highlight_active {
+                let indent = rows
+                    .iter()
+                    .find(|rv| rv.first_seg && rv.line == cursor.line)
+                    .map(|rv| leading_indent_display(rv.text.as_str(), max_scan_disp))
+                    .or_else(|| {
+                        let line = self.docs[idx].doc.line(cursor.line);
+                        Some(leading_indent_display(&line, max_scan_disp))
+                    })
+                    .unwrap_or(0);
+                active_indent_guide_col(indent)
+            } else {
+                None
+            };
+            let min_disp = ((scroll_x - TEXT_PAD).max(0.0) / char_w_safe).floor() as usize;
+            let first_stop = min_disp.div_ceil(TAB_WIDTH) * TAB_WIDTH;
+            let mut guides: Vec<(f32, f32, bool)> = Vec::new();
+            for rv in &rows {
+                if !rv.first_seg {
+                    continue;
+                }
+                let indent = leading_indent_display(rv.text.as_str(), max_scan_disp);
+                if indent == 0 {
+                    continue;
+                }
+                let y = rv.row as f32 * LINE_H - scroll_y;
+                let mut stop = first_stop;
+                let mut emitted = 0usize;
+                while stop < indent && emitted < MAX_GUIDES_PER_ROW {
+                    let x = text_left + stop as f32 * char_w;
+                    if x > vp_w {
+                        break;
+                    }
+                    if x >= gutter_w - 0.5 {
+                        guides.push((x, y, active_col == Some(stop)));
+                    }
+                    stop += TAB_WIDTH;
+                    emitted += 1;
+                }
+            }
+            if !guides.is_empty() {
+                let (guide_color, active_color) = indent_guide_colors(&self.active_color_theme);
+                let guide_id = group_scoped_id("editor-guides", group);
+                layers.push(
+                    canvas(move |bounds, painter| {
+                        for &(gx, gy, active) in &guides {
+                            painter.fill(
+                                Bounds {
+                                    origin: point(bounds.origin.x + gx, bounds.origin.y + gy),
+                                    size: size(1.0, LINE_H),
+                                },
+                                if active { active_color } else { guide_color },
+                            );
+                        }
+                    })
+                    .id(guide_id)
+                    .class("editor-guides"),
+                );
+            }
+        }
+
+        // Rulers: full-height vertical lines at configured columns. Drawn on
+        // one canvas overlay and culled to the visible viewport range.
+        let ruler_cols = self.doc_rulers(idx);
+        if !ruler_cols.is_empty() {
+            let char_w_safe = char_w.max(1.0);
+            let base_x = gutter_w + TEXT_PAD - scroll_x;
+            let mut ruler_xs: Vec<f32> = Vec::with_capacity(ruler_cols.len());
+            for &col in ruler_cols.iter() {
+                let x = base_x + col as f32 * char_w_safe;
+                if x >= gutter_w && x <= vp_w {
+                    ruler_xs.push(x);
+                }
+            }
+            if !ruler_xs.is_empty() {
+                let ruler_rgba = ruler_color(&self.active_color_theme);
+                let ruler_id = group_scoped_id("editor-rulers", group);
+                layers.push(
+                    canvas(move |bounds, painter| {
+                        for &rx in &ruler_xs {
+                            painter.fill(
+                                Bounds {
+                                    origin: point(bounds.origin.x + rx, bounds.origin.y),
+                                    size: size(1.0, bounds.size.height),
+                                },
+                                ruler_rgba,
+                            );
+                        }
+                    })
+                    .id(ruler_id)
+                    .class("editor-rulers"),
+                );
             }
         }
 
@@ -4123,6 +4498,12 @@ impl Workbench {
         let mut numbers: Vec<Div> = Vec::new();
         for rv in &rows {
             let y = rv.row as f32 * LINE_H - scroll_y;
+            let ws_row = WsRow::for_row(
+                rv,
+                sel_range,
+                &extra_selection_ranges,
+                render_whitespace,
+            );
             let tokens = self.docs[idx].doc.highlight_line_ref(rv.line);
             let semantic = semantic_by_line
                 .get(&rv.line)
@@ -4202,16 +4583,16 @@ impl Workbench {
                             style: Option<SpanStyle>,
                             spans: &mut Vec<AnyElement>,
                             disp: &mut usize| {
-                    if e <= s {
-                        return;
-                    }
-                    let (expanded, next) = expand_tabs_with_width(&rv.text[s..e], *disp);
-                    *disp = next;
-                    spans.push(styled_span(
+                    push_expanded_chunk(
+                        spans,
+                        &rv.text,
+                        s,
+                        e,
+                        disp,
                         style.unwrap_or(SpanStyle::INHERIT),
-                        expanded,
                         None,
-                    ));
+                        &ws_row,
+                    );
                 };
                 let mut run_style: Option<SpanStyle> = None;
                 let mut run_start = start_byte;
@@ -4244,14 +4625,9 @@ impl Workbench {
                 }
             } else if row_hints.is_empty() {
                 for run in build_line_runs(tokens, semantic, start_byte, end_byte, rv.line) {
-                    let expanded = if run.end <= run.start {
+                    if run.end <= run.start {
                         continue;
-                    } else {
-                        let (expanded, next) =
-                            expand_tabs_with_width(&rv.text[run.start..run.end], disp);
-                        disp = next;
-                        expanded
-                    };
+                    }
                     let id = run.sem.map(|sem_idx| {
                         if group == 0 {
                             format!("sem-token-{}-{}", rv.row, sem_idx)
@@ -4259,7 +4635,16 @@ impl Workbench {
                             format!("sem-token-{}-{}-g{}", rv.row, sem_idx, group)
                         }
                     });
-                    spans.push(styled_span(run.style, expanded, id));
+                    push_expanded_chunk(
+                        &mut spans,
+                        &rv.text,
+                        run.start,
+                        run.end,
+                        &mut disp,
+                        run.style,
+                        id,
+                        &ws_row,
+                    );
                 }
             } else {
                 let runs = build_line_runs(tokens, semantic, start_byte, end_byte, rv.line);
@@ -4303,9 +4688,6 @@ impl Workbench {
                         .filter(|run| run.start <= s && run.end >= e)
                         .map(|run| (run.style, run.sem, run.start))
                         .unwrap_or((SpanStyle::INHERIT, None, s));
-                    let (expanded, next) =
-                        expand_tabs_with_width(&rv.text[s..e], disp);
-                    disp = next;
                     let id = sem.map(|sem_idx| {
                         if group == 0 {
                             if s == run_start {
@@ -4319,7 +4701,16 @@ impl Workbench {
                             format!("sem-token-{}-{}-{}-g{}", rv.row, sem_idx, s, group)
                         }
                     });
-                    spans.push(styled_span(style, expanded, id));
+                    push_expanded_chunk(
+                        &mut spans,
+                        &rv.text,
+                        s,
+                        e,
+                        &mut disp,
+                        style,
+                        id,
+                        &ws_row,
+                    );
                 }
                 while hint_ptr < row_hints.len() && row_hints[hint_ptr].0 <= end_byte {
                     let (_, idx, hint) = row_hints[hint_ptr];
@@ -4688,7 +5079,8 @@ impl Workbench {
         }
 
         // vertical scrollbar
-        let content_h = row_count as f32 * LINE_H + 8.0;
+        let content_h = row_count as f32 * LINE_H;
+        let scroll_max_y = super::editor_max_scroll_y(row_count, vp_h, scroll_beyond);
         let mut scrollbar = div().class("scrollbar-track").on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, e: &MouseDownEvent, _, cx| {
@@ -4699,8 +5091,12 @@ impl Workbench {
                 } else {
                     0.0
                 };
-                let content_h = this.active_row_count() as f32 * LINE_H + 8.0;
-                let max_y = (content_h - this.geom.vp_h).max(0.0);
+                let row_count = this.active_row_count();
+                let scroll_beyond = this
+                    .active
+                    .map(|i| this.doc_scroll_beyond_last_line(i))
+                    .unwrap_or(this.settings.scroll_beyond_last_line);
+                let max_y = super::editor_max_scroll_y(row_count, this.geom.vp_h, scroll_beyond);
                 if let Some(open) = this.active_doc_mut() {
                     open.scroll_y = frac * max_y;
                 }
@@ -4709,11 +5105,10 @@ impl Workbench {
                 cx.notify();
             }),
         );
-        if content_h > vp_h {
-            let thumb_h = (vp_h * vp_h / content_h).max(24.0);
+        if scroll_max_y > 0.0 {
+            let thumb_h = (vp_h * vp_h / content_h.max(vp_h)).clamp(24.0, vp_h);
             let travel = (vp_h - thumb_h).max(0.0);
-            let max_y = (content_h - vp_h).max(1.0);
-            let frac = (scroll_y / max_y).clamp(0.0, 1.0);
+            let frac = (scroll_y / scroll_max_y.max(1.0)).clamp(0.0, 1.0);
             let thumb_top = frac * travel;
             scrollbar = scrollbar.child(
                 div()
@@ -5187,36 +5582,98 @@ impl Workbench {
         let vp_h = self.geom.vp_h.max(1.0);
         let row_count = self.docs[idx].doc.line_count().max(1);
         let content_h = row_count as f32 * LINE_H;
-        let slider_top = (scroll_y / content_h.max(1.0)).clamp(0.0, 1.0) * vp_h;
-        let slider_h = (vp_h / content_h.max(1.0) * vp_h).clamp(18.0, vp_h);
+        let scroll_beyond = self.doc_scroll_beyond_last_line(idx);
+        let row_count_total = self.docs[idx]
+            .wrap
+            .as_ref()
+            .map(|w| w.row_count())
+            .unwrap_or_else(|| self.docs[idx].doc.line_count());
+        let max_scroll_y = super::editor_max_scroll_y(row_count_total, vp_h, scroll_beyond);
+        let frac = if max_scroll_y > 0.0 {
+            (scroll_y / max_scroll_y).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let slider_h = (vp_h / content_h.max(vp_h) * vp_h).clamp(18.0, vp_h);
+        let slider_top = frac * (vp_h - slider_h).max(0.0);
         let minimap_id = group_scoped_id("minimap", group);
         let mut minimap = div()
             .id(minimap_id)
             .class("minimap")
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     if this.split.is_some() {
                         this.focus_editor_group(group);
                     }
                     let rel_y = (e.position.y.0 - this.geom.vp_y).clamp(0.0, this.geom.vp_h.max(1.0));
-                    let frac = rel_y / this.geom.vp_h.max(1.0);
+                    let vp_h = this.geom.vp_h.max(1.0);
+                    let frac = rel_y / vp_h;
                     this.refresh_active_wrap();
-                    let line_count = this.docs.get(idx).map(|o| o.doc.line_count()).unwrap_or(0);
-                    let line = ((frac * line_count as f32).floor() as usize)
-                        .min(line_count.saturating_sub(1));
+                    let row_count = this.docs.get(idx).map(|o| o.doc.line_count()).unwrap_or(0);
+                    let scroll_beyond = this
+                        .docs
+                        .get(idx)
+                        .map(|_| this.doc_scroll_beyond_last_line(idx))
+                        .unwrap_or(false);
+                    let rows = this
+                        .docs
+                        .get(idx)
+                        .and_then(|o| o.wrap.as_ref().map(|w| w.row_count()))
+                        .unwrap_or(row_count);
+                    let max_y = super::editor_max_scroll_y(rows, vp_h, scroll_beyond);
+                    // Clicking the minimap centers the clicked line in the
+                    // viewport (VS Code behavior); dragging then keeps the
+                    // pointer anchored to the same content offset.
+                    let line = ((frac * row_count as f32).floor() as usize)
+                        .min(row_count.saturating_sub(1));
                     let row = this
                         .docs
                         .get(idx)
                         .and_then(|o| o.wrap.as_ref().map(|w| w.row_for_line_start(line)))
                         .unwrap_or(line);
+                    let target = (row as f32 * LINE_H - (vp_h - LINE_H) * 0.5)
+                        .clamp(0.0, max_y);
                     if let Some(open) = this.docs.get_mut(idx) {
-                        open.scroll_y = row as f32 * LINE_H;
+                        open.scroll_y = target;
                     }
-                    this.clamp_scroll();
+                    this.minimap_drag = Some(idx);
+                    this.minimap_drag_offset = target - frac * max_y;
+                    window.set_pointer_capture(cx);
                     this.focus = FocusArea::Editor;
                     cx.stop_propagation();
                     cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                if this.minimap_drag != Some(idx)
+                    || e.pressed_button != Some(MouseButton::Left)
+                {
+                    return;
+                }
+                let rel_y = (e.position.y.0 - this.geom.vp_y)
+                    .clamp(0.0, this.geom.vp_h.max(1.0));
+                let frac = rel_y / this.geom.vp_h.max(1.0);
+                let vp_h = this.geom.vp_h.max(1.0);
+                let scroll_beyond = this.doc_scroll_beyond_last_line(idx);
+                let rows = this.docs[idx]
+                    .wrap
+                    .as_ref()
+                    .map(|w| w.row_count())
+                    .unwrap_or_else(|| this.docs[idx].doc.line_count());
+                let max_y = super::editor_max_scroll_y(rows, vp_h, scroll_beyond);
+                if let Some(open) = this.docs.get_mut(idx) {
+                    open.scroll_y =
+                        (frac * max_y + this.minimap_drag_offset).clamp(0.0, max_y);
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.minimap_drag.take().is_some() {
+                        cx.notify();
+                    }
                 }),
             )
             // Paint every bar on one canvas instead of building hundreds of
@@ -5252,6 +5709,263 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leading_indent_display_handles_spaces_tabs_and_scan_limit() {
+        assert_eq!(leading_indent_display("", 100), 0);
+        assert_eq!(leading_indent_display("foo", 100), 0);
+        assert_eq!(leading_indent_display("    foo", 100), 4);
+        assert_eq!(leading_indent_display("\tfoo", 100), 4);
+        assert_eq!(leading_indent_display("  \tfoo", 100), 4);
+        assert_eq!(leading_indent_display("\t\tfoo", 100), 8);
+        assert_eq!(leading_indent_display("        ", 6), 6);
+        assert_eq!(leading_indent_display("  \tfoo", 2), 4);
+    }
+
+    #[test]
+    fn active_indent_guide_col_uses_deepest_leading_stop() {
+        assert_eq!(active_indent_guide_col(0), None);
+        assert_eq!(active_indent_guide_col(2), Some(0));
+        assert_eq!(active_indent_guide_col(4), Some(0));
+        assert_eq!(active_indent_guide_col(8), Some(4));
+        assert_eq!(active_indent_guide_col(12), Some(8));
+    }
+
+    #[test]
+    fn whitespace_marker_visibility_follows_vscode_modes() {
+        let text = "foo  bar \tbaz ";
+        let pos = |needle: &str| text.find(needle).unwrap();
+        let single = pos(" bar");
+        let double = pos("  bar");
+        let turbo = pos("\tbaz");
+        let leading = "  x";
+        let trailing_space = text.len() - 1;
+        let selection = vec![(double, double + 2)];
+
+        for (ch, byte) in [
+            (' ', single),
+            (' ', double),
+            (' ', double + 1),
+            (' ', trailing_space),
+            ('\t', turbo),
+        ] {
+            assert!(!whitespace_marker_visible(
+                ch,
+                text,
+                byte,
+                RenderWhitespace::None,
+                0,
+                &selection
+            ));
+            assert!(whitespace_marker_visible(
+                ch,
+                text,
+                byte,
+                RenderWhitespace::All,
+                0,
+                &selection
+            ));
+        }
+        assert!(!whitespace_marker_visible(
+            'a',
+            text,
+            0,
+            RenderWhitespace::All,
+            0,
+            &selection
+        ));
+
+        // Trailing: only the final whitespace run.
+        let trailing_start = text.len() - 1;
+        assert!(!whitespace_marker_visible(
+            ' ',
+            text,
+            single,
+            RenderWhitespace::Trailing,
+            trailing_start,
+            &[]
+        ));
+        assert!(!whitespace_marker_visible(
+            '\t',
+            text,
+            turbo,
+            RenderWhitespace::Trailing,
+            trailing_start,
+            &[]
+        ));
+        assert!(whitespace_marker_visible(
+            ' ',
+            text,
+            trailing_space,
+            RenderWhitespace::Trailing,
+            trailing_start,
+            &[]
+        ));
+
+        // Boundary: hides a single space between non-whitespace chars, but
+        // renders runs, tabs, edge whitespace, and indentation.
+        assert!(!whitespace_marker_visible(
+            ' ',
+            "foo bar",
+            3,
+            RenderWhitespace::Boundary,
+            0,
+            &[]
+        ));
+        assert!(whitespace_marker_visible(
+            ' ',
+            text,
+            double,
+            RenderWhitespace::Boundary,
+            0,
+            &[]
+        ));
+        assert!(whitespace_marker_visible(
+            ' ',
+            text,
+            double + 1,
+            RenderWhitespace::Boundary,
+            0,
+            &[]
+        ));
+        assert!(whitespace_marker_visible(
+            '\t',
+            text,
+            turbo,
+            RenderWhitespace::Boundary,
+            0,
+            &[]
+        ));
+        assert!(whitespace_marker_visible(
+            ' ',
+            text,
+            trailing_space,
+            RenderWhitespace::Boundary,
+            0,
+            &[]
+        ));
+        assert!(whitespace_marker_visible(
+            ' ',
+            leading,
+            0,
+            RenderWhitespace::Boundary,
+            0,
+            &[]
+        ));
+        assert!(whitespace_marker_visible(
+            ' ',
+            leading,
+            1,
+            RenderWhitespace::Boundary,
+            0,
+            &[]
+        ));
+        assert!(!whitespace_marker_visible(
+            ' ',
+            "a b",
+            1,
+            RenderWhitespace::Boundary,
+            0,
+            &[]
+        ));
+
+        // Selection: only whitespace inside the selection byte ranges.
+        assert!(whitespace_marker_visible(
+            ' ',
+            text,
+            double,
+            RenderWhitespace::Selection,
+            0,
+            &selection
+        ));
+        assert!(whitespace_marker_visible(
+            ' ',
+            text,
+            double + 1,
+            RenderWhitespace::Selection,
+            0,
+            &selection
+        ));
+        assert!(!whitespace_marker_visible(
+            ' ',
+            text,
+            text.find(" \t").unwrap(),
+            RenderWhitespace::Selection,
+            0,
+            &selection
+        ));
+        assert!(!whitespace_marker_visible(
+            '\t',
+            text,
+            turbo,
+            RenderWhitespace::Selection,
+            0,
+            &selection
+        ));
+    }
+
+    #[test]
+    fn ws_row_precomputes_trailing_and_selection_ranges() {
+        let row = |text: &str, start_col: usize, end_col: usize| RowView {
+            row: 0,
+            line: 0,
+            start_col,
+            end_col,
+            first_seg: start_col == 0,
+            foldable: false,
+            folded: false,
+            line_len: text.chars().count(),
+            text: Rc::new(text.to_string()),
+        };
+
+        let line = row("abc  \t", 0, 6);
+        let ws = WsRow::for_row(&line, None, &[], RenderWhitespace::Trailing);
+        assert!(ws.active());
+        assert_eq!(ws.trailing_start, 3);
+        assert!(!ws.marks(&line.text, 2, 'c'));
+        assert!(ws.marks(&line.text, 3, ' '));
+        assert!(ws.marks(&line.text, 5, '\t'));
+
+        // A wrapped segment that stops before the logical line end has no
+        // trailing whitespace to render.
+        let segment = row("abc  \t", 0, 2);
+        let ws = WsRow::for_row(&segment, None, &[], RenderWhitespace::Trailing);
+        assert_eq!(ws.trailing_start, usize::MAX);
+
+        // Wrapped segment containing only the line's trailing whitespace.
+        let tail = row("abc  ", 3, 5);
+        let ws = WsRow::for_row(&tail, None, &[], RenderWhitespace::Trailing);
+        assert_eq!(ws.trailing_start, 3);
+        assert!(ws.marks(&tail.text, 3, ' '));
+        assert!(ws.marks(&tail.text, 4, ' '));
+
+        let line = row("foo  bar", 0, 8);
+        let ws = WsRow::for_row(
+            &line,
+            Some((Position::new(0, 3), Position::new(0, 5))),
+            &[(Position::new(0, 6), Position::new(0, 8))],
+            RenderWhitespace::Selection,
+        );
+        assert_eq!(ws.selection, vec![(3, 5), (6, 8)]);
+        assert!(ws.marks(&line.text, 3, ' '));
+        assert!(ws.marks(&line.text, 4, ' '));
+        assert!(!ws.marks(&line.text, 5, 'b'));
+        assert!(!ws.marks(&line.text, 5, ' '));
+
+        let ws = WsRow::for_row(
+            &line,
+            Some((Position::new(0, 0), Position::new(0, 0))),
+            &[],
+            RenderWhitespace::Selection,
+        );
+        assert!(ws.selection.is_empty());
+
+        let ws = WsRow::for_row(&line, None, &[], RenderWhitespace::All);
+        assert!(ws.selection.is_empty());
+        assert!(ws.marks(&line.text, 3, ' '));
+        let ws = WsRow::for_row(&line, None, &[], RenderWhitespace::None);
+        assert!(!ws.active());
+    }
 
     #[test]
     fn inlay_hint_shift_uses_padding_and_columns() {
