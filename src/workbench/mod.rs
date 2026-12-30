@@ -66,7 +66,8 @@ use crate::model::session::{
     session_path,
 };
 use crate::model::settings::{
-    Settings, Theme, config_dir, parse_jsonc, user_keybindings_path, user_settings_path,
+    RenderWhitespace, Settings, Theme, config_dir, parse_jsonc, user_keybindings_path,
+    user_settings_path,
 };
 use crate::model::syntax::Language;
 use crate::model::theme::{ColorTheme, IconTheme};
@@ -8143,6 +8144,26 @@ impl Workbench {
         self.doc_language_id(idx)
             .and_then(|lang| self.settings.language_bool(lang, key))
             .unwrap_or(base)
+    }
+
+    /// Configured ruler columns for a document, honoring `"[lang]"` overrides.
+    pub fn doc_rulers(&self, idx: usize) -> std::borrow::Cow<'_, [u32]> {
+        if let Some(lang) = self.doc_language_id(idx) {
+            if let Some(rulers) = self.settings.language_rulers(lang) {
+                if rulers != self.settings.rulers {
+                    return std::borrow::Cow::Owned(rulers);
+                }
+            }
+        }
+        std::borrow::Cow::Borrowed(&self.settings.rulers)
+    }
+
+    /// Effective whitespace rendering mode for a document, honoring
+    /// `"[lang]"` overrides.
+    pub fn doc_render_whitespace(&self, idx: usize) -> RenderWhitespace {
+        self.doc_language_id(idx)
+            .and_then(|lang| self.settings.language_render_whitespace(lang))
+            .unwrap_or(self.settings.render_whitespace)
     }
 
     /// Whether the given document currently wraps, including a transient

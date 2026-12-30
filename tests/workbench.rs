@@ -27455,3 +27455,44 @@ fn indent_guides_canvas_renders_and_respects_setting() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rulers_canvas_renders_and_whitespace_modes_draw() {
+    let dir = temp_dir("rulers-ws");
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "fn main() {  \n    let x = 1;  \n}\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        assert!(cx.element_bounds(w, "editor-rulers").is_none());
+        h.update(cx, |wb, _, cx| {
+            wb.settings.rulers = vec![20];
+            wb.settings.render_whitespace =
+                bucode::model::settings::RenderWhitespace::All;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-rulers").is_some());
+
+        for mode in [
+            bucode::model::settings::RenderWhitespace::Boundary,
+            bucode::model::settings::RenderWhitespace::Selection,
+            bucode::model::settings::RenderWhitespace::Trailing,
+            bucode::model::settings::RenderWhitespace::None,
+        ] {
+            h.update(cx, |wb, _, cx| {
+                wb.settings.render_whitespace = mode;
+                cx.notify();
+            });
+            cx.draw(w);
+        }
+
+        h.update(cx, |wb, _, cx| {
+            wb.settings.rulers.clear();
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-rulers").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

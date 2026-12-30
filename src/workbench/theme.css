@@ -52,6 +52,8 @@ html, body {
   --bracket-match: #888888;
   --indent-guide: rgba(255, 255, 255, 0.09);
   --indent-guide-active: rgba(255, 255, 255, 0.36);
+  --ruler: rgba(255, 255, 255, 0.12);
+  --whitespace: #3b3b3b;
   --scrollbar: rgba(121, 121, 121, 0.4);
   --scrollbar-hover: rgba(160, 160, 160, 0.6);
   --shadow: rgba(0, 0, 0, 0.5);
@@ -1229,13 +1231,18 @@ html, body {
   background: var(--current-line);
 }
 
-.editor-guides {
+.editor-guides,
+.editor-rulers {
   position: absolute;
   left: 0;
   top: 0;
   width: 100%;
   height: 100%;
   pointer-events: none;
+}
+
+.ws {
+  color: var(--whitespace);
 }
 
 .sel {
@@ -2155,6 +2162,8 @@ html, body {
   --bracket-match: #8a8a8a;
   --indent-guide: rgba(0, 0, 0, 0.09);
   --indent-guide-active: rgba(0, 0, 0, 0.36);
+  --ruler: rgba(0, 0, 0, 0.12);
+  --whitespace: #b3b3b3;
   --scrollbar: rgba(100, 100, 100, 0.4);
   --scrollbar-hover: rgba(100, 100, 100, 0.7);
   --shadow: rgba(0, 0, 0, 0.2);
@@ -2217,6 +2226,8 @@ html, body {
   --bracket-match: #ffffff;
   --indent-guide: rgba(212, 212, 212, 0.3);
   --indent-guide-active: rgba(255, 255, 255, 0.8);
+  --ruler: rgba(212, 212, 212, 0.4);
+  --whitespace: #9d9d9d;
   --error: #f48771;
   --warning: #cca700;
   --info: #3794ff;
