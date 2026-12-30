@@ -285,7 +285,7 @@ struct LineRun {
 
 /// Merge syntax-token runs with semantic-token overlays clipped to the visible
 /// row byte range `[start_byte, end_byte)`. Semantic tokens always win.
-fn inlay_width(hint: &InlayHintSpan) -> usize {
+pub(super) fn inlay_width(hint: &InlayHintSpan) -> usize {
     hint.label.chars().count()
         + usize::from(hint.padding_left)
         + usize::from(hint.padding_right)

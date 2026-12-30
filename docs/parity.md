@@ -263,7 +263,7 @@ UI, folder/remote scopes, schema metadata/validation, profile sync, and
 | Formatting (document/selection/on save) | implemented | Runs through active language server. |
 | Folding | partial | Heuristic plus LSP/extension range and server refresh request support; gutter chevrons and fold-level commands are partial. |
 | Semantic tokens | partial | Direct LSP full-document tokens (with server refresh requests) and extension-provider tokens styled with shared overlays; delta requests and token modifiers coverage incomplete. |
-| Inlay hints / code lenses | partial | Direct LSP and extension providers render, refresh (including server refresh requests), execute commands, apply clickable inlay hint edits/commands or inlayHint/resolve, and resolve deferred code lenses via codeLens/resolve; wrap-width participation remains incomplete. |
+| Inlay hints / code lenses | implemented | Direct LSP and extension providers render, refresh (including server refresh requests), participate in word-wrap width, execute commands, apply clickable inlay hint edits/commands or inlayHint/resolve, and resolve deferred code lenses via codeLens/resolve. |
 | Selection ranges / document links / document highlights | implemented | Direct LSP and extension providers cover smart-select chains, clickable file links with underlines, and cursor highlights. |
 | Call hierarchy / type hierarchy / linked editing | gap | Hierarchy palettes and linked-tag editing surfaces still to be added. |
 | Built-in TS/JS/JSON/CSS/HTML/Markdown services | partial | Markdown preview and config schemas exist; bundled language-service parity is incomplete. |

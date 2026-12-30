@@ -3694,6 +3694,9 @@ impl Workbench {
                 }
                 let hints = parse_inlay_hints(&result, &self.docs[idx].doc);
                 self.docs[idx].set_inlay_hints(version, hints);
+                if self.active == Some(idx) {
+                    self.refresh_active_wrap();
+                }
             }
             ExtLanguagePending::CodeLenses { path, version } => {
                 if result.is_null() {
@@ -4423,6 +4426,9 @@ impl Workbench {
                 }
                 let hints = parse_inlay_hints(&value, &self.docs[idx].doc);
                 self.docs[idx].set_inlay_hints(version, hints);
+                if self.active == Some(idx) {
+                    self.refresh_active_wrap();
+                }
             }
             LspRequestTag::InlayHintResolve { path, version } => {
                 let value = match result {

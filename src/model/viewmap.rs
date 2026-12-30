@@ -46,6 +46,30 @@ impl WrapLayout {
         fold_ranges: &[(usize, usize)],
         folded: &HashSet<usize>,
     ) -> WrapLayout {
+        Self::build_inner(doc, wrap_cols, fold_ranges, folded, None)
+    }
+
+    /// Build a layout that reserves display cells for inline decorations.
+    /// `inlay_widths` maps a logical line to `(col, width)` entries sorted by
+    /// column; a hint at a column occupies cells before the character at that
+    /// column and wraps with the row that contains it.
+    pub fn build_with_inlay_widths(
+        doc: &TextDocument,
+        wrap_cols: usize,
+        fold_ranges: &[(usize, usize)],
+        folded: &HashSet<usize>,
+        inlay_widths: &HashMap<usize, Vec<(usize, usize)>>,
+    ) -> WrapLayout {
+        Self::build_inner(doc, wrap_cols, fold_ranges, folded, Some(inlay_widths))
+    }
+
+    fn build_inner(
+        doc: &TextDocument,
+        wrap_cols: usize,
+        fold_ranges: &[(usize, usize)],
+        folded: &HashSet<usize>,
+        inlay_widths: Option<&HashMap<usize, Vec<(usize, usize)>>>,
+    ) -> WrapLayout {
         let wrap_cols = wrap_cols.max(1);
         let line_count = doc.line_count();
         let mut fold_ends: HashMap<usize, usize> = HashMap::new();
@@ -96,6 +120,11 @@ impl WrapLayout {
                     folded: is_folded,
                 });
             } else {
+                let line_hints: &[(usize, usize)] = inlay_widths
+                    .and_then(|widths| widths.get(&i))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let mut hint_ptr = 0usize;
                 let mut start = 0usize;
                 let mut disp = 0usize;
                 let mut first = true;
@@ -105,12 +134,23 @@ impl WrapLayout {
                 for ch in line.chars() {
                     let idx = col;
                     col += 1;
-                    let w = if ch == '\t' {
-                        TAB_WIDTH - (disp % TAB_WIDTH)
+                    let mut hint_w = 0usize;
+                    while hint_ptr < line_hints.len() && line_hints[hint_ptr].0 < idx {
+                        hint_ptr += 1;
+                    }
+                    while hint_ptr < line_hints.len() && line_hints[hint_ptr].0 == idx {
+                        hint_w = hint_w.saturating_add(line_hints[hint_ptr].1);
+                        hint_ptr += 1;
+                    }
+                    let preview_w = if ch == '\t' {
+                        TAB_WIDTH - ((disp + hint_w) % TAB_WIDTH)
                     } else {
                         1
                     };
-                    if disp > 0 && disp + w > wrap_cols && idx > start {
+                    if disp > 0
+                        && disp.saturating_add(hint_w).saturating_add(preview_w) > wrap_cols
+                        && idx > start
+                    {
                         rows.push(WrapRow {
                             line: i,
                             start_col: start,
@@ -122,11 +162,14 @@ impl WrapLayout {
                         first = false;
                         start = idx;
                         disp = 0;
-                        let w2 = if ch == '\t' { TAB_WIDTH } else { 1 };
-                        disp += w2;
-                    } else {
-                        disp += w;
                     }
+                    disp = disp.saturating_add(hint_w);
+                    let w = if ch == '\t' {
+                        TAB_WIDTH - (disp % TAB_WIDTH)
+                    } else {
+                        1
+                    };
+                    disp = disp.saturating_add(w);
                 }
                 if start < col || rows.len() == line_first_row[i] {
                     rows.push(WrapRow {
@@ -468,6 +511,33 @@ mod tests {
         assert_eq!(rows[6].line, 3);
         assert_eq!(w.rows_for_line(2), 4..6);
         assert_eq!(w.row_for_line_start(3), 6);
+    }
+
+    #[test]
+    fn inlay_hint_width_shifts_wrap_boundaries() {
+        let d = doc("abcdef\nxyz\n");
+        // Hint at col 2 with width 2 fills cols 2..4, so "c" moves to the
+        // next row: row 0 = cols 0..3, row 1 = cols 3..6.
+        let mut widths = HashMap::new();
+        widths.insert(0, vec![(2, 2)]);
+        let w = WrapLayout::build_with_inlay_widths(&d, 5, &[], &HashSet::new(), &widths);
+        let rows: Vec<_> = w.rows().to_vec();
+        assert_eq!(rows[0], WrapRow { line: 0, start_col: 0, end_col: 3, first: true, foldable: false, folded: false });
+        assert_eq!(rows[1], WrapRow { line: 0, start_col: 3, end_col: 6, first: false, foldable: false, folded: false });
+        assert_eq!(rows[2].line, 1);
+        assert_eq!(rows[2].start_col, 0);
+        assert_eq!(rows[2].end_col, 3);
+
+        // A hint at a wrap boundary belongs to the following row, so it does
+        // not add width to the row that ends at its column.
+        let mut boundary = HashMap::new();
+        boundary.insert(0, vec![(3, 2)]);
+        let w = WrapLayout::build_with_inlay_widths(&d, 4, &[], &HashSet::new(), &boundary);
+        let rows: Vec<_> = w.rows().to_vec();
+        assert_eq!(rows[0], WrapRow { line: 0, start_col: 0, end_col: 3, first: true, foldable: false, folded: false });
+        assert_eq!(rows[1], WrapRow { line: 0, start_col: 3, end_col: 5, first: false, foldable: false, folded: false });
+        assert_eq!(rows[2], WrapRow { line: 0, start_col: 5, end_col: 6, first: false, foldable: false, folded: false });
+        assert_eq!(rows[3].line, 1);
     }
 
     #[test]

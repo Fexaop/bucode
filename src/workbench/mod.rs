@@ -301,6 +301,8 @@ impl OpenDoc {
         }
         self.inlay_hints = Some((version, hints));
         self.inlay_hints_by_line = by_line;
+        // Inline hint widths participate in word-wrap boundaries.
+        self.wrap_key = None;
     }
 
     pub(super) fn set_code_lenses(&mut self, version: u64, lenses: Vec<CodeLensSpan>) {
@@ -7541,12 +7543,40 @@ impl Workbench {
         if self.docs[idx].wrap_key == Some(key) && self.docs[idx].wrap.is_some() {
             return;
         }
-        let layout = crate::model::viewmap::WrapLayout::build(
-            &self.docs[idx].doc,
-            cols,
-            &self.docs[idx].fold_ranges,
-            &self.docs[idx].folds,
-        );
+        let has_inlays = word_wrap
+            && !self.docs[idx].inlay_hints_by_line.is_empty()
+            && self.docs[idx]
+                .inlay_hints
+                .as_ref()
+                .is_some_and(|(hint_version, _)| *hint_version == version);
+        let layout = if has_inlays {
+            let mut widths: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+            for (line, hints) in &self.docs[idx].inlay_hints_by_line {
+                let mut entries: Vec<(usize, usize)> = hints
+                    .iter()
+                    .map(|hint| (hint.col, editor::inlay_width(hint)))
+                    .collect();
+                if entries.is_empty() {
+                    continue;
+                }
+                entries.sort_unstable_by_key(|entry| entry.0);
+                widths.insert(*line, entries);
+            }
+            crate::model::viewmap::WrapLayout::build_with_inlay_widths(
+                &self.docs[idx].doc,
+                cols,
+                &self.docs[idx].fold_ranges,
+                &self.docs[idx].folds,
+                &widths,
+            )
+        } else {
+            crate::model::viewmap::WrapLayout::build(
+                &self.docs[idx].doc,
+                cols,
+                &self.docs[idx].fold_ranges,
+                &self.docs[idx].folds,
+            )
+        };
         self.docs[idx].wrap = Some(layout);
         self.docs[idx].wrap_key = Some(key);
     }

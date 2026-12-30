@@ -23934,3 +23934,84 @@ fn lsp_selection_range_provider_expands_and_shrinks() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn lsp_inlay_hint_width_participates_in_word_wrap() {
+    let dir = temp_dir("lsp-inlay-wrap");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "wrapme\n").unwrap();
+    let cfg = temp_config("lsp-inlay-wrap");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(
+            r#"{{ "editor.wordWrap": "on", "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#
+        ),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_clients
+                .get(&bucode::model::syntax::Language::Python)
+                .is_some()
+        });
+        assert!(ready, "mock LSP did not start");
+        let wrap_cols = wb(&h, cx).docs[0]
+            .wrap
+            .as_ref()
+            .expect("wrap layout built")
+            .wrap_cols;
+        assert!(wrap_cols >= 8, "unexpected wrap width {wrap_cols}");
+        let mut line = String::from("wrapme");
+        while line.chars().count() < wrap_cols {
+            line.push('x');
+        }
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0]
+                .doc
+                .apply_edit(Position::new(0, 0), Position::new(0, 6), &line);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let version = wb(&h, cx).docs[0].doc.version;
+        assert_eq!(
+            wb(&h, cx).docs[0].wrap.as_ref().unwrap().rows_for_line(0).len(),
+            1,
+            "line of exactly wrap_cols fits on one row before hints"
+        );
+        let wrapped = pump_until(cx, w, &h, timeout, |wb| {
+            let hints_ready = wb.docs[0]
+                .inlay_hints
+                .as_ref()
+                .is_some_and(|(hv, hints)| *hv == version && hints.len() == 1);
+            let wrap_ready = wb.docs[0]
+                .wrap
+                .as_ref()
+                .is_some_and(|wrap| wrap.rows_for_line(0).len() > 1);
+            hints_ready && wrap_ready
+        });
+        assert!(
+            wrapped,
+            "inlay hint width did not wrap the line; status={:?} hints={:?} rows={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].inlay_hints,
+            wb(&h, cx).docs[0]
+                .wrap
+                .as_ref()
+                .map(|wrap| wrap.rows_for_line(0).len())
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

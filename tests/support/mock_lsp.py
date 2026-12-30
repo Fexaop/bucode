@@ -802,6 +802,15 @@ def handle(msg):
                     "paddingRight": True,
                     "data": {"id": "resolve-hint"},
                 })
+            if "wrapme" in line:
+                col = line.find("wrapme") + 3
+                hints.append({
+                    "position": {"line": li, "character": col_utf16(line, col)},
+                    "label": ": HINT",
+                    "kind": 1,
+                    "paddingLeft": True,
+                    "paddingRight": True,
+                })
         send({"jsonrpc": "2.0", "id": mid, "result": hints})
         return
 
