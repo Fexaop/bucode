@@ -418,10 +418,30 @@ const MAX_WHEN_DEPTH: usize = 64;
 const MAX_WHEN_REGEX_BYTES: usize = 1024;
 const WHEN_REGEX_CACHE_LIMIT: usize = 256;
 
-static WHEN_REGEX_CACHE: LazyLock<Mutex<HashMap<String, Option<Arc<regex::Regex>>>>> =
+const WHEN_FANCY_BACKTRACK_LIMIT: usize = 100_000;
+
+/// Compiled `when` regex. The linear-time `regex` crate handles the common
+/// case; patterns with look-around or backreferences (used heavily by GitLens
+/// and GitHub PR view/item `when` clauses) fall back to `fancy-regex` with a
+/// bounded backtracking budget.
+enum WhenRegex {
+    Native(regex::Regex),
+    Fancy(fancy_regex::Regex),
+}
+
+impl WhenRegex {
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            WhenRegex::Native(re) => re.is_match(text),
+            WhenRegex::Fancy(re) => re.is_match(text).unwrap_or(false),
+        }
+    }
+}
+
+static WHEN_REGEX_CACHE: LazyLock<Mutex<HashMap<String, Option<Arc<WhenRegex>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn compile_when_regex(pattern: &str) -> Option<Arc<regex::Regex>> {
+fn compile_when_regex(pattern: &str) -> Option<Arc<WhenRegex>> {
     if pattern.len() > MAX_WHEN_REGEX_BYTES {
         return None;
     }
@@ -433,7 +453,16 @@ fn compile_when_regex(pattern: &str) -> Option<Arc<regex::Regex>> {
             return hit.clone();
         }
     }
-    let compiled = regex::Regex::new(pattern).ok().map(Arc::new);
+    let compiled = if let Ok(re) = regex::Regex::new(pattern) {
+        Some(Arc::new(WhenRegex::Native(re)))
+    } else {
+        let mut builder = fancy_regex::RegexBuilder::new(pattern);
+        builder.backtrack_limit(WHEN_FANCY_BACKTRACK_LIMIT);
+        builder
+            .build()
+            .ok()
+            .map(|re| Arc::new(WhenRegex::Fancy(re)))
+    };
     let mut cache = WHEN_REGEX_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1522,6 +1551,22 @@ mod tests {
         assert!(ctx.eval("editorHasSelection == false"));
         assert!(!ctx.eval("!editorTextFocus || missing"));
         assert!(!ctx.eval("myFlag && (resourceExtname == .rs || myMode == light)"));
+    }
+
+    #[test]
+    fn when_evaluator_supports_lookaround_regexes() {
+        let mut ctx = KeyContext::default();
+        ctx.extra.insert(
+            "webviewItem".into(),
+            serde_json::json!("gitlens:branch+ahead+behind+tracking"),
+        );
+        assert!(ctx.eval(r"webviewItem =~ /gitlens:branch\b(?=.*?\+tracking\b)/"));
+        assert!(!ctx.eval(r"webviewItem =~ /gitlens:branch\b(?!.*?\+tracking\b)/"));
+        assert!(ctx.eval(r"webviewItem =~ /GITLENS:BRANCH\b(?=.*?\+AHEAD\b)/i"));
+        assert!(!ctx.eval(r"webviewItem !~ /gitlens:branch\b(?=.*?\+tracking\b)/"));
+        // Malformed and runaway patterns fail closed.
+        assert!(!ctx.eval(r"webviewItem =~ /(?=unclosed/"));
+        assert!(!ctx.eval(r"webviewItem =~ /(a+)+$/"));
     }
 
     #[test]
