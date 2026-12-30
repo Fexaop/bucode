@@ -7034,8 +7034,7 @@ impl Workbench {
         let mut ctx = self.key_context();
         ctx.extra
             .insert("view".to_string(), serde_json::json!(view_id));
-        let mut order_counter = 1000usize;
-        let all_nodes = self.build_menu_nodes("view/title", &ctx, 0, &mut order_counter);
+        let all_nodes = self.build_menu_nodes("view/title", &ctx, 0);
         let mut inline_nodes = Vec::new();
         let mut overflow_nodes = Vec::new();
         for node in all_nodes {
@@ -7068,7 +7067,10 @@ impl Workbench {
             let mut action_row = div().class("ext-view-actions");
             for node in inline_nodes {
                 let key = node.id_key.clone();
-                let tooltip = node.label.clone();
+                let display_label = node.display_label(true);
+                let tooltip = node
+                    .alt_tooltip(true)
+                    .unwrap_or_else(|| display_label.to_string());
                 let icon_el = node
                     .icon
                     .as_deref()
@@ -7104,15 +7106,26 @@ impl Workbench {
                     );
                 } else if node.enabled {
                     let cmd_click = node.command.clone();
-                    btn = btn.on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.queue_view_command(&cmd_click, cx);
-                    }));
+                    let alt_click = node.alt.clone();
+                    btn = btn.on_click(cx.listener(
+                        move |this, e: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            let use_alt = alt_click
+                                .as_ref()
+                                .is_some_and(|alt| alt.enabled)
+                                && alt_modifier_active(e.up.modifiers);
+                            let command = match (&alt_click, use_alt) {
+                                (Some(alt), true) => alt.command.as_str(),
+                                _ => cmd_click.as_str(),
+                            };
+                            this.queue_view_command(command, cx);
+                        },
+                    ));
                 }
                 if let Some(icon) = icon_el {
                     btn = btn.child(icon);
                 } else {
-                    let short: String = node.label.chars().take(24).collect();
+                    let short: String = display_label.chars().take(24).collect();
                     btn = btn
                         .child(span().class("ext-view-action-label").child(short));
                 }
@@ -8014,11 +8027,77 @@ pub(super) fn serialize_path_uri(path: &Path) -> Value {
     })
 }
 
-fn context_group_parts(group: &str) -> (&str, i64) {
-    match group.split_once('@') {
-        Some((base, order)) => (base, order.trim().parse::<i64>().unwrap_or(0)),
-        None => (group, 0),
+fn context_group_parts(group: &str) -> (&str, f64) {
+    match group.rfind('@') {
+        Some(idx) if idx > 0 => {
+            let base = &group[..idx];
+            let suffix = group[idx + 1..].trim();
+            let order = suffix.parse::<f64>().unwrap_or(0.0);
+            let order = if order.is_finite() && order != 0.0 {
+                order
+            } else {
+                0.0
+            };
+            (base, order)
+        }
+        _ => (group, 0.0),
     }
+}
+
+/// ASCII characters in JS `String.prototype.localeCompare` order (en-US ICU
+/// collation): punctuation, digits, then letters. Case is a tertiary weight so
+/// both cases share a primary rank and lowercase sorts before uppercase.
+const ASCII_COLLATION_ORDER: &[u8] =
+    b" _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz";
+
+static ASCII_COLLATION_PRIMARY: LazyLock<[u16; 128]> = LazyLock::new(|| {
+    let mut ranks = [u16::MAX; 128];
+    for (rank, &ch) in ASCII_COLLATION_ORDER.iter().enumerate() {
+        ranks[ch as usize] = rank as u16;
+        if ch.is_ascii_lowercase() {
+            ranks[ch.to_ascii_uppercase() as usize] = rank as u16;
+        }
+    }
+    ranks
+});
+
+fn ascii_collation_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if !a.is_ascii() || !b.is_ascii() {
+        return a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b));
+    }
+    let ranks = &*ASCII_COLLATION_PRIMARY;
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    for (&x, &y) in ab.iter().zip(bb) {
+        let rx = ranks[x as usize];
+        let ry = ranks[y as usize];
+        if rx != ry {
+            return rx.cmp(&ry);
+        }
+    }
+    let len_cmp = ab.len().cmp(&bb.len());
+    if len_cmp != Ordering::Equal {
+        return len_cmp;
+    }
+    for (&x, &y) in ab.iter().zip(bb) {
+        if x != y {
+            let x_upper = x.is_ascii_uppercase();
+            let y_upper = y.is_ascii_uppercase();
+            if x_upper != y_upper {
+                return if x_upper {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                };
+            }
+        }
+    }
+    Ordering::Equal
+}
+
+fn alt_modifier_active(modifiers: Modifiers) -> bool {
+    modifiers.alt || (cfg!(not(target_os = "macos")) && modifiers.shift)
 }
 
 #[derive(Clone)]
@@ -8029,6 +8108,30 @@ enum MenuOwner {
     ScmMore,
 }
 
+impl MenuOwner {
+    fn render_short_title(&self) -> bool {
+        matches!(self, MenuOwner::ExtView | MenuOwner::EditorTab { .. })
+    }
+}
+
+#[derive(Clone)]
+struct MenuAltAction {
+    command: String,
+    label: String,
+    short_label: Option<String>,
+    enabled: bool,
+}
+
+impl MenuAltAction {
+    fn display_label(&self, render_short_title: bool) -> &str {
+        if render_short_title {
+            self.short_label.as_deref().unwrap_or(&self.label)
+        } else {
+            &self.label
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ContextMenuNode {
     command: String,
@@ -8037,17 +8140,44 @@ struct ContextMenuNode {
     /// contributions in one menu (e.g. a `navigation` action repeated in an
     /// overflow group) get a numeric suffix while the first keeps the raw id.
     id_key: String,
+    /// Full command title (or submenu label). Context menus, SCM menus, and
+    /// tree inline actions render this label.
     label: String,
+    /// Command `shortTitle` when declared. View title and editor title
+    /// toolbars render this label (`renderShortTitle: true` in VS Code).
+    short_label: Option<String>,
     key: String,
     icon: Option<String>,
     extension: Option<String>,
     group: String,
-    order: usize,
     is_extension: bool,
     /// False when a contributed command's `enablement`/`when` gate evaluates
     /// to false (disabled menu rows stay visible but cannot be invoked).
     enabled: bool,
+    alt: Option<MenuAltAction>,
     children: Vec<ContextMenuNode>,
+}
+
+impl ContextMenuNode {
+    fn display_label(&self, render_short_title: bool) -> &str {
+        if render_short_title {
+            self.short_label.as_deref().unwrap_or(&self.label)
+        } else {
+            &self.label
+        }
+    }
+
+    /// Tooltip text for a toolbar item/row. Mirrors VS Code's
+    /// `MenuEntryActionViewItem.getTooltip` alt hint when the alt action is
+    /// available; `None` when no alt action is enabled.
+    fn alt_tooltip(&self, render_short_title: bool) -> Option<String> {
+        let alt = self.alt.as_ref().filter(|alt| alt.enabled)?;
+        Some(format!(
+            "{}\n[Alt] {}",
+            self.display_label(render_short_title),
+            alt.display_label(render_short_title)
+        ))
+    }
 }
 
 const MAX_MENU_SUBMENU_DEPTH: usize = 6;
@@ -8068,12 +8198,30 @@ struct TreeInlineMenuCache<'a> {
 
 impl Workbench {
     fn sort_menu_nodes(nodes: &mut Vec<ContextMenuNode>) {
+        // Mirrors VS Code's `MenuInfo.compareMenuItems`: empty group last,
+        // `navigation` first, lexical group order, numeric priority, then full
+        // command/submenu title; ties keep registration order (stable sort).
         nodes.sort_by(|a, b| {
             let (ga, oa) = context_group_parts(&a.group);
             let (gb, ob) = context_group_parts(&b.group);
-            ga.cmp(gb)
-                .then(oa.cmp(&ob))
-                .then(a.order.cmp(&b.order))
+            let group_order = if ga != gb {
+                if ga.is_empty() {
+                    std::cmp::Ordering::Greater
+                } else if gb.is_empty() {
+                    std::cmp::Ordering::Less
+                } else if ga == "navigation" {
+                    std::cmp::Ordering::Less
+                } else if gb == "navigation" {
+                    std::cmp::Ordering::Greater
+                } else {
+                    ascii_collation_cmp(ga, gb)
+                }
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            group_order
+                .then_with(|| oa.total_cmp(&ob))
+                .then_with(|| ascii_collation_cmp(&a.label, &b.label))
         });
     }
 
@@ -8083,7 +8231,6 @@ impl Workbench {
         menu: &MenuContribution,
         ctx: &crate::model::keymap::KeyContext,
         depth: usize,
-        order_counter: &mut usize,
         occurrences: &mut HashMap<String, usize>,
     ) -> Option<ContextMenuNode> {
         let when = menu.when.as_deref().map(str::trim).unwrap_or("");
@@ -8108,24 +8255,23 @@ impl Workbench {
                 .unwrap_or_else(|| submenu_id.to_string());
             let icon = submenu.and_then(|s| s.icon.clone());
             let children = if depth < MAX_MENU_SUBMENU_DEPTH {
-                self.build_menu_nodes(submenu_id, ctx, depth + 1, order_counter)
+                self.build_menu_nodes(submenu_id, ctx, depth + 1)
             } else {
                 Vec::new()
             };
-            let order = *order_counter;
-            *order_counter += 1;
             return Some(ContextMenuNode {
                 command: String::new(),
                 submenu: Some(submenu_id.to_string()),
                 id_key,
                 label,
+                short_label: None,
                 key: String::new(),
                 icon,
                 extension: Some(ext.id.clone()),
                 group: menu.group.clone().unwrap_or_default(),
-                order,
                 is_extension: true,
                 enabled: true,
+                alt: None,
                 children,
             });
         }
@@ -8143,15 +8289,42 @@ impl Workbench {
         };
         let meta = self.ext_command_metadata(&menu.command);
         let enabled = meta.is_none_or(|cmd| Self::command_contribution_enabled(cmd, ctx));
-        // Menus (toolbar overflow, context menus) prefer shortTitle; the
-        // command palette keeps the full title.
         let label = meta
+            .map(|cmd| cmd.title.clone())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| menu.command.clone());
+        let short_label = meta
             .and_then(|cmd| cmd.short_title.as_deref())
             .map(str::trim)
             .filter(|title| !title.is_empty())
-            .map(str::to_string)
-            .or_else(|| meta.map(|cmd| cmd.title.clone()).filter(|title| !title.is_empty()))
-            .unwrap_or_else(|| menu.command.clone());
+            .map(str::to_string);
+        // VS Code drops an undeclared alt command during manifest conversion;
+        // only declared command metadata can become an alt action.
+        let alt = menu
+            .alt
+            .as_deref()
+            .map(str::trim)
+            .filter(|alt| !alt.is_empty())
+            .and_then(|alt_command| {
+                let alt_meta = self.ext_command_metadata(alt_command)?;
+                let label = if alt_meta.title.trim().is_empty() {
+                    alt_command.to_string()
+                } else {
+                    alt_meta.title.clone()
+                };
+                let short_label = alt_meta
+                    .short_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_string);
+                Some(MenuAltAction {
+                    command: alt_command.to_string(),
+                    label,
+                    short_label,
+                    enabled: Self::command_contribution_enabled(alt_meta, ctx),
+                })
+            });
         let icon = menu
             .icon
             .clone()
@@ -8161,20 +8334,19 @@ impl Workbench {
             .display_for(&menu.command)
             .unwrap_or("")
             .to_string();
-        let order = *order_counter;
-        *order_counter += 1;
         Some(ContextMenuNode {
             command: menu.command.clone(),
             submenu: None,
             id_key,
             label,
+            short_label,
             key,
             icon,
             extension: Some(ext.id.clone()),
             group: menu.group.clone().unwrap_or_default(),
-            order,
             is_extension: true,
             enabled,
+            alt,
             children: Vec::new(),
         })
     }
@@ -8184,7 +8356,6 @@ impl Workbench {
         location: &str,
         ctx: &crate::model::keymap::KeyContext,
         depth: usize,
-        order_counter: &mut usize,
     ) -> Vec<ContextMenuNode> {
         let mut nodes = Vec::new();
         // VS Code's MenuService preserves repeated contributions of the same
@@ -8200,14 +8371,9 @@ impl Workbench {
                 if menu.location != location {
                     continue;
                 }
-                if let Some(node) = self.menu_contribution_node(
-                    ext,
-                    menu,
-                    ctx,
-                    depth,
-                    order_counter,
-                    &mut occurrences,
-                ) {
+                if let Some(node) =
+                    self.menu_contribution_node(ext, menu, ctx, depth, &mut occurrences)
+                {
                     nodes.push(node);
                 }
             }
@@ -8300,7 +8466,6 @@ impl Workbench {
                 node.context_value.as_deref(),
                 node.resource_uri.as_deref(),
             );
-            let mut order_counter = 1000usize;
             let mut occurrences = HashMap::new();
             let mut nodes = Vec::new();
             for (ext, menu) in &cache.candidates {
@@ -8309,7 +8474,6 @@ impl Workbench {
                     menu,
                     &ctx,
                     0,
-                    &mut order_counter,
                     &mut occurrences,
                 ) {
                     nodes.push(menu_node);
@@ -8330,8 +8494,16 @@ impl Workbench {
                 node.handle, menu_node.id_key
             );
             actions.push(
-                self.render_ext_inline_button(menu_node, id, "ext-view-action", ctx, &args, cx)
-                    .into_any_element(),
+                self.render_ext_inline_button(
+                    menu_node,
+                    id,
+                    "ext-view-action",
+                    false,
+                    ctx,
+                    &args,
+                    cx,
+                )
+                .into_any_element(),
             );
         }
         actions
@@ -8414,6 +8586,7 @@ impl Workbench {
                 (MenuOwner::ScmMore, false) => format!("scm-more-{}", node.id_key),
             }
         };
+        let render_short_title = owner.render_short_title();
         let mut row = div()
             .id(row_id)
             .class(if is_submenu {
@@ -8423,12 +8596,19 @@ impl Workbench {
             } else {
                 "menu-row menu-row-disabled"
             });
+        if let Some(tooltip) = node.alt_tooltip(render_short_title) {
+            row = row.title(tooltip);
+        }
         if let Some(icon) = node.icon.as_deref().and_then(|icon| {
             self.ext_command_icon_el(node.extension.as_deref(), icon)
         }) {
             row = row.child(icon);
         }
-        row = row.child(span().class("menu-row-label").child(node.label.clone()));
+        row = row.child(
+            span()
+                .class("menu-row-label")
+                .child(node.display_label(render_short_title).to_string()),
+        );
         if is_submenu {
             row = row.child(
                 div()
@@ -8458,13 +8638,19 @@ impl Workbench {
         } else if node.enabled {
             let click_command = node.command.clone();
             let is_extension = node.is_extension;
+            let alt_action = node.alt.clone();
             let click_owner = owner.clone();
-            row = row.on_click(cx.listener(move |this, _, window, cx| {
+            row = row.on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 cx.stop_propagation();
+                let alt_command = alt_action
+                    .as_ref()
+                    .filter(|alt| alt.enabled && alt_modifier_active(e.up.modifiers))
+                    .map(|alt| alt.command.as_str());
+                let command = alt_command.unwrap_or(click_command.as_str());
                 match &click_owner {
                     MenuOwner::ExtView => {
                         this.ext_view_menu = None;
-                        this.queue_view_command(&click_command, cx);
+                        this.queue_view_command(command, cx);
                         return;
                     }
                     MenuOwner::Context(_) => {
@@ -8490,11 +8676,11 @@ impl Workbench {
                     this.focus_editor_group(*group);
                     this.activate_doc(*doc);
                 }
-                if is_extension {
+                if is_extension || alt_command.is_some() {
                     let args = this.menu_click_args(&click_owner);
-                    this.run_extension_command_with_args(&click_command, args, cx);
+                    this.run_extension_command_with_args(command, args, cx);
                 } else {
-                    this.execute_command(&click_command, window, cx);
+                    this.execute_command(command, window, cx);
                 }
             }));
         }
@@ -8610,8 +8796,7 @@ impl Workbench {
         y: f32,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut order_counter = 1000usize;
-        let nodes = self.build_menu_nodes(location, ctx, 0, &mut order_counter);
+        let nodes = self.build_menu_nodes(location, ctx, 0);
         if nodes.is_empty() {
             return false;
         }
@@ -8634,6 +8819,7 @@ impl Workbench {
         node: &ContextMenuNode,
         id: String,
         class: &'static str,
+        render_short_title: bool,
         ctx: &crate::model::keymap::KeyContext,
         args: &[Value],
         cx: &mut Context<Self>,
@@ -8643,13 +8829,17 @@ impl Workbench {
         } else {
             format!("{class} action-disabled")
         };
-        let mut btn = div().id(id.clone()).class(class).title(node.label.clone());
+        let display_label = node.display_label(render_short_title);
+        let tooltip = node
+            .alt_tooltip(render_short_title)
+            .unwrap_or_else(|| display_label.to_string());
+        let mut btn = div().id(id.clone()).class(class).title(tooltip);
         if let Some(icon_el) = node.icon.as_deref().and_then(|icon| {
             self.ext_command_icon_el(node.extension.as_deref(), icon)
         }) {
             btn = btn.child(icon_el);
         } else {
-            let short: String = node.label.chars().take(24).collect();
+            let short: String = display_label.chars().take(24).collect();
             btn = btn.child(span().class("ext-view-action-label").child(short));
         }
         if let Some(submenu_id) = node.submenu.clone() {
@@ -8677,16 +8867,18 @@ impl Workbench {
             );
         } else if !node.command.is_empty() && node.enabled {
             let click_command = node.command.clone();
+            let alt_action = node.alt.clone();
             let click_args = args.to_vec();
             btn = btn.on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.run_extension_command_with_args(
-                        &click_command,
-                        click_args.clone(),
-                        cx,
-                    );
+                    let alt_command = alt_action
+                        .as_ref()
+                        .filter(|alt| alt.enabled && alt_modifier_active(e.modifiers))
+                        .map(|alt| alt.command.as_str());
+                    let command = alt_command.unwrap_or(click_command.as_str());
+                    this.run_extension_command_with_args(command, click_args.clone(), cx);
                 }),
             );
         } else {
@@ -8739,8 +8931,7 @@ impl Workbench {
         class: &'static str,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut order_counter = 1000usize;
-        let nodes = self.build_menu_nodes(location, ctx, 0, &mut order_counter);
+        let nodes = self.build_menu_nodes(location, ctx, 0);
         let mut actions = Vec::new();
         for node in nodes {
             let base = context_group_parts(&node.group).0;
@@ -8753,7 +8944,7 @@ impl Workbench {
             }
             let id = format!("{id_prefix}-{key}");
             actions.push(
-                self.render_ext_inline_button(&node, id, class, ctx, args, cx)
+                self.render_ext_inline_button(&node, id, class, false, ctx, args, cx)
                     .into_any_element(),
             );
         }
@@ -8823,8 +9014,7 @@ impl Workbench {
     ) -> Div {
         let ctx = self.editor_title_context_for_doc(doc_idx);
         let args = self.editor_title_args_for_doc(doc_idx);
-        let mut order_counter = 1000usize;
-        let nodes = self.build_menu_nodes("editor/title", &ctx, 0, &mut order_counter);
+        let nodes = self.build_menu_nodes("editor/title", &ctx, 0);
         for node in nodes {
             let base = context_group_parts(&node.group).0;
             if base != "navigation" && base != "inline" {
@@ -8839,6 +9029,7 @@ impl Workbench {
                 &node,
                 id,
                 "tabs-action editor-title-action",
+                true,
                 &ctx,
                 &args,
                 cx,
@@ -8853,8 +9044,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let ctx = self.editor_title_context_for_doc(self.editor_title_group_doc(group));
-        let mut order_counter = 1000usize;
-        let nodes = self.build_menu_nodes("editor/title", &ctx, 0, &mut order_counter);
+        let nodes = self.build_menu_nodes("editor/title", &ctx, 0);
         let open_submenus = self.editor_tab_menu_submenus.clone();
         let mut rows = Vec::new();
         for node in nodes {
@@ -8880,8 +9070,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let ctx = self.scm_title_context();
-        let mut order_counter = 1000usize;
-        let nodes = self.build_menu_nodes("scm/title", &ctx, 0, &mut order_counter);
+        let nodes = self.build_menu_nodes("scm/title", &ctx, 0);
         let open_submenus = self.scm_more_submenus.clone();
         let mut rows = Vec::new();
         for node in nodes {
@@ -9064,7 +9253,7 @@ impl Workbench {
         };
 
         let mut nodes: Vec<ContextMenuNode> = Vec::new();
-        for (order, (command, group)) in builtin_defs.iter().enumerate() {
+        for (command, group) in builtin_defs.iter() {
             // Explorer cut/copy/paste mirror VS Code's context-key guards:
             // the root cannot be cut/copied/renamed/deleted, and Paste only
             // appears on folders once a resource is on the Explorer clipboard.
@@ -9086,19 +9275,19 @@ impl Workbench {
                     submenu: None,
                     id_key: cmd.id.to_string(),
                     label: cmd.title.to_string(),
+                    short_label: None,
                     key: cmd.keybinding.unwrap_or("").to_string(),
                     icon: None,
                     extension: None,
                     group: (*group).to_string(),
-                    order,
                     is_extension: false,
                     enabled: true,
+                    alt: None,
                     children: Vec::new(),
                 });
             }
         }
-        let mut extension_order = 1000usize;
-        nodes.extend(self.build_menu_nodes(location, &ctx, 0, &mut extension_order));
+        nodes.extend(self.build_menu_nodes(location, &ctx, 0));
         Self::sort_menu_nodes(&mut nodes);
 
         let entry_count = nodes.len();
@@ -9149,11 +9338,10 @@ impl Workbench {
         let mut ctx = self.key_context();
         ctx.extra
             .insert("view".to_string(), serde_json::json!(state.view_id));
-        let mut order_counter = 1000usize;
         let nodes: Vec<ContextMenuNode> = if let Some(root) = state.root_submenu.as_deref() {
-            self.build_menu_nodes(root, &ctx, 0, &mut order_counter)
+            self.build_menu_nodes(root, &ctx, 0)
         } else {
-            let all = self.build_menu_nodes("view/title", &ctx, 0, &mut order_counter);
+            let all = self.build_menu_nodes("view/title", &ctx, 0);
             all.into_iter()
                 .filter(|node| {
                     let base = context_group_parts(&node.group).0;
@@ -10372,14 +10560,14 @@ mod tests {
         assert!(!wb.extension_command_enabled("meta.whenDisabled", &ctx));
         assert!(wb.extension_command_enabled("workbench.action.closeEditor", &ctx));
 
-        let mut counter = 0;
-        let nodes = wb.build_menu_nodes("view/title", &ctx, 0, &mut counter);
+        let nodes = wb.build_menu_nodes("view/title", &ctx, 0);
         assert_eq!(nodes.len(), 3);
         let visible = nodes
             .iter()
             .find(|node| node.command == "meta.visible")
             .unwrap();
-        assert_eq!(visible.label, "Fmt");
+        assert_eq!(visible.label, "Format Thing");
+        assert_eq!(visible.short_label.as_deref(), Some("Fmt"));
         assert!(visible.enabled);
         let disabled = nodes
             .iter()
@@ -10391,8 +10579,203 @@ mod tests {
             .iter()
             .find(|node| node.command == "meta.whenDisabled")
             .unwrap();
-        assert_eq!(when_off.label, "When Off");
+        assert_eq!(when_off.label, "When Disabled");
+        assert_eq!(when_off.short_label.as_deref(), Some("When Off"));
         assert!(!when_off.enabled);
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn menu_group_parts_follow_vscode_priority_parsing() {
+        assert_eq!(context_group_parts("navigation@1"), ("navigation", 1.0));
+        assert_eq!(
+            context_group_parts("1_modification@-104"),
+            ("1_modification", -104.0)
+        );
+        assert_eq!(context_group_parts("1_modification@1.5"), ("1_modification", 1.5));
+        assert_eq!(context_group_parts("x@+1"), ("x", 1.0));
+        assert_eq!(context_group_parts("x@a@2"), ("x@a", 2.0));
+        assert_eq!(context_group_parts("@2"), ("@2", 0.0));
+        assert_eq!(context_group_parts("x@"), ("x", 0.0));
+        assert_eq!(context_group_parts("x@nope"), ("x", 0.0));
+        assert_eq!(context_group_parts("x@Infinity"), ("x", 0.0));
+        assert_eq!(context_group_parts("plain"), ("plain", 0.0));
+        assert_eq!(context_group_parts(""), ("", 0.0));
+    }
+
+    #[test]
+    fn ascii_menu_collation_matches_vscode_locale_order() {
+        let mut values = vec![
+            "apple", "a-b", "a_b", "@", "0", "a", "A", "aB", "Ab", "AA", "Aa", "aa",
+            "aA", "z", "Z", "_x", "-x", "~x", "$x",
+        ];
+        values.sort_by(|a, b| ascii_collation_cmp(a, b));
+        assert_eq!(
+            values,
+            vec![
+                "_x", "-x", "@", "~x", "$x", "0", "a", "A", "a_b", "a-b", "aa", "aA",
+                "Aa", "AA", "aB", "Ab", "apple", "z", "Z"
+            ]
+        );
+    }
+
+    #[test]
+    fn menu_sort_orders_like_vscode() {
+        let node = |command: &str, label: &str, short_label: Option<&str>, group: &str| {
+            ContextMenuNode {
+                command: command.to_string(),
+                submenu: None,
+                id_key: command.to_string(),
+                label: label.to_string(),
+                short_label: short_label.map(str::to_string),
+                key: String::new(),
+                icon: None,
+                extension: None,
+                group: group.to_string(),
+                is_extension: false,
+                enabled: true,
+                alt: None,
+                children: Vec::new(),
+            }
+        };
+        let mut nodes = vec![
+            node("empty_b", "B", None, ""),
+            node("mod_high", "M", None, "1_modification@10"),
+            node("nav_high", "Nav B", None, "navigation@10"),
+            node("lower_group", "Lower Group", None, "a_group"),
+            node("upper_group", "Upper Group", None, "Z_group"),
+            node("mod_negative", "N", None, "1_modification@-1"),
+            node("empty_a", "A", None, ""),
+            node("nav_low", "Nav A", None, "navigation@-2.5"),
+            node("mod_decimal", "D", None, "1_modification@1.5"),
+            node("title_b", "beta", None, "2_ties@1"),
+            node("title_a", "Alpha", None, "2_ties@1"),
+            node(
+                "same_first",
+                "Same",
+                Some("ZZZ Short"),
+                "2_ties@2",
+            ),
+            node(
+                "same_second",
+                "Same",
+                Some("AAA Short"),
+                "2_ties@2",
+            ),
+            node("same_upper", "SAME", None, "2_ties@2"),
+            node("underscore", "x", None, "_group@1"),
+            node("dash", "x", None, "-group@1"),
+        ];
+        Workbench::sort_menu_nodes(&mut nodes);
+        let order: Vec<&str> = nodes.iter().map(|node| node.command.as_str()).collect();
+        assert_eq!(
+            order,
+            vec![
+                "nav_low",
+                "nav_high",
+                "underscore",
+                "dash",
+                "mod_negative",
+                "mod_decimal",
+                "mod_high",
+                "title_a",
+                "title_b",
+                "same_first",
+                "same_second",
+                "same_upper",
+                "lower_group",
+                "upper_group",
+                "empty_a",
+                "empty_b",
+            ]
+        );
+    }
+
+    #[test]
+    fn menu_alt_actions_use_declared_command_metadata() {
+        use crate::services::exthost::MenuContribution;
+
+        let (mut wb, cfg) = test_workbench("menu-alt");
+        let menu = |command: &str, alt: Option<&str>, group: &str| MenuContribution {
+            location: "view/title".to_string(),
+            command: command.to_string(),
+            group: Some(group.to_string()),
+            alt: alt.map(str::to_string),
+            extension: Some("acme.alt".to_string()),
+            ..Default::default()
+        };
+        let mut ext = extension_fixture("acme.alt", Vec::new(), Vec::new());
+        ext.menus = vec![
+            menu("alt.primary", Some("alt.secondary"), "navigation@1"),
+            menu("alt.disabledAlt", Some("alt.off"), "navigation@2"),
+            menu("alt.undeclaredAlt", Some("alt.missing"), "navigation@3"),
+            menu("alt.plain", None, "navigation@4"),
+            menu("alt.unknown", None, "navigation@5"),
+        ];
+        let command = |id: &str, title: &str, short: Option<&str>, enablement: Option<&str>| {
+            CommandContribution {
+                command: id.to_string(),
+                title: title.to_string(),
+                short_title: short.map(str::to_string),
+                enablement: enablement.map(str::to_string),
+                extension: Some("acme.alt".to_string()),
+                ..Default::default()
+            }
+        };
+        let commands = vec![
+            command("alt.primary", "Primary Full", Some("Primary Short"), None),
+            command("alt.secondary", "Alt Full", Some("Alt Short"), None),
+            command("alt.disabledAlt", "Disabled Alt Primary", None, None),
+            command("alt.off", "Alt Off", Some("Off Short"), Some("isWeb")),
+            command("alt.plain", "Plain Full", None, None),
+        ];
+        wb.on_exthost_ready(vec![ext], commands);
+        let ctx = wb.key_context();
+        let nodes = wb.build_menu_nodes("view/title", &ctx, 0);
+        let node = |command: &str| {
+            nodes
+                .iter()
+                .find(|node| node.command == command)
+                .expect("menu node")
+        };
+
+        let primary = node("alt.primary");
+        assert_eq!(primary.label, "Primary Full");
+        assert_eq!(primary.short_label.as_deref(), Some("Primary Short"));
+        assert_eq!(primary.display_label(false), "Primary Full");
+        assert_eq!(primary.display_label(true), "Primary Short");
+        let alt = primary.alt.as_ref().expect("declared alt action");
+        assert_eq!(alt.command, "alt.secondary");
+        assert_eq!(alt.label, "Alt Full");
+        assert_eq!(alt.short_label.as_deref(), Some("Alt Short"));
+        assert_eq!(alt.display_label(false), "Alt Full");
+        assert_eq!(alt.display_label(true), "Alt Short");
+        assert!(alt.enabled);
+        assert_eq!(
+            primary.alt_tooltip(false).as_deref(),
+            Some("Primary Full\n[Alt] Alt Full")
+        );
+        assert_eq!(
+            primary.alt_tooltip(true).as_deref(),
+            Some("Primary Short\n[Alt] Alt Short")
+        );
+
+        let disabled_alt = node("alt.disabledAlt");
+        let alt = disabled_alt.alt.as_ref().expect("disabled alt exists");
+        assert!(!alt.enabled);
+        assert!(disabled_alt.alt_tooltip(false).is_none());
+
+        assert!(node("alt.undeclaredAlt").alt.is_none());
+        let plain = node("alt.plain");
+        assert_eq!(plain.label, "Plain Full");
+        assert!(plain.short_label.is_none());
+        assert_eq!(plain.display_label(true), "Plain Full");
+        assert!(plain.alt.is_none());
+        let unknown = node("alt.unknown");
+        assert_eq!(unknown.label, "alt.unknown");
+        assert!(unknown.short_label.is_none());
 
         drop(wb);
         let _ = std::fs::remove_dir_all(&cfg);

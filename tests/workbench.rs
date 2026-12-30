@@ -16076,17 +16076,23 @@ fn extension_tree_views_and_webview_panel_message_passing() {
             "contributes": {
                 "commands": [
                     { "command": "demo.treePing", "title": "Tree Ping" },
-                    { "command": "demo.rowInline", "title": "Run Tree Row", "icon": "$(play)" },
+                    { "command": "demo.rowInline", "title": "Run Tree Row", "shortTitle": "Run", "icon": "$(play)" },
+                    { "command": "demo.rowInlineAlt", "title": "Run Alt Tree Row" },
                     { "command": "demo.rowChildInline", "title": "Child Action" },
                     { "command": "demo.rowDisabled", "title": "Disabled Row Action", "enablement": "false" },
                     { "command": "demo.rowWrongView", "title": "Wrong View Action" },
                     { "command": "demo.rowContext", "title": "Tree Context Action" },
+                    { "command": "demo.viewInline", "title": "View Inline Full", "shortTitle": "View Short" },
+                    { "command": "demo.viewInlineAlt", "title": "View Inline Alt Full", "shortTitle": "View Alt Short" },
                     { "command": "demo.openWebview", "title": "Open Demo Webview" },
                     { "command": "demo.disposeWebview", "title": "Dispose Demo Webview" }
                 ],
                 "menus": {
+                    "view/title": [
+                        { "command": "demo.viewInline", "when": "view == demo.explorer", "group": "navigation@1", "alt": "demo.viewInlineAlt" }
+                    ],
                     "view/item/context": [
-                        { "command": "demo.rowInline", "when": "view == demo.explorer && viewItem == folder:root", "group": "inline@1" },
+                        { "command": "demo.rowInline", "when": "view == demo.explorer && viewItem == folder:root", "group": "inline@1", "alt": "demo.rowInlineAlt" },
                         { "command": "demo.rowDisabled", "when": "view == demo.explorer && viewItem == folder:root", "group": "inline@2" },
                         { "command": "demo.rowChildInline", "when": "view == demo.explorer && viewItem == child", "group": "navigation@1" },
                         { "command": "demo.rowWrongView", "when": "view == demo.main && viewItem == child", "group": "inline@1" },
@@ -16160,6 +16166,9 @@ exports.activate = function (context) {
   context.subscriptions.push(vscode.commands.registerCommand('demo.rowInline', (arg) => {
     vscode.window.showInformationMessage('row-inline:' + treeArgLabel(arg));
   }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.rowInlineAlt', (arg) => {
+    vscode.window.showInformationMessage('row-inline-alt:' + treeArgLabel(arg));
+  }));
   context.subscriptions.push(vscode.commands.registerCommand('demo.rowChildInline', (arg) => {
     vscode.window.showInformationMessage('row-child:' + treeArgLabel(arg));
   }));
@@ -16171,6 +16180,12 @@ exports.activate = function (context) {
   }));
   context.subscriptions.push(vscode.commands.registerCommand('demo.rowContext', (arg) => {
     vscode.window.showInformationMessage('row-context:' + treeArgLabel(arg));
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.viewInline', () => {
+    vscode.window.showInformationMessage('view-inline-ran');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.viewInlineAlt', () => {
+    vscode.window.showInformationMessage('view-inline-alt-ran');
   }));
   let currentPanel;
   context.subscriptions.push(vscode.commands.registerCommand('demo.openWebview', () => {
@@ -16252,6 +16267,49 @@ exports.activate = function (context) {
         };
         assert!(cx.element_bounds(w, "ext-view-demo.explorer").is_some());
         assert!(cx.element_bounds(w, "ext-tree-demo.explorer").is_some());
+        // view/title inline actions return a command string; shift-click runs
+        // the alt command instead.
+        let view_inline_id = "ext-view-action-demo.explorer-demo.viewInline";
+        let view_inline = cx
+            .element_bounds(w, view_inline_id)
+            .expect("view title inline action");
+        cx.simulate_click(w, view_inline.origin.x + 5.0, view_inline.origin.y + 5.0);
+        cx.draw(w);
+        let view_inline_ran = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("view-inline-ran"))
+        });
+        assert!(
+            view_inline_ran,
+            "view title inline action did not run; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        cx.draw(w);
+        let view_inline = cx
+            .element_bounds(w, view_inline_id)
+            .expect("view title inline action after redraw");
+        cx.simulate_click_with(
+            w,
+            view_inline.origin.x + 5.0,
+            view_inline.origin.y + 5.0,
+            false,
+            true,
+        );
+        cx.draw(w);
+        let view_inline_alt_ran = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("view-inline-alt-ran"))
+        });
+        assert!(
+            view_inline_alt_ran,
+            "view title inline alt action did not run; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        cx.draw(w);
         let root_id = format!("ext-tree-item-demo.explorer-{root_handle}");
         let leaf_id = format!("ext-tree-item-demo.explorer-{leaf_handle}");
         let root_row = cx.element_bounds(w, &root_id).expect("root tree row");
@@ -16324,6 +16382,31 @@ exports.activate = function (context) {
                 .expanded
                 .contains("root-folder"),
             "inline action click toggled its collapsible tree row"
+        );
+
+        // Shift-click runs the inline action's alt command with the same
+        // revived TreeItem argument.
+        let root_inline_alt = cx
+            .element_bounds(w, &root_inline_id)
+            .expect("root inline action after redraw");
+        cx.simulate_click_with(
+            w,
+            root_inline_alt.origin.x + 5.0,
+            root_inline_alt.origin.y + 5.0,
+            false,
+            true,
+        );
+        cx.draw(w);
+        let row_inline_alt_ran = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("row-inline-alt:Root Folder"))
+        });
+        assert!(
+            row_inline_alt_ran,
+            "tree row inline alt action did not run with revived argument; output={:?}",
+            wb(&h, cx).lsp_output
         );
 
         cx.simulate_click(w, root_row.origin.x + 60.0, root_row.origin.y + 10.0);
@@ -18217,9 +18300,11 @@ fn extension_menus_filter_palette_and_drive_editor_and_explorer_context_menus() 
                     { "command": "menu.enableHidden", "title": "Menu Enable Hidden" },
                     { "command": "menu.hidden", "title": "Hidden Action" },
                     { "command": "menu.palette", "title": "Palette Conditional Action" },
-                    { "command": "menu.editor", "title": "Editor Context Action" },
+                    { "command": "menu.editor", "title": "Editor Context Action", "shortTitle": "Editor Short" },
+                    { "command": "menu.editorAlt", "title": "Editor Alt Action" },
                     { "command": "menu.rustOnly", "title": "Rust Only Action" },
                     { "command": "menu.explorer", "title": "Explorer File Action" },
+                    { "command": "menu.explorerAlt", "title": "Explorer Alt Action" },
                     { "command": "menu.folderOnly", "title": "Explorer Folder Action" }
                 ],
                 "menus": {
@@ -18228,12 +18313,12 @@ fn extension_menus_filter_palette_and_drive_editor_and_explorer_context_menus() 
                         { "command": "menu.palette", "when": "sample.palette" }
                     ],
                     "editor/context": [
-                        { "command": "menu.editor", "when": "resourceLangId == python && editorTextFocus", "group": "1_modification" },
+                        { "command": "menu.editor", "when": "resourceLangId == python && editorTextFocus", "group": "1_modification", "alt": "menu.editorAlt" },
                         { "command": "menu.rustOnly", "when": "resourceLangId == rust", "group": "1_modification" },
                         { "command": "menu.enableHidden", "when": "false", "group": "9_hidden" }
                     ],
                     "explorer/context": [
-                        { "command": "menu.explorer", "when": "explorerResourceIsFolder == false && resourceExtname == .py", "group": "1_modification" },
+                        { "command": "menu.explorer", "when": "explorerResourceIsFolder == false && resourceExtname == .py", "group": "1_modification", "alt": "menu.explorerAlt" },
                         { "command": "menu.folderOnly", "when": "explorerResourceIsFolder", "group": "2_folder" }
                     ]
                 }
@@ -18261,11 +18346,20 @@ exports.activate = async function (context) {
     const target = uri && uri.fsPath ? uri.fsPath : 'none';
     vscode.window.showInformationMessage('editor-ctx:' + target);
   }));
+  context.subscriptions.push(vscode.commands.registerCommand('menu.editorAlt', (uri) => {
+    const target = uri && uri.fsPath ? uri.fsPath : 'none';
+    vscode.window.showInformationMessage('editor-alt:' + target);
+  }));
   context.subscriptions.push(vscode.commands.registerCommand('menu.rustOnly', () => {}));
   context.subscriptions.push(vscode.commands.registerCommand('menu.explorer', (uri) => {
     const kind = uri instanceof vscode.Uri ? 'uri' : 'plain';
     const target = uri && uri.fsPath ? uri.fsPath : 'none';
     vscode.window.showInformationMessage('explorer-ctx:' + kind + ':' + target);
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('menu.explorerAlt', (uri) => {
+    const kind = uri instanceof vscode.Uri ? 'uri' : 'plain';
+    const target = uri && uri.fsPath ? uri.fsPath : 'none';
+    vscode.window.showInformationMessage('explorer-alt:' + kind + ':' + target);
   }));
   context.subscriptions.push(vscode.commands.registerCommand('menu.folderOnly', (uri) => {
     const target = uri && uri.fsPath ? uri.fsPath : 'none';
@@ -18382,14 +18476,14 @@ exports.activate = async function (context) {
             cx.element_bounds(w, "context-menu-ext-menu.enableHidden").is_none(),
             "false editor/context when clause did not filter command"
         );
-        // Groups are ordered lexicographically by their base name:
-        // 1_modification < 9_cutcopypaste < navigation.
+        // VS Code menu order: navigation first, then lexical base groups
+        // (1_modification < 9_cutcopypaste), empty group last.
         assert!(
-            editor_item.origin.y < copy_item.origin.y && copy_item.origin.y < go_def.origin.y,
-            "context menu groups not sorted: editor={} copy={} go={}",
+            go_def.origin.y < editor_item.origin.y && editor_item.origin.y < copy_item.origin.y,
+            "context menu groups not sorted: go={} editor={} copy={}",
+            go_def.origin.y,
             editor_item.origin.y,
-            copy_item.origin.y,
-            go_def.origin.y
+            copy_item.origin.y
         );
         cx.simulate_click(
             w,
@@ -18407,6 +18501,34 @@ exports.activate = async function (context) {
         assert!(
             editor_ran,
             "editor context command did not run with active URI; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // Shift-click (Linux alt modifier) runs the contributed alt command
+        // with the same contextual URI argument.
+        cx.simulate_button(w, vp.origin.x + 120.0, vp.origin.y + 80.0, MouseButton::Right);
+        cx.draw(w);
+        let alt_editor_item = cx
+            .element_bounds(w, "context-menu-ext-menu.editor")
+            .expect("contributed editor/context item for alt click");
+        cx.simulate_click_with(
+            w,
+            alt_editor_item.origin.x + 20.0,
+            alt_editor_item.origin.y + 12.0,
+            false,
+            true,
+        );
+        cx.draw(w);
+        let editor_alt_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("editor-alt:") && line.contains("sample.py"))
+        });
+        assert!(
+            editor_alt_ran,
+            "alt-click did not run the alt command with active URI; output={:?}",
             wb(&h, cx).lsp_output
         );
 
