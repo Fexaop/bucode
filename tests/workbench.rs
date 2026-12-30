@@ -13509,6 +13509,11 @@ exports.activate = function (context) {
         assert!(cx
             .element_bounds(w, &format!("webview-status-{panel_id}"))
             .is_some());
+        let panel_status = wb(&h, cx).status_message.clone().unwrap_or_default();
+        assert!(
+            !panel_status.contains("Webview message") && !panel_status.contains("pong"),
+            "webview message payload leaked into global status bar: {panel_status:?}"
+        );
         assert!(wb(&h, cx)
             .debug
             .output
@@ -13677,6 +13682,11 @@ exports.activate = function () {
         assert!(cx
             .element_bounds(w, "webview-view-status-demo.explorerView")
             .is_some());
+        let view_status = wb(&h, cx).status_message.clone().unwrap_or_default();
+        assert!(
+            !view_status.contains("Webview view message") && !view_status.contains("pong"),
+            "webview view message payload leaked into global status bar: {view_status:?}"
+        );
         let output = wb(&h, cx).lsp_output.clone();
         assert!(
             output

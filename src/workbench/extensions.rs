@@ -3718,8 +3718,10 @@ impl Workbench {
                 if let Some(panel) = self.ext_webviews.get_mut(&panel_id) {
                     push_bounded_webview_history(&mut panel.received_messages, message);
                 }
+                // Message chatter stays in the panel's own status strip and
+                // the Output log; the global status bar must not be replaced
+                // by every webview RPC payload.
                 self.push_output(format!("[webview {panel_id}] {summary}"));
-                self.status_message = Some(format!("Webview message: {summary}"));
             }
             ExtHostEvent::WebviewReveal { panel_id } => {
                 if self.ext_webviews.contains_key(&panel_id) {
@@ -3756,8 +3758,9 @@ impl Workbench {
                 if let Some(view) = self.ext_webview_views.get_mut(&view_id) {
                     push_bounded_webview_history(&mut view.received_messages, message);
                 }
+                // Same for webview views: the view renders its own bounded
+                // message strip and Output logs the traffic.
                 self.push_output(format!("[webview view {view_id}] {summary}"));
-                self.status_message = Some(format!("Webview view message: {summary}"));
             }
             ExtHostEvent::WebviewViewShow { view_id } => {
                 self.focus_extension_view(&view_id, false, cx);
