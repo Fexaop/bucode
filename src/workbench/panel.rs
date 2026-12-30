@@ -3155,6 +3155,35 @@ impl Workbench {
                     .as_ref()
                     .map(|view| view.model.mouse_tracking())
                     .unwrap_or(false);
+                if !tracking
+                    && e.button == MouseButton::Left
+                    && e.modifiers.control
+                    && !e.modifiers.shift
+                {
+                    let uri = {
+                        let Some(view) = this.terminal.as_ref() else {
+                            return;
+                        };
+                        let Some(bounds) = window.bounds_of("terminal") else {
+                            return;
+                        };
+                        let rel_x = e.position.x.0 - bounds.origin.x;
+                        let rel_y = e.position.y.0 - bounds.origin.y;
+                        let (row, col) = terminal_cell_at(view, rel_x, rel_y, term_char_w);
+                        view.model.hyperlink_at(row, col).map(str::to_string)
+                    };
+                    if let Some(uri) = uri {
+                        match super::extensions::open_external_uri(&uri) {
+                            Ok(()) => this.status_message = Some(format!("Opened externally: {uri}")),
+                            Err(err) => this.status_message = Some(format!("Failed to open URI: {err}")),
+                        }
+                        if let Some(view) = this.terminal.as_mut() {
+                            view.menu_pos = None;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                }
                 if tracking && !e.modifiers.shift {
                     if let Some((row, col)) =
                         this.terminal_mouse_cell_at(e.position, window, term_char_w)
@@ -3751,6 +3780,7 @@ struct TermStyleKey {
     fg: TermColor,
     bg: TermColor,
     flags: u8,
+    link: bool,
 }
 
 fn term_style_key(
@@ -3768,6 +3798,7 @@ fn term_style_key(
             fg: TermColor::Default,
             bg: TermColor::Default,
             flags: 0,
+            link: false,
         };
     }
     let (fg, bg) = if cell.inverse {
@@ -3784,6 +3815,7 @@ fn term_style_key(
         flags: (cell.bold as u8)
             | ((cell.italic as u8) << 1)
             | ((cell.underline as u8) << 2),
+        link: cell.link != 0,
     }
 }
 
@@ -3847,6 +3879,9 @@ fn cell_style(
     }
     if cell.underline {
         classes.push("term-underline".into());
+    }
+    if cell.link != 0 {
+        classes.push("term-link".into());
     }
     (classes.join(" "), fg_css, bg_css)
 }

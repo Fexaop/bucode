@@ -2707,6 +2707,7 @@ html, body {
 .term-bold { font-weight: 700; }
 .term-italic { font-style: italic; }
 .term-underline { text-decoration: underline; }
+.term-link { text-decoration: underline; color: #3794ff; cursor: pointer; }
 
 .term-selected {
   background: var(--selection) !important;

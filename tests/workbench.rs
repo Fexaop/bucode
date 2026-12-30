@@ -13048,6 +13048,49 @@ printf '%s' "$line" | od -An -tx1 | tr -d ' \n'"#;
 }
 
 #[test]
+#[cfg(unix)]
+fn terminal_hyperlink_ctrl_click_invokes_external_opener() {
+    let dir = temp_dir("term-hyperlink");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("term-hyperlink");
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let script = r#"printf '\033]8;;ftp://example.com\033\\LINK\033]8;;\033\\\n'
+sleep 2"#;
+        h.update(cx, |wb, _, cx| {
+            wb.start_terminal_command(
+                vec!["/bin/sh".into(), "-c".into(), script.into()],
+                Some(dir.clone()),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.screen_text().contains("LINK"))
+        });
+        assert!(
+            ready,
+            "terminal did not print LINK: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        let bounds = cx.element_bounds(w, "terminal").expect("terminal bounds");
+        cx.simulate_click_with(w, bounds.origin.x + 3.0, bounds.origin.y + 8.0, true, false);
+        cx.draw(w);
+        let status = wb(&h, cx).status_message.clone().unwrap_or_default();
+        assert!(
+            status.contains("Failed to open URI") && status.contains("ftp"),
+            "unexpected status after ctrl-click: {status:?}"
+        );
+    });
+}
+
+#[test]
 fn terminal_ctrl_backtick_default_shell_accepts_typing() {
     let dir = temp_dir("term-default-shell");
     let file = dir.join("a.txt");
