@@ -144,6 +144,8 @@ pub struct ServerCapabilities {
     pub document_color: bool,
     pub selection_range: bool,
     pub linked_editing: bool,
+    pub call_hierarchy: bool,
+    pub type_hierarchy: bool,
     pub folding_range: bool,
     pub semantic_tokens: SemanticTokensCapability,
     pub inlay_hint: bool,
@@ -178,6 +180,8 @@ impl Default for ServerCapabilities {
             document_color: true,
             selection_range: true,
             linked_editing: true,
+            call_hierarchy: true,
+            type_hierarchy: true,
             folding_range: true,
             semantic_tokens: SemanticTokensCapability::default(),
             inlay_hint: true,
@@ -580,6 +584,18 @@ impl ServerCapabilities {
                     lsp_types::LinkedEditingRangeServerCapabilities::Simple(false)
                 )
             });
+        out.call_hierarchy = typed
+            .call_hierarchy_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(
+                    provider,
+                    lsp_types::CallHierarchyServerCapability::Simple(false)
+                )
+            });
+        // `lsp_types::ServerCapabilities` has no type-hierarchy provider field,
+        // so gate on the raw capability key (permissive unless explicitly false).
+        out.type_hierarchy = map.is_none_or(|map| capability_key_enabled(map, "typeHierarchyProvider"));
         out.semantic_tokens = semantic_tokens_capability(
             map.and_then(|map| map.get("semanticTokensProvider")),
         );
@@ -699,6 +715,16 @@ impl ServerCapabilities {
                     )
                 },
             );
+        out.call_hierarchy = typed_bool_capability::<lsp_types::CallHierarchyServerCapability>(
+            map.get("callHierarchyProvider"),
+            |provider| {
+                !matches!(
+                    provider,
+                    lsp_types::CallHierarchyServerCapability::Simple(false)
+                )
+            },
+        );
+        out.type_hierarchy = capability_key_enabled(map, "typeHierarchyProvider");
         out.semantic_tokens = semantic_tokens_capability(map.get("semanticTokensProvider"));
         out.inlay_hint = typed_bool_capability::<lsp_types::OneOf<bool, lsp_types::InlayHintServerCapabilities>>(
             map.get("inlayHintProvider"),
@@ -785,6 +811,28 @@ pub enum LspRequestTag {
         path: PathBuf,
         pos: Position,
         version: u64,
+    },
+    PrepareCallHierarchy {
+        path: PathBuf,
+        version: u64,
+        generation: u64,
+    },
+    PrepareTypeHierarchy {
+        path: PathBuf,
+        version: u64,
+        generation: u64,
+    },
+    CallHierarchyIncoming {
+        generation: u64,
+    },
+    CallHierarchyOutgoing {
+        generation: u64,
+    },
+    TypeHierarchySupertypes {
+        generation: u64,
+    },
+    TypeHierarchySubtypes {
+        generation: u64,
     },
     WorkspaceSymbol {
         query: String,
@@ -2376,6 +2424,161 @@ pub fn parse_selection_ranges(result: &Value) -> Vec<Vec<LspRange>> {
         .collect()
 }
 
+/// One call/type hierarchy item. `raw` is the exact protocol item object so
+/// follow-up requests forward server `data` (and any extra fields) unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HierarchyItem {
+    pub name: String,
+    pub detail: String,
+    pub kind: u32,
+    pub uri: String,
+    pub path: Option<PathBuf>,
+    pub range: LspRange,
+    pub selection: LspRange,
+    pub raw: Value,
+}
+
+/// A related hierarchy item plus the call-site ranges relative to the item
+/// that owns the relation (incoming caller sites or outgoing call targets).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HierarchyRelation {
+    pub item: HierarchyItem,
+    pub ranges: Vec<LspRange>,
+}
+
+pub const MAX_HIERARCHY_ITEMS: usize = 256;
+pub const MAX_HIERARCHY_RANGES: usize = 64;
+
+fn hierarchy_item_from_parts(
+    name: String,
+    detail: Option<String>,
+    kind: u32,
+    uri: lsp_types::Uri,
+    range: LspRange,
+    selection: LspRange,
+    raw: &Value,
+) -> Option<HierarchyItem> {
+    if name.is_empty() {
+        return None;
+    }
+    let path = path_from_lsp_uri(&uri);
+    Some(HierarchyItem {
+        name: truncate_lsp_string(name, MAX_SYMBOL_NAME_BYTES),
+        detail: truncate_lsp_string(detail.unwrap_or_default(), MAX_SYMBOL_DETAIL_BYTES),
+        kind,
+        uri: uri.to_string(),
+        path,
+        range,
+        selection,
+        raw: raw.clone(),
+    })
+}
+
+fn parse_call_hierarchy_item(raw: &Value) -> Option<HierarchyItem> {
+    let item = deserialize_lsp::<lsp_types::CallHierarchyItem>(raw)?;
+    hierarchy_item_from_parts(
+        item.name,
+        item.detail,
+        enum_u32(&item.kind).unwrap_or(0),
+        item.uri,
+        item.range,
+        item.selection_range,
+        raw,
+    )
+}
+
+fn parse_type_hierarchy_item(raw: &Value) -> Option<HierarchyItem> {
+    let item = deserialize_lsp::<lsp_types::TypeHierarchyItem>(raw)?;
+    hierarchy_item_from_parts(
+        item.name,
+        item.detail,
+        enum_u32(&item.kind).unwrap_or(0),
+        item.uri,
+        item.range,
+        item.selection_range,
+        raw,
+    )
+}
+
+pub fn parse_call_hierarchy_items(result: &Value) -> Vec<HierarchyItem> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .take(MAX_HIERARCHY_ITEMS)
+        .filter_map(parse_call_hierarchy_item)
+        .collect()
+}
+
+pub fn parse_type_hierarchy_items(result: &Value) -> Vec<HierarchyItem> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .take(MAX_HIERARCHY_ITEMS)
+        .filter_map(parse_type_hierarchy_item)
+        .collect()
+}
+
+fn parse_call_hierarchy_relations(
+    result: &Value,
+    item_key: &str,
+    ranges_for: impl Fn(&Value) -> Option<Vec<LspRange>>,
+) -> Vec<HierarchyRelation> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .take(MAX_HIERARCHY_ITEMS)
+        .filter_map(|raw| {
+            let ranges = ranges_for(raw)?;
+            let item = parse_call_hierarchy_item(raw.get(item_key)?)?;
+            Some(HierarchyRelation {
+                item,
+                ranges: ranges
+                    .into_iter()
+                    .take(MAX_HIERARCHY_RANGES)
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+pub fn parse_call_hierarchy_incoming(result: &Value) -> Vec<HierarchyRelation> {
+    parse_call_hierarchy_relations(result, "from", |raw| {
+        deserialize_lsp::<lsp_types::CallHierarchyIncomingCall>(raw).map(|call| call.from_ranges)
+    })
+}
+
+pub fn parse_call_hierarchy_outgoing(result: &Value) -> Vec<HierarchyRelation> {
+    parse_call_hierarchy_relations(result, "to", |raw| {
+        deserialize_lsp::<lsp_types::CallHierarchyOutgoingCall>(raw).map(|call| call.from_ranges)
+    })
+}
+
+pub fn parse_type_hierarchy_supertypes(result: &Value) -> Vec<HierarchyRelation> {
+    parse_type_hierarchy_items(result)
+        .into_iter()
+        .map(|item| HierarchyRelation {
+            item,
+            ranges: Vec::new(),
+        })
+        .collect()
+}
+
+pub fn parse_type_hierarchy_subtypes(result: &Value) -> Vec<HierarchyRelation> {
+    parse_type_hierarchy_items(result)
+        .into_iter()
+        .map(|item| HierarchyRelation {
+            item,
+            ranges: Vec::new(),
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkedEditingRanges {
     pub ranges: Vec<LspRange>,
@@ -3251,6 +3454,12 @@ fn initialize_params(spec: &ServerSpec) -> lsp_types::InitializeParams {
             linked_editing_range: Some(lsp_types::LinkedEditingRangeClientCapabilities {
                 dynamic_registration: Some(false),
             }),
+            call_hierarchy: Some(lsp_types::CallHierarchyClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            type_hierarchy: Some(lsp_types::TypeHierarchyClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
             ..Default::default()
         }),
         ..Default::default()
@@ -3680,6 +3889,170 @@ mod tests {
         assert_eq!(
             value["capabilities"]["textDocument"]["linkedEditingRange"]["dynamicRegistration"],
             json!(false)
+        );
+    }
+
+    #[test]
+    fn call_and_type_hierarchy_capabilities_and_client_params() {
+        let default = ServerCapabilities::default();
+        assert!(default.call_hierarchy);
+        assert!(default.type_hierarchy);
+        assert!(ServerCapabilities::parse(Some(&json!({}))).call_hierarchy);
+        assert!(ServerCapabilities::parse(Some(&json!({}))).type_hierarchy);
+        assert!(
+            ServerCapabilities::parse(Some(&json!({"callHierarchyProvider": true}))).call_hierarchy
+        );
+        assert!(
+            ServerCapabilities::parse(Some(&json!({
+                "callHierarchyProvider": {"workDoneProgress": true},
+                "typeHierarchyProvider": {"workDoneProgress": true}
+            })))
+            .call_hierarchy
+        );
+        assert!(
+            ServerCapabilities::parse(Some(&json!({
+                "typeHierarchyProvider": {"workDoneProgress": true}
+            })))
+            .type_hierarchy
+        );
+
+        let typed_false = ServerCapabilities::parse(Some(&json!({
+            "callHierarchyProvider": false,
+            "typeHierarchyProvider": false
+        })));
+        assert!(!typed_false.call_hierarchy);
+        assert!(!typed_false.type_hierarchy);
+
+        let raw_false = ServerCapabilities::parse(Some(&json!({
+            "hoverProvider": "invalid-for-typed-parse",
+            "callHierarchyProvider": false,
+            "typeHierarchyProvider": false
+        })));
+        assert!(!raw_false.call_hierarchy);
+        assert!(!raw_false.type_hierarchy);
+
+        let raw_true = ServerCapabilities::parse(Some(&json!({
+            "hoverProvider": "invalid-for-typed-parse",
+            "callHierarchyProvider": {"workDoneProgress": true},
+            "typeHierarchyProvider": true
+        })));
+        assert!(raw_true.call_hierarchy);
+        assert!(raw_true.type_hierarchy);
+
+        let spec = ServerSpec {
+            language_id: "rust".into(),
+            command: vec!["mock-lsp".into()],
+            root: None,
+        };
+        let params = initialize_params(&spec);
+        let text_document = params.capabilities.text_document.as_ref().unwrap();
+        assert_eq!(
+            text_document
+                .call_hierarchy
+                .as_ref()
+                .unwrap()
+                .dynamic_registration,
+            Some(false)
+        );
+        assert_eq!(
+            text_document
+                .type_hierarchy
+                .as_ref()
+                .unwrap()
+                .dynamic_registration,
+            Some(false)
+        );
+        let value = serde_json::to_value(&params).unwrap();
+        assert_eq!(
+            value["capabilities"]["textDocument"]["callHierarchy"]["dynamicRegistration"],
+            json!(false)
+        );
+        assert_eq!(
+            value["capabilities"]["textDocument"]["typeHierarchy"]["dynamicRegistration"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn parses_call_and_type_hierarchy_results() {
+        let item = json!({
+            "name": "caller",
+            "kind": 12,
+            "detail": "fn caller()",
+            "uri": "file:///tmp/main.rs",
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 1}},
+            "selectionRange": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 9}},
+            "data": {"opaque": [1, 2, 3]}
+        });
+        let prepared = parse_call_hierarchy_items(&json!([
+            item.clone(),
+            {"name": "", "kind": 12, "uri": "file:///tmp/bad.rs",
+             "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+             "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}},
+            "not-an-item"
+        ]));
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].name, "caller");
+        assert_eq!(prepared[0].detail, "fn caller()");
+        assert_eq!(prepared[0].kind, 12);
+        assert_eq!(prepared[0].path, Some(PathBuf::from("/tmp/main.rs")));
+        assert_eq!(prepared[0].selection.start.character, 3);
+        assert_eq!(prepared[0].raw, item);
+
+        let incoming = parse_call_hierarchy_incoming(&json!([{
+            "from": item.clone(),
+            "fromRanges": [
+                {"start": {"line": 3, "character": 1}, "end": {"line": 3, "character": 2}},
+                {"start": {"line": 4, "character": 0}, "end": {"line": 4, "character": 1}}
+            ]
+        }]));
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].item.name, "caller");
+        assert_eq!(incoming[0].ranges.len(), 2);
+        assert_eq!(incoming[0].item.raw, item);
+
+        let outgoing = parse_call_hierarchy_outgoing(&json!([{
+            "to": item.clone(),
+            "fromRanges": [
+                {"start": {"line": 5, "character": 0}, "end": {"line": 5, "character": 1}}
+            ]
+        }]));
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].item.name, "caller");
+        assert_eq!(outgoing[0].ranges.len(), 1);
+
+        let type_item = json!({
+            "name": "Derived",
+            "kind": 5,
+            "uri": "file:///tmp/types.rs",
+            "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 20}},
+            "selectionRange": {"start": {"line": 1, "character": 7}, "end": {"line": 1, "character": 14}},
+            "data": "opaque"
+        });
+        let types = parse_type_hierarchy_items(&json!([type_item.clone(), {"name": "bad"}]));
+        assert_eq!(types.len(), 1);
+        assert_eq!(types[0].name, "Derived");
+        assert_eq!(types[0].path, Some(PathBuf::from("/tmp/types.rs")));
+        assert_eq!(types[0].raw, type_item);
+
+        assert!(parse_call_hierarchy_items(&Value::Null).is_empty());
+        assert!(parse_call_hierarchy_incoming(&json!({})).is_empty());
+        assert!(parse_type_hierarchy_items(&json!([])).is_empty());
+
+        let many: Vec<Value> = (0..MAX_HIERARCHY_ITEMS + 5)
+            .map(|i| {
+                json!({
+                    "name": format!("item{i}"),
+                    "kind": 12,
+                    "uri": "file:///tmp/many.rs",
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                    "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}
+                })
+            })
+            .collect();
+        assert_eq!(
+            parse_call_hierarchy_items(&json!(many)).len(),
+            MAX_HIERARCHY_ITEMS
         );
     }
 

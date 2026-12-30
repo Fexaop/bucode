@@ -2041,8 +2041,15 @@ impl Workbench {
             | Tag::InlayHintResolve { path, .. }
             | Tag::CodeLenses { path, .. }
             | Tag::CodeLensResolve { path, .. }
-            | Tag::ColorPresentation { path, .. } => path,
-            Tag::WorkspaceSymbol { .. } | Tag::ExecuteCommand { .. } => return None,
+            | Tag::ColorPresentation { path, .. }
+            | Tag::PrepareCallHierarchy { path, .. }
+            | Tag::PrepareTypeHierarchy { path, .. } => path,
+            Tag::WorkspaceSymbol { .. }
+            | Tag::ExecuteCommand { .. }
+            | Tag::CallHierarchyIncoming { .. }
+            | Tag::CallHierarchyOutgoing { .. }
+            | Tag::TypeHierarchySupertypes { .. }
+            | Tag::TypeHierarchySubtypes { .. } => return None,
         })
     }
 

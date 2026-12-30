@@ -408,6 +408,42 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+."),
     },
     Command {
+        id: "editor.showCallHierarchy",
+        title: "Show Call Hierarchy",
+        group: CommandGroup::Go,
+        keybinding: Some("Shift+Alt+H"),
+    },
+    Command {
+        id: "editor.showIncomingCalls",
+        title: "Show Incoming Calls",
+        group: CommandGroup::Go,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.showOutgoingCalls",
+        title: "Show Outgoing Calls",
+        group: CommandGroup::Go,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.showTypeHierarchy",
+        title: "Show Type Hierarchy",
+        group: CommandGroup::Go,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.showSupertypes",
+        title: "Show Supertypes",
+        group: CommandGroup::Go,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.showSubtypes",
+        title: "Show Subtypes",
+        group: CommandGroup::Go,
+        keybinding: None,
+    },
+    Command {
         id: "editor.toggle_fold",
         title: "Toggle Fold",
         group: CommandGroup::View,
@@ -1215,6 +1251,14 @@ pub fn canonical_command_id(id: &str) -> &str {
         | "editor.action.goToReferences"
         | "editor.action.referenceSearch.trigger" => "editor.references",
         "editor.action.quickFix" | "editor.action.codeAction" => "editor.code_action",
+        "references-view.showCallHierarchy" | "editor.action.showCallHierarchy" => {
+            "editor.showCallHierarchy"
+        }
+        "references-view.showIncomingCalls" => "editor.showIncomingCalls",
+        "references-view.showOutgoingCalls" => "editor.showOutgoingCalls",
+        "references-view.showTypeHierarchy" => "editor.showTypeHierarchy",
+        "references-view.showSupertypes" => "editor.showSupertypes",
+        "references-view.showSubtypes" => "editor.showSubtypes",
         "editor.action.rename" => "editor.rename",
         "editor.action.showHover" => "editor.hover",
         "editor.action.triggerSuggest" => "editor.completion",
@@ -1347,6 +1391,13 @@ mod tests {
             ("editor.action.blockComment", "edit.toggle_block_comment"),
             ("editor.action.formatDocument", "editor.format"),
             ("editor.action.quickFix", "editor.code_action"),
+            ("references-view.showCallHierarchy", "editor.showCallHierarchy"),
+            ("editor.action.showCallHierarchy", "editor.showCallHierarchy"),
+            ("references-view.showIncomingCalls", "editor.showIncomingCalls"),
+            ("references-view.showOutgoingCalls", "editor.showOutgoingCalls"),
+            ("references-view.showTypeHierarchy", "editor.showTypeHierarchy"),
+            ("references-view.showSupertypes", "editor.showSupertypes"),
+            ("references-view.showSubtypes", "editor.showSubtypes"),
             ("editor.action.rename", "editor.rename"),
             ("editor.action.deleteLines", "edit.delete_line"),
             ("editor.action.transformToTitlecase", "edit.transform_to_title_case"),

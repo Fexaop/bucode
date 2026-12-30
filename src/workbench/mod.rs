@@ -968,9 +968,104 @@ pub enum PaletteMode {
     Symbols,
     References,
     CodeActions,
+    CallHierarchy,
+    TypeHierarchy,
     DebugConfigs,
     DebugInputPick,
     QuickPick,
+}
+
+impl PaletteMode {
+    pub(super) fn is_hierarchy(self) -> bool {
+        matches!(self, PaletteMode::CallHierarchy | PaletteMode::TypeHierarchy)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HierarchyKind {
+    Call,
+    Type,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HierarchyDirection {
+    Incoming,
+    Outgoing,
+    Supertypes,
+    Subtypes,
+}
+
+impl HierarchyDirection {
+    pub fn label(self) -> &'static str {
+        match self {
+            HierarchyDirection::Incoming => "incoming calls",
+            HierarchyDirection::Outgoing => "outgoing calls",
+            HierarchyDirection::Supertypes => "supertypes",
+            HierarchyDirection::Subtypes => "subtypes",
+        }
+    }
+
+    pub(super) fn palette_mode(self) -> PaletteMode {
+        match self {
+            HierarchyDirection::Incoming | HierarchyDirection::Outgoing => {
+                PaletteMode::CallHierarchy
+            }
+            HierarchyDirection::Supertypes | HierarchyDirection::Subtypes => {
+                PaletteMode::TypeHierarchy
+            }
+        }
+    }
+}
+
+impl HierarchyKind {
+    pub fn mode(self) -> PaletteMode {
+        match self {
+            HierarchyKind::Call => PaletteMode::CallHierarchy,
+            HierarchyKind::Type => PaletteMode::TypeHierarchy,
+        }
+    }
+
+    pub fn noun(self) -> &'static str {
+        match self {
+            HierarchyKind::Call => "call",
+            HierarchyKind::Type => "type",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HierarchyTrailEntry {
+    pub direction: HierarchyDirection,
+    pub lang: Language,
+    pub current: crate::services::lsp::HierarchyItem,
+    pub relations: Vec<crate::services::lsp::HierarchyRelation>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HierarchyState {
+    pub kind: HierarchyKind,
+    pub direction: HierarchyDirection,
+    pub lang: Language,
+    pub current: crate::services::lsp::HierarchyItem,
+    pub relations: Vec<crate::services::lsp::HierarchyRelation>,
+    pub trail: Vec<HierarchyTrailEntry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HierarchyStage {
+    Prepare,
+    Relations,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct HierarchyPending {
+    pub kind: HierarchyKind,
+    pub direction: HierarchyDirection,
+    pub lang: Language,
+    pub path: PathBuf,
+    pub version: u64,
+    pub generation: u64,
+    pub stage: HierarchyStage,
 }
 
 #[derive(Clone, Debug)]
@@ -990,6 +1085,7 @@ pub enum PalettePayload {
         line: usize,
         utf16_col: u32,
     },
+    Hierarchy(usize),
     ExtQuickPick(usize),
 }
 
@@ -2362,6 +2458,9 @@ pub struct Workbench {
     /// Bounded cache of lazily read reference-line previews for the palette.
     line_preview_cache: HashMap<PathBuf, Vec<(usize, String)>>,
     pub code_actions: Vec<crate::services::lsp::CodeAction>,
+    pub hierarchy: Option<HierarchyState>,
+    hierarchy_generation: u64,
+    hierarchy_pending: Option<HierarchyPending>,
     rename_target: Option<(PathBuf, Language, crate::services::lsp::LspPosition)>,
     autosave_scheduler: Option<AutosaveScheduler>,
     autosave_seen: HashMap<PathBuf, u64>,
@@ -2686,6 +2785,9 @@ impl Workbench {
             references: Vec::new(),
             line_preview_cache: HashMap::new(),
             code_actions: Vec::new(),
+            hierarchy: None,
+            hierarchy_generation: 0,
+            hierarchy_pending: None,
             rename_target: None,
             autosave_scheduler: None,
             autosave_seen: HashMap::new(),
@@ -4690,6 +4792,7 @@ impl Workbench {
         self.references.clear();
         self.code_actions.clear();
         self.symbols.clear();
+        self.close_hierarchy();
         self.rename_target = None;
         self.schedule_session_save();
     }
@@ -6885,6 +6988,18 @@ impl Workbench {
             "editor.rename" => self.lsp_rename_symbol(cx),
             "editor.references" => self.lsp_find_references(cx),
             "editor.code_action" => self.lsp_code_actions(cx),
+            "editor.showCallHierarchy" | "editor.showIncomingCalls" => {
+                self.lsp_show_call_hierarchy(HierarchyDirection::Incoming, cx)
+            }
+            "editor.showOutgoingCalls" => {
+                self.lsp_show_call_hierarchy(HierarchyDirection::Outgoing, cx)
+            }
+            "editor.showTypeHierarchy" | "editor.showSupertypes" => {
+                self.lsp_show_type_hierarchy(HierarchyDirection::Supertypes, cx)
+            }
+            "editor.showSubtypes" => {
+                self.lsp_show_type_hierarchy(HierarchyDirection::Subtypes, cx)
+            }
             "editor.toggle_fold" => self.toggle_fold_at_cursor(),
             "editor.fold_all" => self.fold_all(),
             "editor.unfold_all" => self.unfold_all(),

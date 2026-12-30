@@ -24082,6 +24082,283 @@ fn lsp_linked_editing_renders_mirrors_edits_undo_and_clears_outside_reference() 
 }
 
 #[test]
+fn lsp_call_and_type_hierarchy_palettes_navigate_and_back() {
+    use bucode::workbench::{HierarchyDirection, HierarchyKind};
+
+    let dir = temp_dir("lsp-hierarchy");
+    let file = dir.join("sample.py");
+    std::fs::write(
+        &file,
+        "def leaf():\n    return 1\n\n\ndef caller():\n    leaf()\n    leaf()\n\n\ndef main():\n    caller()\n\n\nclass Base:\n    pass\n\n\nclass Derived(Base):\n    pass\n\n\nclass Deeper(Derived):\n    pass\n",
+    )
+    .unwrap();
+    let cfg = temp_config("lsp-hierarchy");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_clients
+                .get(&bucode::model::syntax::Language::Python)
+                .is_some()
+        });
+        assert!(ready, "mock LSP did not start");
+
+        // A prepare response that arrives after the hierarchy was dismissed
+        // must be ignored (generation guard).
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.showCallHierarchy", window, cx);
+            wb.execute_command("view.command_palette", window, cx);
+        })
+        .unwrap();
+        let logged = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("hierarchy-prepare-call:leaf:0:4"))
+        });
+        assert!(
+            logged,
+            "hierarchy prepare was not requested; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        let settle = std::time::Instant::now();
+        while settle.elapsed() < std::time::Duration::from_millis(150) {
+            cx.run_pending();
+            cx.draw(w);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        {
+            let wb = wb(&h, cx);
+            assert!(
+                wb.hierarchy.is_none(),
+                "stale prepare response was not ignored"
+            );
+            assert!(
+                matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::Command),
+                "unrelated palette was replaced by stale hierarchy response"
+            );
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+
+        // Call hierarchy: leaf <- caller <- main with drill-down and back.
+        h.update(cx, |wb, window, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+            wb.execute_command("editor.showCallHierarchy", window, cx);
+            cx.notify();
+        })
+        .unwrap();
+        let opened = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::CallHierarchy)
+                && wb.hierarchy.as_ref().is_some_and(|state| {
+                    state.kind == HierarchyKind::Call
+                        && state.direction == HierarchyDirection::Incoming
+                        && state.current.name == "leaf"
+                        && state.relations.len() == 1
+                        && state.relations[0].item.name == "caller"
+                        && state.relations[0].ranges.len() == 2
+                })
+        });
+        assert!(
+            opened,
+            "call hierarchy did not open; status={:?} hierarchy={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).hierarchy,
+            wb(&h, cx).lsp_output
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "palette-item-0").is_some());
+        if let Overlay::Palette(state) = &wb(&h, cx).overlay {
+            assert_eq!(state.items.len(), 1);
+            assert_eq!(state.items[0].label, "caller");
+            assert!(
+                state.items[0].detail.contains("2 call sites"),
+                "detail={:?}",
+                state.items[0].detail
+            );
+            assert!(
+                state.items[0].detail.contains("sample.py:5"),
+                "detail={:?}",
+                state.items[0].detail
+            );
+        }
+
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let drilled = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::CallHierarchy)
+                && wb.hierarchy.as_ref().is_some_and(|state| {
+                    state.current.name == "caller"
+                        && state.direction == HierarchyDirection::Incoming
+                        && state.relations.len() == 1
+                        && state.relations[0].item.name == "main"
+                        && state.trail.len() == 1
+                })
+        });
+        assert!(
+            drilled,
+            "call hierarchy drill-down failed; status={:?} hierarchy={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).hierarchy
+        );
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor().line, 4);
+
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(
+                matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::CallHierarchy)
+            );
+            let state = wb.hierarchy.as_ref().expect("hierarchy restored");
+            assert_eq!(state.current.name, "leaf");
+            assert_eq!(state.direction, HierarchyDirection::Incoming);
+            assert_eq!(state.trail.len(), 0);
+            assert_eq!(state.relations.len(), 1);
+            assert_eq!(wb.docs[0].doc.cursor().line, 0);
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.hierarchy.is_none());
+            assert!(matches!(wb.overlay, Overlay::None));
+        }
+
+        // Outgoing calls through the VS Code alias.
+        h.update(cx, |wb, window, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(4, 9), false);
+            wb.execute_command("references-view.showOutgoingCalls", window, cx);
+            cx.notify();
+        })
+        .unwrap();
+        let outgoing = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::CallHierarchy)
+                && wb.hierarchy.as_ref().is_some_and(|state| {
+                    state.kind == HierarchyKind::Call
+                        && state.direction == HierarchyDirection::Outgoing
+                        && state.current.name == "caller"
+                        && state.relations.len() == 1
+                        && state.relations[0].item.name == "leaf"
+                        && state.relations[0].ranges.len() == 2
+                })
+        });
+        assert!(
+            outgoing,
+            "outgoing calls failed; status={:?} hierarchy={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).hierarchy
+        );
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).hierarchy.is_none());
+
+        // Type hierarchy: Derived -> supertype Base, then subtypes Derived ->
+        // Deeper, drill into Deeper, and back.
+        h.update(cx, |wb, window, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(17, 8), false);
+            wb.execute_command("editor.showTypeHierarchy", window, cx);
+            cx.notify();
+        })
+        .unwrap();
+        let type_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::TypeHierarchy)
+                && wb.hierarchy.as_ref().is_some_and(|state| {
+                    state.kind == HierarchyKind::Type
+                        && state.direction == HierarchyDirection::Supertypes
+                        && state.current.name == "Derived"
+                        && state.relations.len() == 1
+                        && state.relations[0].item.name == "Base"
+                })
+        });
+        assert!(
+            type_open,
+            "type hierarchy failed; status={:?} hierarchy={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).hierarchy,
+            wb(&h, cx).lsp_output
+        );
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.showSubtypes", window, cx);
+            cx.notify();
+        })
+        .unwrap();
+        let subtypes = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::TypeHierarchy)
+                && wb.hierarchy.as_ref().is_some_and(|state| {
+                    state.current.name == "Derived"
+                        && state.direction == HierarchyDirection::Subtypes
+                        && state.relations.len() == 1
+                        && state.relations[0].item.name == "Deeper"
+                })
+        });
+        assert!(
+            subtypes,
+            "subtypes failed; status={:?} hierarchy={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).hierarchy
+        );
+
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let type_drilled = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::TypeHierarchy)
+                && wb.hierarchy.as_ref().is_some_and(|state| {
+                    state.current.name == "Deeper"
+                        && state.direction == HierarchyDirection::Subtypes
+                        && state.relations.is_empty()
+                        && state.trail.len() == 1
+                })
+        });
+        assert!(
+            type_drilled,
+            "type hierarchy drill-down failed; status={:?} hierarchy={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).hierarchy
+        );
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor().line, 21);
+
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let state = wb.hierarchy.as_ref().expect("type hierarchy restored");
+            assert_eq!(state.current.name, "Derived");
+            assert_eq!(state.direction, HierarchyDirection::Subtypes);
+            assert_eq!(state.relations.len(), 1);
+            assert_eq!(state.relations[0].item.name, "Deeper");
+            assert_eq!(wb.docs[0].doc.cursor().line, 17);
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).hierarchy.is_none());
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn lsp_selection_range_provider_expands_and_shrinks() {
     use bucode::model::document::Selection;
 

@@ -151,6 +151,164 @@ def replace_edits(text, needle, replacement):
 DOCS = {}
 
 
+def identifier_at(text, line_no, character):
+    lines = split_lines(text)
+    if not (0 <= line_no < len(lines)):
+        return None
+    line = lines[line_no]
+    idx = utf16_to_index(line, character)
+    if idx is None:
+        idx = 0
+    if not line:
+        return None
+    if idx >= len(line):
+        idx = len(line) - 1
+    if not (line[idx].isalnum() or line[idx] == "_"):
+        return None
+    start = idx
+    while start > 0 and (line[start - 1].isalnum() or line[start - 1] == "_"):
+        start -= 1
+    end = idx
+    while end < len(line) and (line[end].isalnum() or line[end] == "_"):
+        end += 1
+    return line[start:end], start, end
+
+
+def call_item_for_name(uri, text, name):
+    lines = split_lines(text)
+    for li, line in enumerate(lines):
+        if not line.startswith("def "):
+            continue
+        if line[4:].split("(")[0].strip() != name:
+            continue
+        start = line.find(name)
+        return {
+            "name": name,
+            "kind": 12,
+            "detail": "def " + name + "()",
+            "uri": uri,
+            "range": {
+                "start": {"line": li, "character": 0},
+                "end": {"line": li, "character": col_utf16(line, len(line))},
+            },
+            "selectionRange": {
+                "start": {"line": li, "character": col_utf16(line, start)},
+                "end": {"line": li, "character": col_utf16(line, start + len(name))},
+            },
+            "data": {"kind": "call", "name": name},
+        }
+    return None
+
+
+def class_item_for_name(uri, text, name):
+    lines = split_lines(text)
+    for li, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped.startswith("class "):
+            continue
+        match = re.match(r"class\s+([A-Za-z_][A-Za-z0-9_]*)", stripped)
+        if not match or match.group(1) != name:
+            continue
+        start = line.find(name)
+        return {
+            "name": name,
+            "kind": 5,
+            "detail": "class " + name,
+            "uri": uri,
+            "range": {
+                "start": {"line": li, "character": 0},
+                "end": {"line": li, "character": col_utf16(line, len(line))},
+            },
+            "selectionRange": {
+                "start": {"line": li, "character": col_utf16(line, start)},
+                "end": {"line": li, "character": col_utf16(line, start + len(name))},
+            },
+            "data": {"kind": "type", "name": name},
+        }
+    return None
+
+
+def class_bases(text, name):
+    lines = split_lines(text)
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("class "):
+            continue
+        match = re.match(
+            r"class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*:", stripped
+        )
+        if not match or match.group(1) != name:
+            continue
+        raw_bases = match.group(2) or ""
+        return [base.strip() for base in raw_bases.split(",") if base.strip()]
+    return None
+
+
+def call_incoming(uri, text, name):
+    lines = split_lines(text)
+    current_def = None
+    callers = {}
+    for li, line in enumerate(lines):
+        if line.startswith("def "):
+            current_def = line[4:].split("(")[0].strip()
+            continue
+        if line.startswith("class "):
+            current_def = None
+            continue
+        if current_def is None or current_def == name:
+            continue
+        for match in re.finditer(r"\b" + re.escape(name) + r"\s*\(", line):
+            start = match.start()
+            callers.setdefault(current_def, []).append(
+                {
+                    "start": {"line": li, "character": col_utf16(line, start)},
+                    "end": {"line": li, "character": col_utf16(line, start + len(name))},
+                }
+            )
+    out = []
+    for caller, ranges in callers.items():
+        item = call_item_for_name(uri, text, caller)
+        if item is not None:
+            out.append({"from": item, "fromRanges": ranges})
+    return out
+
+
+def call_outgoing(uri, text, name):
+    lines = split_lines(text)
+    start_line = None
+    for li, line in enumerate(lines):
+        if line.startswith("def ") and line[4:].split("(")[0].strip() == name:
+            start_line = li
+            break
+    if start_line is None:
+        return []
+    end_line = len(lines)
+    for li in range(start_line + 1, len(lines)):
+        if lines[li].startswith("def ") or lines[li].startswith("class "):
+            end_line = li
+            break
+    calls = {}
+    for li in range(start_line + 1, end_line):
+        line = lines[li]
+        for match in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", line):
+            callee = match.group(1)
+            if callee == name or call_item_for_name(uri, text, callee) is None:
+                continue
+            start = match.start()
+            calls.setdefault(callee, []).append(
+                {
+                    "start": {"line": li, "character": col_utf16(line, start)},
+                    "end": {"line": li, "character": col_utf16(line, start + len(callee))},
+                }
+            )
+    out = []
+    for callee, ranges in calls.items():
+        item = call_item_for_name(uri, text, callee)
+        if item is not None:
+            out.append({"to": item, "fromRanges": ranges})
+    return out
+
+
 def utf16_col(line, ch):
     units = 0
     for i, c in enumerate(line):
@@ -292,6 +450,8 @@ def handle(msg):
                         "documentLinkProvider": True,
                         "linkedEditingRangeProvider": True,
                         "selectionRangeProvider": True,
+                        "callHierarchyProvider": True,
+                        "typeHierarchyProvider": True,
                         "codeActionProvider": {"resolveProvider": True},
                         "foldingRangeProvider": True,
                         "inlayHintProvider": {"resolveProvider": True},
@@ -684,6 +844,109 @@ def handle(msg):
                 },
             })
         send({"jsonrpc": "2.0", "id": mid, "result": results})
+        return
+
+    if method == "textDocument/prepareCallHierarchy":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        position = params.get("position", {})
+        ident = identifier_at(
+            doc["text"], position.get("line", 0), position.get("character", 0)
+        )
+        item = None
+        if ident is not None:
+            item = call_item_for_name(uri, doc["text"], ident[0])
+        log(
+            "hierarchy-prepare-call:"
+            + (item["name"] if item else "none")
+            + f":{position.get('line', 0)}:{position.get('character', 0)}"
+        )
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": [item] if item is not None else None,
+            }
+        )
+        return
+
+    if method == "callHierarchy/incomingCalls":
+        item = params.get("item") or {}
+        name = (item.get("data") or {}).get("name") or item.get("name", "")
+        uri = item.get("uri", "")
+        doc = DOCS.get(uri, {"text": ""})
+        result = call_incoming(uri, doc["text"], name)
+        log(f"hierarchy-incoming:{name}:{len(result)}")
+        send({"jsonrpc": "2.0", "id": mid, "result": result})
+        return
+
+    if method == "callHierarchy/outgoingCalls":
+        item = params.get("item") or {}
+        name = (item.get("data") or {}).get("name") or item.get("name", "")
+        uri = item.get("uri", "")
+        doc = DOCS.get(uri, {"text": ""})
+        result = call_outgoing(uri, doc["text"], name)
+        log(f"hierarchy-outgoing:{name}:{len(result)}")
+        send({"jsonrpc": "2.0", "id": mid, "result": result})
+        return
+
+    if method == "textDocument/prepareTypeHierarchy":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        position = params.get("position", {})
+        ident = identifier_at(
+            doc["text"], position.get("line", 0), position.get("character", 0)
+        )
+        item = None
+        if ident is not None:
+            item = class_item_for_name(uri, doc["text"], ident[0])
+        log(
+            "hierarchy-prepare-type:"
+            + (item["name"] if item else "none")
+            + f":{position.get('line', 0)}:{position.get('character', 0)}"
+        )
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": [item] if item is not None else None,
+            }
+        )
+        return
+
+    if method == "typeHierarchy/supertypes":
+        item = params.get("item") or {}
+        name = (item.get("data") or {}).get("name") or item.get("name", "")
+        uri = item.get("uri", "")
+        doc = DOCS.get(uri, {"text": ""})
+        bases = class_bases(doc["text"], name) or []
+        result = [
+            class_item_for_name(uri, doc["text"], base)
+            for base in bases
+            if class_item_for_name(uri, doc["text"], base) is not None
+        ]
+        log(f"hierarchy-supertypes:{name}:{len(result)}")
+        send({"jsonrpc": "2.0", "id": mid, "result": result})
+        return
+
+    if method == "typeHierarchy/subtypes":
+        item = params.get("item") or {}
+        name = (item.get("data") or {}).get("name") or item.get("name", "")
+        uri = item.get("uri", "")
+        doc = DOCS.get(uri, {"text": ""})
+        subtypes = []
+        for line in split_lines(doc["text"]):
+            match = re.match(r"\s*class\s+([A-Za-z_][A-Za-z0-9_]*)", line)
+            if not match:
+                continue
+            candidate = match.group(1)
+            bases = class_bases(doc["text"], candidate) or []
+            if name in bases:
+                sub = class_item_for_name(uri, doc["text"], candidate)
+                if sub is not None:
+                    subtypes.append(sub)
+        log(f"hierarchy-subtypes:{name}:{len(subtypes)}")
+        send({"jsonrpc": "2.0", "id": mid, "result": subtypes})
         return
 
     if method == "textDocument/codeAction":

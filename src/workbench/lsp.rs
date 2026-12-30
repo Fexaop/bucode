@@ -26,11 +26,13 @@ use crate::services::lsp::{
     LspRange, LspRefreshKind, LspRequestTag, MAX_COMPLETION_ITEMS, ResourceOperationKind, ServerSpec,
     SignatureHelpData, TextEdit, WorkspaceEdit, command_available, parse_code_action,
     parse_code_actions,
+    parse_call_hierarchy_incoming, parse_call_hierarchy_items, parse_call_hierarchy_outgoing,
     parse_color_informations, parse_color_presentations, parse_completion_list,
     parse_document_highlights, parse_document_links, parse_folding_ranges,
     parse_hover, parse_linked_editing_ranges, parse_locations, parse_selection_ranges,
     parse_signature_help, parse_symbols,
-    parse_text_edits, parse_workspace_edit, uri_from_path,
+    parse_text_edits, parse_type_hierarchy_items, parse_type_hierarchy_subtypes,
+    parse_type_hierarchy_supertypes, parse_workspace_edit, uri_from_path, HierarchyItem,
 };
 
 use super::extensions::{
@@ -39,9 +41,10 @@ use super::extensions::{
     rebase_path_through_effects, resolve_workspace_edit_path,
 };
 use super::{
-    CodeLensSpan, CompletionState, ExtLanguagePending, HoverState, InlayHintSpan, LINE_H,
-    SelectionChainState, SelectionDirection, SelectionPendingState, SemanticTokenSpan,
-    SignatureHelpState, TEXT_PAD, Workbench,
+    CodeLensSpan, CompletionState, ExtLanguagePending, HierarchyDirection, HierarchyKind,
+    HierarchyPending, HierarchyStage, HierarchyState, HierarchyTrailEntry, HoverState,
+    InlayHintSpan, LINE_H, SelectionChainState, SelectionDirection, SelectionPendingState,
+    SemanticTokenSpan, SignatureHelpState, TEXT_PAD, Workbench,
 };
 
 const MAX_COMPLETION_ROWS: usize = 12;
@@ -1164,6 +1167,7 @@ impl Workbench {
         self.references.clear();
         self.line_preview_cache.clear();
         self.code_actions.clear();
+        self.close_hierarchy();
         self.rename_target = None;
         clear_lsp_thread_state(self.lsp_demand_key());
     }
@@ -2905,6 +2909,382 @@ impl Workbench {
         }
     }
 
+    pub(super) fn close_hierarchy(&mut self) {
+        self.hierarchy = None;
+        self.hierarchy_pending = None;
+        self.hierarchy_generation = self.hierarchy_generation.wrapping_add(1);
+    }
+
+    pub(super) fn lsp_show_call_hierarchy(
+        &mut self,
+        direction: HierarchyDirection,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp_show_hierarchy(HierarchyKind::Call, direction, cx);
+    }
+
+    pub(super) fn lsp_show_type_hierarchy(
+        &mut self,
+        direction: HierarchyDirection,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp_show_hierarchy(HierarchyKind::Type, direction, cx);
+    }
+
+    fn lsp_show_hierarchy(
+        &mut self,
+        kind: HierarchyKind,
+        direction: HierarchyDirection,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.hierarchy.as_ref() {
+            if state.kind == kind {
+                if state.direction == direction {
+                    let mode = kind.mode();
+                    self.open_palette(mode);
+                    cx.notify();
+                    return;
+                }
+                let item = state.current.clone();
+                let lang = state.lang;
+                self.request_hierarchy_relations(kind, direction, lang, item, cx);
+                return;
+            }
+        }
+        self.prepare_hierarchy_at_cursor(kind, direction, cx);
+    }
+
+    fn prepare_hierarchy_at_cursor(
+        &mut self,
+        kind: HierarchyKind,
+        direction: HierarchyDirection,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_lsp_for_active(cx);
+        if self.reject_no_lsp_target() {
+            return;
+        }
+        let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
+            return;
+        };
+        let version = self.docs[idx].doc.version;
+        let lsp_pos = Self::resolved_lsp_position(&self.docs[idx], pos);
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            return;
+        };
+        let supported = match kind {
+            HierarchyKind::Call => client.capabilities().call_hierarchy,
+            HierarchyKind::Type => client.capabilities().type_hierarchy,
+        };
+        if !supported {
+            self.status_message = Some(format!(
+                "Language server does not support {} hierarchy",
+                kind.noun()
+            ));
+            return;
+        }
+        self.close_hierarchy();
+        let generation = self.hierarchy_generation;
+        self.hierarchy_pending = Some(HierarchyPending {
+            kind,
+            direction,
+            lang,
+            path: path.clone(),
+            version,
+            generation,
+            stage: HierarchyStage::Prepare,
+        });
+        let (method, tag) = match kind {
+            HierarchyKind::Call => (
+                "textDocument/prepareCallHierarchy",
+                LspRequestTag::PrepareCallHierarchy {
+                    path: path.clone(),
+                    version,
+                    generation,
+                },
+            ),
+            HierarchyKind::Type => (
+                "textDocument/prepareTypeHierarchy",
+                LspRequestTag::PrepareTypeHierarchy {
+                    path: path.clone(),
+                    version,
+                    generation,
+                },
+            ),
+        };
+        client.request(
+            method,
+            json!({
+                "textDocument": { "uri": uri_from_path(&path) },
+                "position": { "line": lsp_pos.line, "character": lsp_pos.character },
+            }),
+            tag,
+        );
+        self.status_message = Some(format!("Preparing {} hierarchy...", kind.noun()));
+        cx.notify();
+    }
+
+    fn request_hierarchy_relations(
+        &mut self,
+        kind: HierarchyKind,
+        direction: HierarchyDirection,
+        lang: Language,
+        item: HierarchyItem,
+        cx: &mut Context<Self>,
+    ) {
+        self.hierarchy_generation = self.hierarchy_generation.wrapping_add(1);
+        let generation = self.hierarchy_generation;
+        if let Some(state) = self.hierarchy.as_mut() {
+            state.kind = kind;
+            state.direction = direction;
+            state.lang = lang;
+            state.current = item.clone();
+            state.relations.clear();
+        }
+        self.send_hierarchy_relations(kind, direction, lang, &item, generation, cx);
+    }
+
+    fn send_hierarchy_relations(
+        &mut self,
+        kind: HierarchyKind,
+        direction: HierarchyDirection,
+        lang: Language,
+        item: &HierarchyItem,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.hierarchy_pending = None;
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            return;
+        };
+        let (method, tag) = match direction {
+            HierarchyDirection::Incoming => (
+                "callHierarchy/incomingCalls",
+                LspRequestTag::CallHierarchyIncoming { generation },
+            ),
+            HierarchyDirection::Outgoing => (
+                "callHierarchy/outgoingCalls",
+                LspRequestTag::CallHierarchyOutgoing { generation },
+            ),
+            HierarchyDirection::Supertypes => (
+                "typeHierarchy/supertypes",
+                LspRequestTag::TypeHierarchySupertypes { generation },
+            ),
+            HierarchyDirection::Subtypes => (
+                "typeHierarchy/subtypes",
+                LspRequestTag::TypeHierarchySubtypes { generation },
+            ),
+        };
+        self.hierarchy_pending = Some(HierarchyPending {
+            kind,
+            direction,
+            lang,
+            path: item.path.clone().unwrap_or_default(),
+            version: 0,
+            generation,
+            stage: HierarchyStage::Relations,
+        });
+        client.request(method, json!({ "item": item.raw }), tag);
+        self.status_message = Some(format!(
+            "Loading {} for {}...",
+            direction.label(),
+            item.name
+        ));
+        cx.notify();
+    }
+
+    fn apply_hierarchy_prepared(
+        &mut self,
+        kind: HierarchyKind,
+        path: PathBuf,
+        version: u64,
+        generation: u64,
+        result: Result<serde_json::Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.hierarchy_generation {
+            return;
+        }
+        let Some(pending) = self.hierarchy_pending.clone() else {
+            return;
+        };
+        if pending.stage != HierarchyStage::Prepare
+            || pending.generation != generation
+            || pending.kind != kind
+            || pending.version != version
+            || !Self::same_path(&pending.path, &path)
+        {
+            return;
+        }
+        self.hierarchy_pending = None;
+        if !self.active_doc_version_matches(&path, version) {
+            return;
+        }
+        let title = if kind == HierarchyKind::Call { "Call" } else { "Type" };
+        let items = match result {
+            Ok(value) => match kind {
+                HierarchyKind::Call => parse_call_hierarchy_items(&value),
+                HierarchyKind::Type => parse_type_hierarchy_items(&value),
+            },
+            Err(error) => {
+                self.status_message = Some(format!("{title} hierarchy failed: {error}"));
+                return;
+            }
+        };
+        let Some(item) = items.into_iter().next() else {
+            self.status_message = Some(format!("No {title} hierarchy item found"));
+            return;
+        };
+        let lang = pending.lang;
+        let direction = pending.direction;
+        self.hierarchy = Some(HierarchyState {
+            kind,
+            direction,
+            lang,
+            current: item.clone(),
+            relations: Vec::new(),
+            trail: Vec::new(),
+        });
+        self.send_hierarchy_relations(kind, direction, lang, &item, generation, cx);
+    }
+
+    fn apply_hierarchy_relations(
+        &mut self,
+        kind: HierarchyKind,
+        direction: HierarchyDirection,
+        generation: u64,
+        result: Result<serde_json::Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.hierarchy_generation {
+            return;
+        }
+        let Some(pending) = self.hierarchy_pending.clone() else {
+            return;
+        };
+        if pending.stage != HierarchyStage::Relations
+            || pending.generation != generation
+            || pending.kind != kind
+            || pending.direction != direction
+        {
+            return;
+        }
+        self.hierarchy_pending = None;
+        let title = if kind == HierarchyKind::Call { "Call" } else { "Type" };
+        let relations = match result {
+            Ok(value) => match direction {
+                HierarchyDirection::Incoming => parse_call_hierarchy_incoming(&value),
+                HierarchyDirection::Outgoing => parse_call_hierarchy_outgoing(&value),
+                HierarchyDirection::Supertypes => parse_type_hierarchy_supertypes(&value),
+                HierarchyDirection::Subtypes => parse_type_hierarchy_subtypes(&value),
+            },
+            Err(error) => {
+                self.status_message = Some(format!("{title} hierarchy failed: {error}"));
+                return;
+            }
+        };
+        let Some(state) = self.hierarchy.as_mut() else {
+            return;
+        };
+        state.kind = kind;
+        state.direction = direction;
+        state.relations = relations;
+        if state.relations.is_empty() {
+            self.status_message = Some(format!(
+                "No {} found for {}",
+                direction.label(),
+                state.current.name
+            ));
+        } else {
+            self.status_message = None;
+        }
+        let mode = direction.palette_mode();
+        self.open_palette(mode);
+        cx.notify();
+    }
+
+    pub(super) fn hierarchy_navigate(&mut self, relation_idx: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.hierarchy.as_ref() else {
+            return;
+        };
+        let Some(relation) = state.relations.get(relation_idx).cloned() else {
+            return;
+        };
+        let trail_entry = HierarchyTrailEntry {
+            direction: state.direction,
+            lang: state.lang,
+            current: state.current.clone(),
+            relations: state.relations.clone(),
+        };
+        let kind = state.kind;
+        let direction = state.direction;
+        let lang = state.lang;
+        if let Some(state) = self.hierarchy.as_mut() {
+            state.trail.push(trail_entry);
+            state.current = relation.item.clone();
+            state.relations.clear();
+        }
+        self.jump_to_hierarchy_item(&relation.item);
+        self.request_hierarchy_relations(kind, direction, lang, relation.item, cx);
+    }
+
+    pub(super) fn hierarchy_back(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(state) = self.hierarchy.as_mut() else {
+            return false;
+        };
+        let Some(entry) = state.trail.pop() else {
+            return false;
+        };
+        state.direction = entry.direction;
+        state.lang = entry.lang;
+        state.current = entry.current;
+        state.relations = entry.relations;
+        let mode = state.kind.mode();
+        let current = state.current.clone();
+        self.hierarchy_generation = self.hierarchy_generation.wrapping_add(1);
+        self.hierarchy_pending = None;
+        self.open_palette(mode);
+        self.jump_to_hierarchy_item(&current);
+        cx.notify();
+        true
+    }
+
+    fn jump_to_hierarchy_item(&mut self, item: &HierarchyItem) -> bool {
+        let Some(path) = item.path.clone() else {
+            self.status_message = Some(format!("{} is not a local file", item.name));
+            return false;
+        };
+        if !self.load_file_checked(&path) {
+            return false;
+        }
+        let Some(idx) = self.active else {
+            return false;
+        };
+        let active_matches = self
+            .docs
+            .get(idx)
+            .and_then(|open| open.doc.path.as_deref())
+            .is_some_and(|active_path| Self::same_path(active_path, &path));
+        if !active_matches {
+            return false;
+        }
+        let Some((start, end)) =
+            lsp_range_to_doc_range(&self.docs[idx].doc, &item.selection)
+        else {
+            return false;
+        };
+        self.docs[idx].doc.set_selection(start, end);
+        let line = start.line;
+        self.docs[idx].scroll_y = (line as f32 * LINE_H - self.geom.vp_h * 0.35).max(0.0);
+        self.clamp_scroll();
+        self.ensure_cursor_visible();
+        self.sync_navigation_location(super::navigation::NavReason::Navigation);
+        self.status_message = Some(format!("Hierarchy: {}", item.name));
+        true
+    }
+
     pub(super) fn lsp_find_references(&mut self, cx: &mut Context<Self>) {
         self.ensure_lsp_for_active(cx);
         if self.reject_no_lsp_target() {
@@ -4625,6 +5005,70 @@ impl Workbench {
                 if self.docs[idx].replace_code_lens(version, index, resolved) {
                     cx.notify();
                 }
+            }
+            LspRequestTag::PrepareCallHierarchy {
+                path,
+                version,
+                generation,
+            } => {
+                self.apply_hierarchy_prepared(
+                    HierarchyKind::Call,
+                    path,
+                    version,
+                    generation,
+                    result,
+                    cx,
+                );
+            }
+            LspRequestTag::PrepareTypeHierarchy {
+                path,
+                version,
+                generation,
+            } => {
+                self.apply_hierarchy_prepared(
+                    HierarchyKind::Type,
+                    path,
+                    version,
+                    generation,
+                    result,
+                    cx,
+                );
+            }
+            LspRequestTag::CallHierarchyIncoming { generation } => {
+                self.apply_hierarchy_relations(
+                    HierarchyKind::Call,
+                    HierarchyDirection::Incoming,
+                    generation,
+                    result,
+                    cx,
+                );
+            }
+            LspRequestTag::CallHierarchyOutgoing { generation } => {
+                self.apply_hierarchy_relations(
+                    HierarchyKind::Call,
+                    HierarchyDirection::Outgoing,
+                    generation,
+                    result,
+                    cx,
+                );
+            }
+            LspRequestTag::TypeHierarchySupertypes { generation } => {
+                self.apply_hierarchy_relations(
+                    HierarchyKind::Type,
+                    HierarchyDirection::Supertypes,
+                    generation,
+                    result,
+                    cx,
+                );
+            }
+            LspRequestTag::TypeHierarchySubtypes { generation } => {
+                self.apply_hierarchy_relations(
+                    HierarchyKind::Type,
+                    HierarchyDirection::Subtypes,
+                    generation,
+                    result,
+                    cx,
+                );
             }
             LspRequestTag::ExecuteCommand { command } => match result {
                 Ok(_) => self.status_message = Some(format!("Command completed: {command}")),
