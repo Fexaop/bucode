@@ -119,6 +119,11 @@ MOCK = {
     "reverseRun": None,
     "reverseStart": None,
     "customEvents": [],
+    "loadedSources": [],
+    "loadedSourceEvents": [],
+    "capabilityUpdate": None,
+    "exceptionInfo": None,
+    "stopOnException": False,
 }
 
 
@@ -373,6 +378,10 @@ def mock_capabilities():
         "supportsDataBreakpoints": True,
         "supportsConditionalBreakpoints": True,
         "supportsHitConditionalBreakpoints": True,
+        "supportsExceptionInfoRequest": True,
+        "supportsLoadedSourcesRequest": True,
+        "supportsStepBack": True,
+        "supportsSteppingGranularity": True,
         "exceptionBreakpointFilters": [
             {
                 "filter": "all",
@@ -428,6 +437,27 @@ def handle_mock(req):
             if isinstance(custom_events, list)
             else []
         )
+        loaded_sources = args.get("loadedSources")
+        MOCK["loadedSources"] = (
+            [dict(item) for item in loaded_sources if isinstance(item, dict)]
+            if isinstance(loaded_sources, list)
+            else []
+        )
+        loaded_source_events = args.get("loadedSourceEvents")
+        MOCK["loadedSourceEvents"] = (
+            [dict(item) for item in loaded_source_events if isinstance(item, dict)]
+            if isinstance(loaded_source_events, list)
+            else []
+        )
+        capability_update = args.get("capabilityUpdate")
+        MOCK["capabilityUpdate"] = (
+            dict(capability_update) if isinstance(capability_update, dict) else None
+        )
+        exception_info = args.get("exceptionInfo")
+        MOCK["exceptionInfo"] = (
+            dict(exception_info) if isinstance(exception_info, dict) else None
+        )
+        MOCK["stopOnException"] = bool(args.get("stopOnException"))
         MOCK["nested"] = bool(args.get("nestedVariables"))
         MOCK["paged"] = bool(args.get("pagedVariables"))
         MOCK["mixed"] = bool(args.get("mixedVariables"))
@@ -575,8 +605,15 @@ def handle_mock(req):
             if name:
                 log("customEvent", {"event": name, "body": custom_event.get("body")})
                 event(name, custom_event.get("body"))
+        if MOCK.get("capabilityUpdate"):
+            log("capabilitiesEvent", {"capabilities": MOCK["capabilityUpdate"]})
+            event("capabilities", {"capabilities": MOCK["capabilityUpdate"]})
         bps = mock_sorted_breakpoints()
-        if MOCK["legacy"] or MOCK["stop_on_entry"] or not bps:
+        if MOCK.get("stopOnException"):
+            MOCK["stop_path"] = None
+            MOCK["stop_line"] = 2
+            mock_emit_stopped("exception")
+        elif MOCK["legacy"] or MOCK["stop_on_entry"] or not bps:
             MOCK["stop_path"] = None
             MOCK["stop_line"] = 2
             mock_emit_stopped("entry")
@@ -585,6 +622,37 @@ def handle_mock(req):
             MOCK["stop_path"] = stop_path
             MOCK["stop_line"] = bp["line"]
             mock_emit_stopped("breakpoint")
+    elif command == "loadedSources":
+        log("loadedSources")
+        sources = MOCK.get("loadedSources") or [mock_source_obj()]
+        respond(req, {"sources": sources})
+        for loaded_event in MOCK.get("loadedSourceEvents", []):
+            reason = loaded_event.get("reason")
+            source = loaded_event.get("source")
+            if reason and isinstance(source, dict):
+                log("loadedSourceEvent", {"reason": reason, "source": source})
+                event("loadedSource", {"reason": reason, "source": source})
+    elif command == "exceptionInfo":
+        log("exceptionInfo", {"threadId": args.get("threadId")})
+        info = MOCK.get("exceptionInfo") or {
+            "exceptionId": "MockError",
+            "description": "Mock exception",
+            "breakMode": "always",
+            "details": {
+                "typeName": "MockError",
+                "fullTypeName": "mock.MockError",
+                "message": "something went wrong",
+                "stackTrace": "  at main (mock_program.py:2)\n  at helper (mock_program.py:4)",
+                "evaluateName": "exc",
+                "innerException": [
+                    {
+                        "typeName": "RootError",
+                        "message": "root cause",
+                    }
+                ],
+            },
+        }
+        respond(req, info)
     elif command == "threads":
         log("threads")
         respond(req, {"threads": [{"id": 1, "name": "Main Thread"}]})
