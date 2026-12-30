@@ -5,6 +5,9 @@
 ```text
 bucode [PATH ...]                         Open files or a folder
 bucode --goto FILE:LINE[:COLUMN]          Open a file at a line/column
+bucode vscode://file/PATH[:LINE[:COL]]    Open a file through a deep link
+bucode vscode://settings/QUERY            Open Settings with a search query
+bucode command:COMMAND[?JSON_ARGS]        Run a command URI
 bucode --diff FILE1 FILE2                 Compare two files
 bucode --merge PATH1 PATH2 BASE RESULT    Three-way merge into RESULT
 bucode -w, --wait                         Wait for opened files to close
@@ -25,10 +28,15 @@ Multiple positional files open as tabs. `--user-data-dir` and `--profile`
 select where settings, keybindings, and session state are read/written;
 `--extensions-dir` overrides the extension root and `--disable-extensions` /
 `--disable-extension` suppress activation for this session without changing
-persisted extension state. `--diff`/`--merge`, `--wait`, `--new-window`, and
-`--reuse-window` are accepted for `code` command-line compatibility; the
-diff/merge editor and cross-process single-instance window handoff remain
-separate workbench items.
+persisted extension state. `--diff`/`--merge` open the built-in diff and merge
+editor tabs. `--wait`, `--new-window`, and `--reuse-window` are accepted for
+`code` command-line compatibility; cross-process single-instance window handoff
+remains a workbench item.
+
+Positional `vscode://file/{path}[:line[:column]]` deep links open files (with an
+optional cursor position), `vscode://settings/{query}` opens the Settings editor
+with a query, and `command:{id}?{json-args}` or `vscode://command/{id}` runs a
+command URI (JSON array arguments spread into positional command arguments).
 
 Screenshot states include `editor`, `palette`, `quickopen`, `find`, `search`,
 `welcome`, `settings`, `extensions`, `scm`, `terminal`, `split`, and `debug`.

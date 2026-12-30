@@ -75,6 +75,7 @@ pub mod task;
 pub mod terminal;
 pub mod textmate;
 pub mod theme;
+pub mod uri;
 pub mod viewmap;
 pub mod workspace;
 

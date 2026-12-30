@@ -29,6 +29,7 @@ mod statusbar;
 mod text_input;
 mod themes;
 mod titlebar;
+mod uri;
 mod webview;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2623,6 +2624,9 @@ pub struct Workbench {
     /// queued by extension UI (welcome links, view actions) to run on the next
     /// frame where `Window` is available.
     pub(super) pending_view_command: Option<(String, Vec<Value>)>,
+    /// `vscode://`/`command:` deep links queued during startup or from UI and
+    /// applied on the next render frame.
+    pub(super) pending_uris: Vec<crate::model::uri::UriTarget>,
     /// Dynamic context keys set by extensions through `setContext`.
     pub ext_context_keys: HashMap<String, Value>,
     pub ext_progress: BTreeMap<i64, ExtProgressState>,
@@ -2939,6 +2943,7 @@ impl Workbench {
             ext_secondary_container: None,
             focused_view: None,
             pending_view_command: None,
+            pending_uris: Vec::new(),
             ext_view_menu: None,
             ext_context_keys: HashMap::new(),
             ext_progress: BTreeMap::new(),
@@ -7245,9 +7250,8 @@ impl Workbench {
                 self.load_file(&path);
             }
             "preferences.open_settings_ui" | "preferences.settings" => {
-                self.open_settings_view(cx);
-            }
-            "workbench.action.openSettings" => {
+                // `workbench.action.openSettings` canonicalizes here and may
+                // carry a query (including command URIs), so consume it here.
                 self.settings_query =
                     settings::open_settings_query_arg(args).unwrap_or_default();
                 self.open_settings_view(cx);
@@ -9988,6 +9992,7 @@ impl Render for Workbench {
         if let Some((command, args)) = self.pending_view_command.take() {
             self.execute_command_with_args(&command, &args, window, cx);
         }
+        self.flush_pending_uris(window, cx);
         self.sync_inline_completion_activity();
         self.flush_inline_completion_request();
         self.flush_pending_completion(cx);

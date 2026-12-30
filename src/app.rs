@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use blenderui::prelude::*;
 
+use crate::model::uri::{UriTarget, parse_uri};
 use crate::workbench::Workbench;
 
 pub const APP_NAME: &str = "bucode";
@@ -60,6 +61,8 @@ pub struct Cli {
     pub paths: Vec<PathBuf>,
     pub goto: bool,
     pub goto_target: Option<GotoTarget>,
+    /// `vscode://` and `command:` positional arguments in command-line order.
+    pub uris: Vec<UriTarget>,
     pub diff: Option<DiffArgs>,
     pub merge: Option<MergeArgs>,
     pub wait: bool,
@@ -130,6 +133,22 @@ fn push_path(cli: &mut Cli, raw: String) -> Result<(), String> {
     Ok(())
 }
 
+fn is_uri_argument(raw: &str) -> bool {
+    raw.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("vscode:"))
+        || raw
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("command:"))
+}
+
+fn push_positional(cli: &mut Cli, raw: String) -> Result<(), String> {
+    if is_uri_argument(&raw) {
+        let target = parse_uri(&raw).map_err(|err| format!("invalid URI '{raw}': {err}"))?;
+        cli.uris.push(target);
+        return Ok(());
+    }
+    push_path(cli, raw)
+}
+
 fn take_value<I>(args: &mut I, flag: &str, what: &str) -> Result<String, String>
 where
     I: Iterator<Item = String>,
@@ -166,7 +185,7 @@ where
     let mut positional_only = false;
     while let Some(arg) = args.next() {
         if positional_only {
-            push_path(&mut cli, arg)?;
+            push_positional(&mut cli, arg)?;
             continue;
         }
         if arg == "--" {
@@ -261,7 +280,7 @@ where
             other if other.starts_with('-') => {
                 return Err(format!("unknown option {other}"));
             }
-            other => push_path(&mut cli, other.to_string())?,
+            other => push_positional(&mut cli, other.to_string())?,
         }
     }
     Ok(cli)
@@ -285,6 +304,9 @@ pub fn print_help() {
 USAGE:
     bucode [PATH ...]             open files or a folder (default: current folder)
     bucode --goto FILE:LINE[:COL] open a file at a line and optional column
+    bucode vscode://file/PATH[:LINE[:COL]]
+                                  open a file through a vscode:// URL
+    bucode command:COMMAND[?ARGS] run a command URI
     bucode --diff FILE1 FILE2     compare two files
     bucode --merge PATH1 PATH2 BASE RESULT
                                   three-way merge into RESULT
@@ -355,6 +377,12 @@ pub fn load_fonts() {
 fn initial_path(cli: &Cli) -> Option<PathBuf> {
     if let Some(p) = &cli.path {
         return Some(p.clone());
+    }
+    if let Some(path) = cli.uris.iter().find_map(|uri| match uri {
+        UriTarget::File { path, .. } => Some(path.clone()),
+        _ => None,
+    }) {
+        return Some(path);
     }
     if cli.state == "welcome" {
         return None;
@@ -476,6 +504,7 @@ pub fn run() {
     let config = effective_config_dir(&cli);
     let startup = cli_startup_paths(&cli);
     let goto = cli.goto_target.clone();
+    let uris = cli.uris.clone();
     let diff_cli = cli.diff.clone();
     let merge_cli = cli.merge.clone();
     let extensions_dir = cli.extensions_dir.clone();
@@ -487,6 +516,7 @@ pub fn run() {
         let config = config.clone();
         let startup = startup.clone();
         let goto = goto.clone();
+        let uris = uris.clone();
         let diff_cli = diff_cli.clone();
         let merge_cli = merge_cli.clone();
         let extensions_dir = extensions_dir.clone();
@@ -500,6 +530,9 @@ pub fn run() {
                 wb.open_startup_paths(&startup);
                 if let Some(target) = goto.as_ref() {
                     wb.open_file_at(&target.path, target.line, target.column);
+                }
+                for target in &uris {
+                    wb.queue_uri_target(target.clone());
                 }
                 if let Some(diff) = diff_cli.as_ref() {
                     wb.open_diff_editor(&diff.left, &diff.right, cx);
@@ -560,6 +593,7 @@ fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
     }
     let startup = cli_startup_paths(cli);
     let goto = cli.goto_target.clone();
+    let uris = cli.uris.clone();
     let diff_cli = cli.diff.clone();
     let merge_cli = cli.merge.clone();
     let extensions_dir = cli.extensions_dir.clone();
@@ -569,6 +603,7 @@ fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
         let opts = window_options(1440.0, 900.0);
         let startup = startup.clone();
         let goto = goto.clone();
+        let uris = uris.clone();
         let diff_cli = diff_cli.clone();
         let merge_cli = merge_cli.clone();
         let config = config.clone();
@@ -584,6 +619,9 @@ fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
                     wb.open_startup_paths(&startup);
                     if let Some(target) = goto.as_ref() {
                         wb.open_file_at(&target.path, target.line, target.column);
+                    }
+                    for target in &uris {
+                        wb.queue_uri_target(target.clone());
                     }
                     if let Some(diff) = diff_cli.as_ref() {
                         wb.open_diff_editor(&diff.left, &diff.right, cx);
@@ -1182,6 +1220,57 @@ mod tests {
         assert_eq!(cli.disabled_extensions, vec!["acme.one".to_string()]);
         assert_eq!(cli.profile.as_deref(), Some("work"));
         assert!(cli.status);
+    }
+
+    #[test]
+    fn cli_parses_vscode_and_command_uris() {
+        let cli = parse(&[
+            "vscode://file/tmp/a.rs:3:2",
+            "command:workbench.action.openSettings?%5B%22zoom%22%5D",
+            "src",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.uris,
+            vec![
+                UriTarget::File {
+                    path: PathBuf::from("/tmp/a.rs"),
+                    line: Some(3),
+                    column: Some(2),
+                },
+                UriTarget::Command {
+                    id: "workbench.action.openSettings".to_string(),
+                    args: vec![serde_json::json!("zoom")],
+                },
+            ]
+        );
+        assert_eq!(cli.path, Some(PathBuf::from("src")));
+        assert_eq!(cli.paths, vec![PathBuf::from("src")]);
+
+        let cli = parse(&["vscode://file/tmp/b.rs:7"]).unwrap();
+        assert_eq!(
+            cli.uris,
+            vec![UriTarget::File {
+                path: PathBuf::from("/tmp/b.rs"),
+                line: Some(7),
+                column: None,
+            }]
+        );
+        assert_eq!(cli.path, None);
+        assert_eq!(initial_path(&cli), Some(PathBuf::from("/tmp/b.rs")));
+
+        let cli = parse(&["vscode://settings/editor.wordWrap"]).unwrap();
+        assert_eq!(
+            cli.uris,
+            vec![UriTarget::Settings {
+                query: "editor.wordWrap".to_string(),
+            }]
+        );
+
+        let err = parse(&["vscode://file/tmp/a.rs:0"]).unwrap_err();
+        assert!(err.contains("invalid URI"), "{err}");
+        let err = parse(&["command:"]).unwrap_err();
+        assert!(err.contains("invalid URI"), "{err}");
     }
 
     #[test]

@@ -24063,6 +24063,92 @@ fn cli_startup_paths_open_multiple_files_and_goto_position() {
 }
 
 #[test]
+fn uri_deep_links_open_files_settings_commands_and_queue() {
+    let dir = temp_dir("uri");
+    let file = dir.join("main.rs");
+    let source: String = (1..=15)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, &source).unwrap();
+    let cfg = temp_config("uri");
+    let file_url = format!("vscode://file{}", file.display());
+    let positioned_url = format!("vscode://file{}:6:4", file.display());
+    let queued_url = format!("vscode://file{}:10", file.display());
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, None, &cfg);
+        let w = h.id;
+
+        h.update(cx, |wb, window, cx| {
+            wb.open_uri(&file_url, window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.active_doc().and_then(|d| d.doc.path.clone()),
+                Some(file.canonicalize().unwrap())
+            );
+            assert_eq!(wb.active_doc().unwrap().doc.cursor(), Position::new(0, 0));
+            assert_eq!(wb.docs.len(), 1);
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.open_uri(&positioned_url, window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 1);
+            assert_eq!(wb.active_doc().unwrap().doc.cursor(), Position::new(5, 3));
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.open_uri("vscode://settings/editor.wordWrap", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.settings_open);
+            assert_eq!(wb.settings_query, "editor.wordWrap");
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.open_uri(
+                "command:workbench.action.openSettings?%5B%22terminal%20shell%22%5D",
+                window,
+                cx,
+            );
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.settings_open);
+            assert_eq!(wb.settings_query, "terminal shell");
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.open_uri("vscode://file/tmp/a.rs:0", window, cx);
+        });
+        cx.draw(w);
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Cannot open URI")
+        );
+
+        h.update(cx, |wb, _, _| {
+            wb.queue_uri(&queued_url);
+        });
+        cx.draw(w);
+        let wb = wb(&h, cx);
+        assert_eq!(wb.active_doc().unwrap().doc.cursor(), Position::new(9, 0));
+        assert!(!wb.settings_open);
+    });
+}
+
+#[test]
 fn lsp_folding_ranges_apply_and_refresh_after_edits() {
     let dir = temp_dir("lsp-fold");
     let file = dir.join("sample.py");
