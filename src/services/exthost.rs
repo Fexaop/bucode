@@ -122,6 +122,16 @@ const MAX_HOST_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
 /// Maximum bytes of an invalid host event echoed into a log message.
 const MAX_INVALID_EVENT_PREVIEW_BYTES: usize = 512;
+/// Maximum text edits carried by one chat response edit part.
+pub const MAX_CHAT_PART_EDITS: usize = 64;
+/// Maximum file operations carried by one chat response edit part.
+pub const MAX_CHAT_PART_FILE_OPS: usize = 16;
+/// Maximum total replacement text bytes across a chat response edit part.
+pub const MAX_CHAT_PART_EDIT_TEXT_BYTES: usize = 64 * 1024;
+/// Maximum bytes of a single file path in a chat response edit part.
+pub const MAX_CHAT_PART_PATH_BYTES: usize = 4 * 1024;
+/// Maximum bytes of the display URI in a chat response edit part.
+pub const MAX_CHAT_PART_EDIT_URI_BYTES: usize = 4 * 1024;
 
 /// Callback receiving events from the extension host.
 pub type ExtHostEventCallback = Arc<dyn Fn(ExtHostEvent) + Send + Sync>;
@@ -745,7 +755,7 @@ impl ExtSelection {
 }
 
 /// One text edit in a `WorkspaceEdit`, grouped by file path.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtWorkspaceTextEdit {
     pub path: PathBuf,
     #[serde(default)]
@@ -1330,7 +1340,8 @@ pub struct ExtQuickPickItem {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtChatPart {
-    /// `markdown`, `progress`, `anchor`, `reference`, `button`, or `filetree`.
+    /// `markdown`, `progress`, `anchor`, `reference`, `button`, `filetree`,
+    /// `textEdit`, or `workspaceEdit`.
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
@@ -1343,6 +1354,18 @@ pub struct ExtChatPart {
     pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<Value>,
+    /// Marks a `textEdit` part whose edits are already finished; an `isDone`
+    /// marker without edits must not become an empty edit card.
+    #[serde(default)]
+    pub is_done: bool,
+    /// Text edits for `textEdit` / `workspaceEdit` parts, in the same shape as
+    /// [`ExtWorkspaceTextEdit`].
+    #[serde(default)]
+    pub edits: Vec<ExtWorkspaceTextEdit>,
+    /// File operations for `workspaceEdit` parts, in the same shape as
+    /// [`ExtFileOperation`].
+    #[serde(default, rename = "fileOperations")]
+    pub file_operations: Vec<ExtFileOperation>,
 }
 
 /// A followup suggestion returned by a chat participant.
@@ -3934,6 +3957,92 @@ fn default_output_channel() -> String {
     "Extension Host".to_string()
 }
 
+/// Returns true when `value` is a file URI or an absolute file path. Chat edit
+/// parts must never target untitled, virtual, or remote schemes.
+fn is_chat_file_target(value: &str) -> bool {
+    if value.is_empty() || value.contains('\0') {
+        return false;
+    }
+    if let Some(colon) = value.find(':') {
+        let scheme = &value[..colon];
+        let looks_like_scheme = !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if looks_like_scheme {
+            if !scheme.eq_ignore_ascii_case("file") {
+                return false;
+            }
+            let rest = &value[colon + 1..];
+            return rest.starts_with("//") || rest.starts_with('/');
+        }
+    }
+    Path::new(value).is_absolute()
+}
+
+fn chat_path_within_bounds(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    !text.is_empty()
+        && text.len() <= MAX_CHAT_PART_PATH_BYTES
+        && !text.contains('\0')
+        && path.is_absolute()
+}
+
+fn chat_range_within_bounds(start: ExtPosition, end: ExtPosition) -> bool {
+    (start.line, start.character) <= (end.line, end.character)
+}
+
+/// Validates untrusted chat edit parts at the wire boundary. Oversized or
+/// malformed edit parts are dropped whole instead of truncating the edit list.
+fn chat_part_within_bounds(part: &ExtChatPart) -> bool {
+    if part.edits.len() > MAX_CHAT_PART_EDITS
+        || part.file_operations.len() > MAX_CHAT_PART_FILE_OPS
+    {
+        return false;
+    }
+    let is_edit_kind = matches!(part.kind.as_str(), "textEdit" | "workspaceEdit");
+    if !is_edit_kind {
+        // Only edit parts may carry edits or file operations; reject anything
+        // else so non-edit renderers never observe unexpected edit payloads.
+        return part.edits.is_empty() && part.file_operations.is_empty();
+    }
+    if part.kind == "textEdit" {
+        let Some(uri) = part.uri.as_deref() else {
+            return false;
+        };
+        if uri.len() > MAX_CHAT_PART_EDIT_URI_BYTES || !is_chat_file_target(uri) {
+            return false;
+        }
+    }
+    let mut text_bytes = 0usize;
+    for edit in &part.edits {
+        if !chat_path_within_bounds(&edit.path) {
+            return false;
+        }
+        if !chat_range_within_bounds(edit.start, edit.end) {
+            return false;
+        }
+        text_bytes = text_bytes.saturating_add(edit.text.len());
+        if text_bytes > MAX_CHAT_PART_EDIT_TEXT_BYTES {
+            return false;
+        }
+    }
+    for operation in &part.file_operations {
+        let valid = match operation {
+            ExtFileOperation::Create { path, .. } => chat_path_within_bounds(path),
+            ExtFileOperation::Delete { path, .. } => chat_path_within_bounds(path),
+            ExtFileOperation::Rename {
+                old_path, new_path, ..
+            } => chat_path_within_bounds(old_path) && chat_path_within_bounds(new_path),
+        };
+        if !valid {
+            return false;
+        }
+    }
+    true
+}
+
 fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
     let kind = match value.get("type").and_then(Value::as_str) {
         Some(kind) => kind.to_string(),
@@ -4549,8 +4658,21 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
             }
         }
         "chatPart" => {
-            let raw: RawChatPart = serde_json::from_value(value)
-                .map_err(|e| format!("bad chatPart event: {e}"))?;
+            let edit_kind = value
+                .get("part")
+                .and_then(|part| part.get("kind"))
+                .and_then(Value::as_str)
+                .is_some_and(|kind| matches!(kind, "textEdit" | "workspaceEdit"));
+            let raw: RawChatPart = match serde_json::from_value(value) {
+                Ok(raw) => raw,
+                // Malformed edit parts are dropped whole rather than turning
+                // into a log event and losing the rest of the chat response.
+                Err(_err) if edit_kind => return Ok(None),
+                Err(e) => return Err(format!("bad chatPart event: {e}")),
+            };
+            if !chat_part_within_bounds(&raw.part) {
+                return Ok(None);
+            }
             ExtHostEvent::ChatPart {
                 request_id: raw.request_id,
                 part: raw.part,
@@ -5525,6 +5647,331 @@ mod tests {
                 assert_eq!(metadata["model"], "gpt-4");
             }
             other => panic!("expected ChatDone, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_chat_edit_parts() {
+        // textEdit part with uri, edits, and isDone.
+        let event = parse_event(json!({
+            "type": "chatPart",
+            "requestId": 42,
+            "part": {
+                "kind": "textEdit",
+                "uri": "file:///workspace/src/lib.rs",
+                "isDone": true,
+                "edits": [{
+                    "path": "/workspace/src/lib.rs",
+                    "start": { "line": 10, "character": 4 },
+                    "end": { "line": 10, "character": 12 },
+                    "text": "new_name",
+                }],
+            },
+        }))
+        .unwrap()
+        .unwrap();
+        match event {
+            ExtHostEvent::ChatPart { request_id, part } => {
+                assert_eq!(request_id, 42);
+                assert_eq!(part.kind, "textEdit");
+                assert_eq!(part.uri.as_deref(), Some("file:///workspace/src/lib.rs"));
+                assert!(part.is_done);
+                assert_eq!(part.edits.len(), 1);
+                assert_eq!(
+                    part.edits[0],
+                    ExtWorkspaceTextEdit {
+                        path: PathBuf::from("/workspace/src/lib.rs"),
+                        start: ExtPosition::new(10, 4),
+                        end: ExtPosition::new(10, 12),
+                        text: "new_name".to_string(),
+                    }
+                );
+                assert!(part.file_operations.is_empty());
+            }
+            other => panic!("expected ChatPart, got {other:?}"),
+        }
+
+        // workspaceEdit part with text edits and create/rename file operations.
+        let event = parse_event(json!({
+            "type": "chatPart",
+            "requestId": 43,
+            "part": {
+                "kind": "workspaceEdit",
+                "edits": [{
+                    "path": "/workspace/src/a.ts",
+                    "start": { "line": 2, "character": 0 },
+                    "end": { "line": 2, "character": 5 },
+                    "text": "let x = 1;",
+                }],
+                "fileOperations": [
+                    {
+                        "kind": "create",
+                        "path": "/workspace/src/new.ts",
+                        "overwrite": false,
+                        "ignoreIfExists": false,
+                    },
+                    {
+                        "kind": "delete",
+                        "path": "/workspace/src/old.ts",
+                        "recursive": true,
+                        "ignoreIfNotExists": true,
+                    },
+                    {
+                        "kind": "rename",
+                        "oldPath": "/workspace/src/a.ts",
+                        "newPath": "/workspace/src/b.ts",
+                        "overwrite": true,
+                        "ignoreIfExists": true,
+                    },
+                ],
+            },
+        }))
+        .unwrap()
+        .unwrap();
+        match event {
+            ExtHostEvent::ChatPart { request_id, part } => {
+                assert_eq!(request_id, 43);
+                assert_eq!(part.kind, "workspaceEdit");
+                assert!(!part.is_done);
+                assert_eq!(part.uri, None);
+                assert_eq!(part.edits.len(), 1);
+                assert_eq!(part.edits[0].text, "let x = 1;");
+                assert_eq!(
+                    part.file_operations,
+                    vec![
+                        ExtFileOperation::Create {
+                            path: PathBuf::from("/workspace/src/new.ts"),
+                            overwrite: false,
+                            ignore_if_exists: false,
+                        },
+                        ExtFileOperation::Delete {
+                            path: PathBuf::from("/workspace/src/old.ts"),
+                            recursive: true,
+                            ignore_if_not_exists: true,
+                        },
+                        ExtFileOperation::Rename {
+                            old_path: PathBuf::from("/workspace/src/a.ts"),
+                            new_path: PathBuf::from("/workspace/src/b.ts"),
+                            overwrite: true,
+                            ignore_if_exists: true,
+                        },
+                    ]
+                );
+            }
+            other => panic!("expected ChatPart, got {other:?}"),
+        }
+
+        // Old non-edit parts keep serde defaults for the edit fields.
+        let event = parse_event(json!({
+            "type": "chatPart",
+            "requestId": 44,
+            "part": { "kind": "markdown", "text": "Hello" },
+        }))
+        .unwrap()
+        .unwrap();
+        match event {
+            ExtHostEvent::ChatPart { part, .. } => {
+                assert_eq!(part.kind, "markdown");
+                assert!(!part.is_done);
+                assert!(part.edits.is_empty());
+                assert!(part.file_operations.is_empty());
+            }
+            other => panic!("expected ChatPart, got {other:?}"),
+        }
+
+        // An isDone marker without edits is accepted for the existing target.
+        let event = parse_event(json!({
+            "type": "chatPart",
+            "requestId": 45,
+            "part": {
+                "kind": "textEdit",
+                "uri": "file:///workspace/src/lib.rs",
+                "isDone": true,
+            },
+        }))
+        .unwrap()
+        .unwrap();
+        match event {
+            ExtHostEvent::ChatPart { part, .. } => {
+                assert_eq!(part.kind, "textEdit");
+                assert!(part.is_done);
+                assert!(part.edits.is_empty());
+                assert!(part.file_operations.is_empty());
+            }
+            other => panic!("expected ChatPart, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chat_edit_parts_drop_oversized_and_invalid_payloads() {
+        let edit = |line: u32| {
+            json!({
+                "path": "/workspace/src/lib.rs",
+                "start": { "line": line, "character": 0 },
+                "end": { "line": line, "character": 1 },
+                "text": "x",
+            })
+        };
+        let event_with_edits = |edits: Vec<Value>| {
+            json!({
+                "type": "chatPart",
+                "requestId": 1,
+                "part": {
+                    "kind": "textEdit",
+                    "uri": "file:///workspace/src/lib.rs",
+                    "edits": edits,
+                },
+            })
+        };
+
+        // Exactly the limit is accepted; one more edit is dropped whole.
+        let max_edits: Vec<Value> = (0..MAX_CHAT_PART_EDITS as u32).map(edit).collect();
+        assert!(parse_event(event_with_edits(max_edits.clone()))
+            .unwrap()
+            .is_some());
+        let mut too_many = max_edits;
+        too_many.push(edit(100));
+        assert!(parse_event(event_with_edits(too_many)).unwrap().is_none());
+
+        // Total replacement text bytes over the cap are dropped, not truncated.
+        let oversized_text = "x".repeat(MAX_CHAT_PART_EDIT_TEXT_BYTES + 1);
+        let event = parse_event(json!({
+            "type": "chatPart",
+            "requestId": 1,
+            "part": {
+                "kind": "textEdit",
+                "uri": "file:///workspace/src/lib.rs",
+                "edits": [{
+                    "path": "/workspace/src/lib.rs",
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 1 },
+                    "text": oversized_text,
+                }],
+            },
+        }))
+        .unwrap();
+        assert!(event.is_none());
+
+        // Too many file operations are dropped.
+        let file_ops: Vec<Value> = (0..=MAX_CHAT_PART_FILE_OPS)
+            .map(|i| {
+                json!({
+                    "kind": "create",
+                    "path": format!("/workspace/src/f{i}.ts"),
+                    "overwrite": false,
+                    "ignoreIfExists": false,
+                })
+            })
+            .collect();
+        let event = parse_event(json!({
+            "type": "chatPart",
+            "requestId": 1,
+            "part": { "kind": "workspaceEdit", "edits": [], "fileOperations": file_ops },
+        }))
+        .unwrap();
+        assert!(event.is_none());
+
+        // Non-file URIs, relative paths, reversed ranges, negative positions,
+        // and oversized paths/URIs drop the whole edit part.
+        for part in [
+            json!({
+                "kind": "textEdit",
+                "uri": "untitled:Untitled-1",
+                "edits": [edit(0)],
+            }),
+            json!({
+                "kind": "textEdit",
+                "uri": "file:///workspace/src/lib.rs",
+                "edits": [{
+                    "path": "src/lib.rs",
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 1 },
+                    "text": "x",
+                }],
+            }),
+            json!({
+                "kind": "textEdit",
+                "uri": "file:///workspace/src/lib.rs",
+                "edits": [{
+                    "path": "/workspace/src/lib.rs",
+                    "start": { "line": 2, "character": 0 },
+                    "end": { "line": 1, "character": 0 },
+                    "text": "x",
+                }],
+            }),
+            json!({
+                "kind": "textEdit",
+                "uri": "file:///workspace/src/lib.rs",
+                "edits": [{
+                    "path": "/workspace/src/lib.rs",
+                    "start": { "line": -1, "character": 0 },
+                    "end": { "line": 0, "character": 0 },
+                    "text": "x",
+                }],
+            }),
+            json!({
+                "kind": "textEdit",
+                "uri": "http://example.com/a.rs",
+                "edits": [edit(0)],
+            }),
+            json!({
+                "kind": "workspaceEdit",
+                "edits": [{
+                    "path": format!("/workspace/{}", "a".repeat(MAX_CHAT_PART_PATH_BYTES)),
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 1 },
+                    "text": "x",
+                }],
+            }),
+            json!({
+                "kind": "textEdit",
+                "uri": format!("file:///workspace/{}", "a".repeat(MAX_CHAT_PART_EDIT_URI_BYTES)),
+                "edits": [edit(0)],
+            }),
+        ] {
+            let event = parse_event(json!({
+                "type": "chatPart",
+                "requestId": 1,
+                "part": part,
+            }))
+            .unwrap();
+            assert!(event.is_none(), "invalid edit part should be dropped: {part}");
+        }
+
+        // Malformed edit entries are dropped whole too.
+        for part in [
+            json!({
+                "kind": "textEdit",
+                "uri": "file:///workspace/src/lib.rs",
+                "edits": [42],
+            }),
+            json!({
+                "kind": "textEdit",
+                "uri": "file:///workspace/src/lib.rs",
+                "edits": [{
+                    "path": "/workspace/src/lib.rs",
+                    "start": { "line": 5, "character": 0 },
+                    "text": "missing end defaults to 0,0 and reverses the range",
+                }],
+            }),
+            json!({
+                "kind": "workspaceEdit",
+                "edits": [],
+                "fileOperations": [{ "kind": "create", "path": "relative.ts" }],
+            }),
+            json!({
+                "kind": "markdown",
+                "text": "not an edit part",
+                "edits": [edit(0)],
+            }),
+        ] {
+            let event = parse_event(json!({
+                "type": "chatPart",
+                "requestId": 1,
+                "part": part,
+            }))
+            .unwrap();
+            assert!(event.is_none(), "malformed edit part should be dropped: {part}");
         }
     }
 

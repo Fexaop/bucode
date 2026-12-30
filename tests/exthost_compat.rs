@@ -234,11 +234,29 @@ exports.activate = async function () {
     const part = new vscode.ChatResponseReferencePart(vscode.Uri.file('/tmp/ref.txt'));
     const progress2 = new vscode.ChatResponseProgressPart2('working');
     const workspaceEdit = new vscode.WorkspaceEdit();
+    workspaceEdit.replace(
+      vscode.Uri.file('/tmp/edit.txt'),
+      new vscode.Range(0, 0, 0, 1),
+      'x'
+    );
     const textEditPart = new vscode.ChatResponseTextEditPart(vscode.Uri.file('/tmp/edit.txt'), workspaceEdit);
+    const textEditDonePart = new vscode.ChatResponseTextEditPart(vscode.Uri.file('/tmp/edit.txt'), true);
+    const workspaceEditPart = new vscode.ChatResponseWorkspaceEditPart(workspaceEdit);
+    const legacyWorkspaceEdits = [{ uri: vscode.Uri.file('/tmp/edit.txt') }];
+    const legacyWorkspaceEditPart = new vscode.ChatResponseWorkspaceEditPart(legacyWorkspaceEdits);
     snapshot.proposedParts =
       part.value.fsPath === '/tmp/ref.txt' &&
       progress2.value === 'working' &&
       Array.isArray(textEditPart.edits) &&
+      textEditPart.edits.length === 1 &&
+      textEditPart.isDone === false &&
+      textEditPart._workspaceEdit === workspaceEdit &&
+      textEditDonePart.isDone === true &&
+      workspaceEditPart.edit === workspaceEdit &&
+      Array.isArray(workspaceEditPart.edits) &&
+      workspaceEditPart.edits.length === 1 &&
+      legacyWorkspaceEditPart.edit === legacyWorkspaceEdits &&
+      legacyWorkspaceEditPart.edits === legacyWorkspaceEdits &&
       new vscode.LanguageModelTextPart2('hello').value === 'hello' &&
       new vscode.LanguageModelDataPart2(new TextEncoder().encode('data'), 'text/plain').mimeType === 'text/plain' &&
       new vscode.ChatRequestTurn2('hi', undefined, [], 'agent', undefined, []).prompt === 'hi' &&

@@ -1317,13 +1317,75 @@ class ChatResponseInfoPart {
   }
 }
 
+function isWorkspaceEditLike(value) {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      typeof value.entries === 'function'
+  );
+}
+
+function chatUriPathText(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value.fsPath === 'string') return value.fsPath;
+  if (typeof value.path === 'string') return value.path;
+  try {
+    return String(value);
+  } catch (_err) {
+    return '';
+  }
+}
+
+function workspaceEditTextEditsForUri(edit, uri) {
+  if (!isWorkspaceEditLike(edit)) return [];
+  if (typeof edit.get === 'function') {
+    try {
+      const list = edit.get(uri);
+      if (Array.isArray(list)) return list.slice();
+    } catch (_err) {
+      // Fall through to the entries() view below.
+    }
+  }
+  const target = chatUriPathText(uri);
+  let entries = [];
+  try {
+    entries = edit.entries() || [];
+  } catch (_err) {
+    entries = [];
+  }
+  const result = [];
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (target && chatUriPathText(entry.uri) !== target) continue;
+    result.push({
+      range: { start: entry.start, end: entry.end },
+      newText: entry.text === undefined || entry.text === null ? '' : String(entry.text),
+    });
+  }
+  return result;
+}
+
 class ChatResponseTextEditPart {
   constructor(uri, edits) {
     this.uri = uri;
     if (edits === true) {
       this.isDone = true;
       this.edits = [];
+    } else if (isWorkspaceEditLike(edits)) {
+      this.isDone = false;
+      this.edits = workspaceEditTextEditsForUri(edits, uri);
+      // Keep the original WorkspaceEdit (including file operations) without
+      // changing the enumerable API shape extensions expect.
+      Object.defineProperty(this, '_workspaceEdit', {
+        value: edits,
+        enumerable: false,
+        configurable: false,
+        writable: false,
+      });
     } else {
+      this.isDone = false;
       this.edits = Array.isArray(edits) ? edits.slice() : edits === undefined || edits === null ? [] : [edits];
     }
   }
@@ -1343,7 +1405,24 @@ class ChatResponseNotebookEditPart {
 
 class ChatResponseWorkspaceEditPart {
   constructor(edits) {
-    this.edits = Array.isArray(edits) ? edits : [];
+    if (isWorkspaceEditLike(edits)) {
+      this.edit = edits;
+      let entries = [];
+      try {
+        entries = edits.entries() || [];
+      } catch (_err) {
+        entries = [];
+      }
+      this.edits = Array.isArray(entries) ? entries.slice() : [];
+    } else if (Array.isArray(edits)) {
+      // Legacy array input: keep both the historical `.edits` field and the
+      // modern `.edit` name pointing at the retained data.
+      this.edit = edits;
+      this.edits = edits;
+    } else {
+      this.edit = edits;
+      this.edits = [];
+    }
   }
 }
 

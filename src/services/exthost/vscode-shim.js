@@ -1740,6 +1740,24 @@ class DataTransfer {
   }
 }
 
+function withUriSchemes(operation, values) {
+  const schemes = [];
+  for (const value of values) {
+    if (value && typeof value === 'object' && typeof value.scheme === 'string') {
+      schemes.push(value.scheme);
+    }
+  }
+  if (schemes.length > 0) {
+    Object.defineProperty(operation, '_uriSchemes', {
+      value: schemes,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+  }
+  return operation;
+}
+
 class WorkspaceEdit {
   constructor() {
     this._edits = [];
@@ -1777,31 +1795,46 @@ class WorkspaceEdit {
   }
   createFile(uri, options) {
     const opts = options && typeof options === 'object' ? options : {};
-    this._fileOps.push({
-      kind: 'create',
-      path: pathOfUriOrPath(uri),
-      overwrite: !!opts.overwrite,
-      ignoreIfExists: !!opts.ignoreIfExists,
-    });
+    this._fileOps.push(
+      withUriSchemes(
+        {
+          kind: 'create',
+          path: pathOfUriOrPath(uri),
+          overwrite: !!opts.overwrite,
+          ignoreIfExists: !!opts.ignoreIfExists,
+        },
+        [uri]
+      )
+    );
   }
   deleteFile(uri, options) {
     const opts = options && typeof options === 'object' ? options : {};
-    this._fileOps.push({
-      kind: 'delete',
-      path: pathOfUriOrPath(uri),
-      recursive: !!opts.recursive,
-      ignoreIfNotExists: !!opts.ignoreIfNotExists,
-    });
+    this._fileOps.push(
+      withUriSchemes(
+        {
+          kind: 'delete',
+          path: pathOfUriOrPath(uri),
+          recursive: !!opts.recursive,
+          ignoreIfNotExists: !!opts.ignoreIfNotExists,
+        },
+        [uri]
+      )
+    );
   }
   renameFile(oldUri, newUri, options) {
     const opts = options && typeof options === 'object' ? options : {};
-    this._fileOps.push({
-      kind: 'rename',
-      oldPath: pathOfUriOrPath(oldUri),
-      newPath: pathOfUriOrPath(newUri),
-      overwrite: !!opts.overwrite,
-      ignoreIfExists: !!opts.ignoreIfExists,
-    });
+    this._fileOps.push(
+      withUriSchemes(
+        {
+          kind: 'rename',
+          oldPath: pathOfUriOrPath(oldUri),
+          newPath: pathOfUriOrPath(newUri),
+          overwrite: !!opts.overwrite,
+          ignoreIfExists: !!opts.ignoreIfExists,
+        },
+        [oldUri, newUri]
+      )
+    );
   }
   entries() {
     return this._edits.slice();

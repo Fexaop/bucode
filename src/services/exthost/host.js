@@ -19,7 +19,7 @@
 // cache directory and points NODE_PATH at it, so no npm install is needed.
 
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import nodePath from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -5584,6 +5584,511 @@ function chatUriInfo(value) {
   return { uri: uriText, text, args };
 }
 
+const MAX_CHAT_PART_EDITS = 64;
+const MAX_CHAT_PART_FILE_OPS = 16;
+const MAX_CHAT_PART_EDIT_TEXT_BYTES = 64 * 1024;
+const MAX_CHAT_PART_PATH_BYTES = 4 * 1024;
+const MAX_CHAT_PART_EDIT_URI_BYTES = 4 * 1024;
+const MAX_CHAT_EDIT_POSITION = 0xffffffff;
+
+function chatStringBytes(value) {
+  return Buffer.byteLength(String(value), 'utf8');
+}
+
+function chatPathWithinLimit(path) {
+  return typeof path === 'string' && path.length > 0 && chatStringBytes(path) <= MAX_CHAT_PART_PATH_BYTES;
+}
+
+function chatAbsolutePath(value) {
+  if (typeof value !== 'string' || !value || value.includes('\0')) return undefined;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(value)) return undefined;
+  if (!nodePath.isAbsolute(value)) return undefined;
+  return value;
+}
+
+function chatPathFromString(value) {
+  if (typeof value !== 'string' || !value || value.includes('\0')) return undefined;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(value)) {
+    if (!/^file:/i.test(value)) return undefined;
+    try {
+      const url = new URL(value);
+      if (url.protocol !== 'file:') return undefined;
+      return chatAbsolutePath(fileURLToPath(url));
+    } catch (_err) {
+      return undefined;
+    }
+  }
+  return chatAbsolutePath(value);
+}
+
+function chatPathFromValue(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'string') return chatPathFromString(value);
+  if (typeof value !== 'object') return undefined;
+  let scheme;
+  try {
+    scheme = value.scheme;
+  } catch (_err) {
+    scheme = undefined;
+  }
+  if (typeof scheme === 'string') {
+    if (scheme.toLowerCase() !== 'file') return undefined;
+    let fsPath;
+    try {
+      fsPath = value.fsPath;
+    } catch (_err) {
+      fsPath = undefined;
+    }
+    if (typeof fsPath === 'string' && fsPath) return chatAbsolutePath(fsPath);
+    let pathText;
+    try {
+      pathText = value.path;
+    } catch (_err) {
+      pathText = undefined;
+    }
+    if (typeof pathText === 'string' && pathText) return chatAbsolutePath(pathText);
+    return undefined;
+  }
+  let fsPath;
+  try {
+    fsPath = value.fsPath;
+  } catch (_err) {
+    fsPath = undefined;
+  }
+  if (typeof fsPath === 'string' && fsPath) return chatAbsolutePath(fsPath);
+  let pathText;
+  try {
+    pathText = value.path;
+  } catch (_err) {
+    pathText = undefined;
+  }
+  if (typeof pathText === 'string' && pathText) return chatAbsolutePath(pathText);
+  return undefined;
+}
+
+function chatEditPosition(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  let line;
+  let character;
+  try {
+    line = value.line;
+    character = value.character;
+  } catch (_err) {
+    return null;
+  }
+  if (typeof line !== 'number' || typeof character !== 'number') return null;
+  if (!Number.isFinite(line) || !Number.isFinite(character)) return null;
+  if (line < 0 || character < 0) return null;
+  const truncLine = Math.trunc(line);
+  const truncCharacter = Math.trunc(character);
+  if (truncLine > MAX_CHAT_EDIT_POSITION || truncCharacter > MAX_CHAT_EDIT_POSITION) return null;
+  return { line: truncLine, character: truncCharacter };
+}
+
+function chatEditRange(startValue, endValue) {
+  const start = chatEditPosition(startValue);
+  const end = chatEditPosition(endValue);
+  if (!start || !end) return null;
+  if (
+    start.line > end.line ||
+    (start.line === end.line && start.character > end.character)
+  ) {
+    return null;
+  }
+  return { start, end };
+}
+
+function chatWorkspaceEditParts(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.entries !== 'function') {
+    return null;
+  }
+  let entries;
+  try {
+    entries = value.entries();
+  } catch (_err) {
+    return null;
+  }
+  if (!Array.isArray(entries)) return null;
+  let fileOperations = [];
+  try {
+    fileOperations = Array.isArray(value._fileOps) ? value._fileOps : [];
+  } catch (_err) {
+    return null;
+  }
+  return { entries, fileOperations };
+}
+
+function unpackChatEditSource(source) {
+  if (!source || typeof source !== 'object') return null;
+  const direct = chatWorkspaceEditParts(source);
+  if (direct) return direct;
+  if (Array.isArray(source)) return { entries: source, fileOperations: [] };
+
+  let hiddenWorkspaceEdit;
+  try {
+    hiddenWorkspaceEdit = source._workspaceEdit;
+  } catch (_err) {
+    hiddenWorkspaceEdit = undefined;
+  }
+  if (hiddenWorkspaceEdit !== undefined) {
+    const nested = chatWorkspaceEditParts(hiddenWorkspaceEdit);
+    if (nested) return nested;
+  }
+
+  let editProp;
+  try {
+    editProp = source.edit;
+  } catch (_err) {
+    editProp = undefined;
+  }
+  if (editProp !== undefined && editProp !== null) {
+    const nested = chatWorkspaceEditParts(editProp);
+    if (nested) {
+      let extra = [];
+      try {
+        extra = Array.isArray(source.fileOperations) ? source.fileOperations : [];
+      } catch (_err) {
+        extra = [];
+      }
+      if (nested.fileOperations.length === 0 && extra.length) {
+        return { entries: nested.entries, fileOperations: extra };
+      }
+      return nested;
+    }
+    if (Array.isArray(editProp)) {
+      let fileOperations = [];
+      try {
+        if (Array.isArray(source.fileOperations)) fileOperations = source.fileOperations;
+        else if (Array.isArray(source._fileOps)) fileOperations = source._fileOps;
+      } catch (_err) {
+        fileOperations = [];
+      }
+      return { entries: editProp, fileOperations };
+    }
+  }
+
+  let editsProp;
+  try {
+    editsProp = source.edits;
+  } catch (_err) {
+    editsProp = undefined;
+  }
+  if (editsProp !== undefined) {
+    const nested = chatWorkspaceEditParts(editsProp);
+    if (nested) return nested;
+    if (Array.isArray(editsProp)) {
+      let fileOperations = [];
+      try {
+        if (Array.isArray(source.fileOperations)) fileOperations = source.fileOperations;
+        else if (Array.isArray(source._fileOps)) fileOperations = source._fileOps;
+      } catch (_err) {
+        fileOperations = [];
+      }
+      return { entries: editsProp, fileOperations };
+    }
+  }
+  if (
+    editsProp === undefined &&
+    typeof source.kind === 'string' &&
+    (source.kind === 'textEdit' || source.kind === 'workspaceEdit')
+  ) {
+    let fileOperations;
+    try {
+      if (Array.isArray(source.fileOperations)) fileOperations = source.fileOperations;
+      else if (Array.isArray(source._fileOps)) fileOperations = source._fileOps;
+    } catch (_err) {
+      fileOperations = undefined;
+    }
+    if (fileOperations !== undefined) return { entries: [], fileOperations };
+  }
+
+  // A single TextEdit / normalized edit entry or a part-like entry object.
+  let hasShape = false;
+  try {
+    hasShape = Boolean(
+      (source.range && typeof source.range === 'object') ||
+        (source.start && typeof source.start === 'object' && source.end && typeof source.end === 'object') ||
+        typeof source.path === 'string' ||
+        source.uri !== undefined ||
+        typeof source.newText === 'string' ||
+        typeof source.text === 'string'
+    );
+  } catch (_err) {
+    hasShape = false;
+  }
+  if (hasShape) {
+    let fileOperations = [];
+    try {
+      fileOperations = Array.isArray(source.fileOperations) ? source.fileOperations : [];
+    } catch (_err) {
+      fileOperations = [];
+    }
+    return { entries: [source], fileOperations };
+  }
+  return null;
+}
+
+function normalizeChatFileOperation(op) {
+  if (!op || typeof op !== 'object' || Array.isArray(op)) return null;
+  try {
+    if (Array.isArray(op._uriSchemes)) {
+      for (const scheme of op._uriSchemes) {
+        if (typeof scheme !== 'string' || scheme.toLowerCase() !== 'file') return null;
+      }
+    }
+  } catch (_err) {
+    return null;
+  }
+  const kind = op.kind;
+  if (kind === 'create') {
+    const path = chatPathFromValue(op.path);
+    if (!chatPathWithinLimit(path)) return null;
+    return {
+      kind: 'create',
+      path,
+      overwrite: Boolean(op.overwrite),
+      ignoreIfExists: Boolean(op.ignoreIfExists),
+    };
+  }
+  if (kind === 'delete') {
+    const path = chatPathFromValue(op.path);
+    if (!chatPathWithinLimit(path)) return null;
+    return {
+      kind: 'delete',
+      path,
+      recursive: Boolean(op.recursive),
+      ignoreIfNotExists: Boolean(op.ignoreIfNotExists),
+    };
+  }
+  if (kind === 'rename') {
+    const oldPath = chatPathFromValue(op.oldPath);
+    const newPath = chatPathFromValue(op.newPath);
+    if (!chatPathWithinLimit(oldPath) || !chatPathWithinLimit(newPath)) return null;
+    return {
+      kind: 'rename',
+      oldPath,
+      newPath,
+      overwrite: Boolean(op.overwrite),
+      ignoreIfExists: Boolean(op.ignoreIfExists),
+    };
+  }
+  return null;
+}
+
+function normalizeChatEditPart(source, defaultPath) {
+  const unpacked = unpackChatEditSource(source);
+  if (!unpacked) return null;
+  const rawEntries = unpacked.entries;
+  const rawFileOperations = unpacked.fileOperations;
+  if (!Array.isArray(rawEntries) || !Array.isArray(rawFileOperations)) return null;
+  if (rawEntries.length > MAX_CHAT_PART_EDITS || rawFileOperations.length > MAX_CHAT_PART_FILE_OPS) {
+    return null;
+  }
+  if (defaultPath !== undefined && !chatPathWithinLimit(defaultPath)) return null;
+
+  const edits = [];
+  let textBytes = 0;
+  for (const entry of rawEntries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    let path;
+    let hasPath = false;
+    try {
+      if (entry.path !== undefined && entry.path !== null) {
+        path = chatPathFromValue(entry.path);
+        hasPath = true;
+      } else if (entry.uri !== undefined && entry.uri !== null) {
+        path = chatPathFromValue(entry.uri);
+        hasPath = true;
+      }
+    } catch (_err) {
+      return null;
+    }
+    if (!hasPath) path = defaultPath;
+    if (!chatPathWithinLimit(path)) return null;
+
+    let startValue;
+    let endValue;
+    try {
+      if (entry.range !== undefined) {
+        if (!entry.range || typeof entry.range !== 'object' || Array.isArray(entry.range)) {
+          return null;
+        }
+        startValue = entry.range.start;
+        endValue = entry.range.end;
+      } else {
+        startValue = entry.start;
+        endValue = entry.end;
+      }
+    } catch (_err) {
+      return null;
+    }
+    const range = chatEditRange(startValue, endValue);
+    if (!range) return null;
+
+    let text;
+    try {
+      if (typeof entry.text === 'string') text = entry.text;
+      else if (typeof entry.newText === 'string') text = entry.newText;
+      else return null;
+    } catch (_err) {
+      return null;
+    }
+    textBytes += chatStringBytes(text);
+    if (textBytes > MAX_CHAT_PART_EDIT_TEXT_BYTES) return null;
+    edits.push({ path, start: range.start, end: range.end, text });
+  }
+
+  const fileOperations = [];
+  for (const rawOp of rawFileOperations) {
+    let operation;
+    try {
+      operation = normalizeChatFileOperation(rawOp);
+    } catch (_err) {
+      operation = null;
+    }
+    if (!operation) return null;
+    fileOperations.push(operation);
+  }
+  return { edits, fileOperations };
+}
+
+function cloneStoredChatEditPart(part) {
+  const copy = {
+    kind: part.kind,
+    edits: Array.isArray(part.edits)
+      ? part.edits.map((entry) => ({
+          path: entry && entry.path,
+          start: entry && entry.start ? { ...entry.start } : { line: 0, character: 0 },
+          end: entry && entry.end ? { ...entry.end } : { line: 0, character: 0 },
+          text: entry && typeof entry.text === 'string' ? entry.text : '',
+        }))
+      : [],
+  };
+  if (part.kind === 'textEdit' && typeof part.uri === 'string') copy.uri = part.uri;
+  if (part.isDone === true) copy.isDone = true;
+  if (Array.isArray(part.fileOperations) && part.fileOperations.length) {
+    copy.fileOperations = part.fileOperations.map((op) => ({ ...op }));
+  }
+  return copy;
+}
+
+function applyStoredChatPartToWorkspaceEdit(vscodeApi, part) {
+  const edit = new vscodeApi.WorkspaceEdit();
+  const edits = Array.isArray(part.edits) ? part.edits : [];
+  for (const entry of edits) {
+    if (!entry || typeof entry !== 'object' || typeof entry.path !== 'string' || !entry.path) continue;
+    const start = entry.start && typeof entry.start === 'object' ? entry.start : {};
+    const end = entry.end && typeof entry.end === 'object' ? entry.end : {};
+    const range = new vscodeApi.Range(
+      Number(start.line) || 0,
+      Number(start.character) || 0,
+      Number(end.line) || 0,
+      Number(end.character) || 0
+    );
+    edit.replace(
+      vscodeApi.Uri.file(entry.path),
+      range,
+      entry.text === undefined || entry.text === null ? '' : String(entry.text)
+    );
+  }
+  const fileOperations = Array.isArray(part.fileOperations) ? part.fileOperations : [];
+  for (const op of fileOperations) {
+    if (!op || typeof op !== 'object') continue;
+    if (op.kind === 'create' && typeof op.path === 'string') {
+      edit.createFile(vscodeApi.Uri.file(op.path), {
+        overwrite: !!op.overwrite,
+        ignoreIfExists: !!op.ignoreIfExists,
+      });
+    } else if (op.kind === 'delete' && typeof op.path === 'string') {
+      edit.deleteFile(vscodeApi.Uri.file(op.path), {
+        recursive: !!op.recursive,
+        ignoreIfNotExists: !!op.ignoreIfNotExists,
+      });
+    } else if (
+      op.kind === 'rename' &&
+      typeof op.oldPath === 'string' &&
+      typeof op.newPath === 'string'
+    ) {
+      edit.renameFile(vscodeApi.Uri.file(op.oldPath), vscodeApi.Uri.file(op.newPath), {
+        overwrite: !!op.overwrite,
+        ignoreIfExists: !!op.ignoreIfExists,
+      });
+    }
+  }
+  return edit;
+}
+
+function chatTextEditPartForHistory(vscodeApi, part) {
+  const storedEdits = Array.isArray(part.edits) ? part.edits : [];
+  const uriText = typeof part.uri === 'string' ? part.uri : '';
+  const firstPath =
+    storedEdits.length > 0 && storedEdits[0] && typeof storedEdits[0].path === 'string'
+      ? storedEdits[0].path
+      : '';
+  let uri = uriText;
+  if (vscodeApi.Uri) {
+    if (uriText) {
+      try {
+        uri = vscodeApi.Uri.parse(uriText);
+      } catch (_err) {
+        uri = uriText;
+      }
+    } else if (firstPath) {
+      uri = vscodeApi.Uri.file(firstPath);
+    }
+  }
+  const hasFileOperations =
+    Array.isArray(part.fileOperations) && part.fileOperations.length > 0;
+  let uriPath = '';
+  if (uriText && vscodeApi.Uri) {
+    try {
+      const parsed = vscodeApi.Uri.parse(uriText);
+      uriPath = parsed && typeof parsed.fsPath === 'string' ? parsed.fsPath : '';
+    } catch (_err) {
+      uriPath = '';
+    }
+  }
+  const editPaths = new Set();
+  for (const entry of storedEdits) {
+    if (entry && typeof entry === 'object' && typeof entry.path === 'string') {
+      editPaths.add(entry.path);
+    }
+  }
+  const needsWorkspaceEdit =
+    hasFileOperations ||
+    editPaths.size > 1 ||
+    (editPaths.size === 1 && uriPath !== '' && !editPaths.has(uriPath));
+  if (needsWorkspaceEdit && typeof vscodeApi.WorkspaceEdit === 'function') {
+    const edit = applyStoredChatPartToWorkspaceEdit(vscodeApi, part);
+    return new vscodeApi.ChatResponseTextEditPart(uri, edit);
+  }
+  const edits = [];
+  for (const entry of storedEdits) {
+    if (!entry || typeof entry !== 'object') continue;
+    const start = entry.start && typeof entry.start === 'object' ? entry.start : {};
+    const end = entry.end && typeof entry.end === 'object' ? entry.end : {};
+    const text = entry.text === undefined || entry.text === null ? '' : String(entry.text);
+    if (typeof vscodeApi.TextEdit === 'function' && typeof vscodeApi.Range === 'function') {
+      const range = new vscodeApi.Range(
+        Number(start.line) || 0,
+        Number(start.character) || 0,
+        Number(end.line) || 0,
+        Number(end.character) || 0
+      );
+      edits.push(new vscodeApi.TextEdit(range, text));
+    } else {
+      edits.push({
+        range: {
+          start: { line: Number(start.line) || 0, character: Number(start.character) || 0 },
+          end: { line: Number(end.line) || 0, character: Number(end.character) || 0 },
+        },
+        newText: text,
+      });
+    }
+  }
+  return new vscodeApi.ChatResponseTextEditPart(uri, edits);
+}
+
 function formatChatFileTree(nodes, indent) {
   const lines = [];
   const prefix = indent || '';
@@ -5709,6 +6214,22 @@ function chatHistoryTurnFromResponse(reqState, result, participantId, command) {
       } else if (part.kind === 'filetree') {
         const base = vscode.Uri && part.uri ? vscode.Uri.parse(part.uri) : undefined;
         parts.push(new vscode.ChatResponseFileTreePart([{ name: part.text }], base));
+      } else if (part.kind === 'textEdit') {
+        if (typeof vscode.ChatResponseTextEditPart === 'function') {
+          parts.push(chatTextEditPartForHistory(vscode, part));
+        } else {
+          parts.push(cloneStoredChatEditPart(part));
+        }
+      } else if (part.kind === 'workspaceEdit') {
+        if (
+          typeof vscode.ChatResponseWorkspaceEditPart === 'function' &&
+          typeof vscode.WorkspaceEdit === 'function'
+        ) {
+          const workspaceEdit = applyStoredChatPartToWorkspaceEdit(vscode, part);
+          parts.push(new vscode.ChatResponseWorkspaceEditPart(workspaceEdit));
+        } else {
+          parts.push(cloneStoredChatEditPart(part));
+        }
       }
     }
     return new vscode.ChatResponseTurn(parts, result, participantId, command);
@@ -5822,22 +6343,37 @@ function makeChatResponseStream(requestId, reqState) {
       void snippet;
     },
     textEdit(uri, edits) {
-      const target = chatUriInfo(uri);
-      emitPart(
-        {
-          kind: 'progress',
-          text: Array.isArray(edits) && edits.length ? `Editing ${target.text}` : `Editing ${target.text}`,
-        },
-        false
-      );
-      void edits;
+      if (edits === true) return; // isDone marker only: no empty edit card.
+      const defaultPath = chatPathFromValue(uri);
+      if (!chatPathWithinLimit(defaultPath)) return;
+      const normalized = normalizeChatEditPart(edits, defaultPath);
+      if (!normalized) return;
+      if (normalized.edits.length === 0 && normalized.fileOperations.length === 0) return;
+      let uriText;
+      try {
+        uriText = pathToFileURL(defaultPath).href;
+      } catch (_err) {
+        return;
+      }
+      if (chatStringBytes(uriText) > MAX_CHAT_PART_EDIT_URI_BYTES) return;
+      const part = { kind: 'textEdit', uri: uriText, edits: normalized.edits };
+      if (normalized.fileOperations.length) part.fileOperations = normalized.fileOperations;
+      emitPart(part, true);
     },
     notebookEdit(uri, edits) {
-      stream.textEdit(uri, edits === true ? [] : edits);
+      // Notebook edits are not file text edits; keep the lightweight fallback
+      // progress indicator instead of emitting a file edit part.
+      const target = chatUriInfo(uri);
+      void edits;
+      emitPart({ kind: 'progress', text: `Editing ${target.text}` }, false);
     },
     workspaceEdit(edits) {
-      const count = Array.isArray(edits) ? edits.length : 0;
-      emitPart({ kind: 'progress', text: count ? `Applying ${count} file edit(s)` : 'Applying edits' }, false);
+      const normalized = normalizeChatEditPart(edits, undefined);
+      if (!normalized) return;
+      if (normalized.edits.length === 0 && normalized.fileOperations.length === 0) return;
+      const part = { kind: 'workspaceEdit', edits: normalized.edits };
+      if (normalized.fileOperations.length) part.fileOperations = normalized.fileOperations;
+      emitPart(part, true);
     },
     markdownWithVulnerabilities(value, vulnerabilities) {
       stream.markdown(value);
@@ -5936,11 +6472,11 @@ function makeChatResponseStream(requestId, reqState) {
       } else if (is('ChatResponseInfoPart')) {
         stream.info(part.value);
       } else if (is('ChatResponseTextEditPart')) {
-        stream.textEdit(part.uri, part.edits);
+        stream.textEdit(part.uri, part._workspaceEdit !== undefined ? part._workspaceEdit : part.edits);
       } else if (is('ChatResponseNotebookEditPart')) {
         stream.notebookEdit(part.uri, part.edits);
       } else if (is('ChatResponseWorkspaceEditPart')) {
-        stream.workspaceEdit(part.edits);
+        stream.workspaceEdit(part.edit !== undefined ? part.edit : part.edits);
       } else if (is('ChatResponseConfirmationPart')) {
         stream.confirmation(part.title, part.message, part.data, part.buttons);
       } else if (is('ChatResponseQuestionCarouselPart')) {
@@ -5968,6 +6504,10 @@ function makeChatResponseStream(requestId, reqState) {
         else if (part.kind === 'filetree') stream.filetree(part.value, part.baseUri);
         else if (part.kind === 'progress') stream.progress(part.text !== undefined ? part.text : part.value);
         else if (part.kind === 'reference') stream.reference(part.value || part.uri, part.iconPath);
+        else if (part.kind === 'textEdit') stream.textEdit(part.uri, part);
+        else if (part.kind === 'workspaceEdit') {
+          stream.workspaceEdit(part.edit !== undefined ? part.edit : part);
+        }
       }
     },
   };
