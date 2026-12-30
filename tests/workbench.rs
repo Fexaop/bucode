@@ -16271,28 +16271,38 @@ exports.activate = function () {
         cx.simulate_key(w, "", "Escape");
         cx.draw(w);
 
-        // Executing the failed command reports the activation reason.
+        // Executing the failed command reports the activation reason through
+        // a bounded error toast and Output log (never the status bar).
         let host = wb(&h, cx).exthost.clone().expect("extension host");
         assert!(host.execute_command("bad.partial", 777));
         let reported = pump_until(cx, w, &h, timeout, |wb| {
-            wb.status_message
-                .as_deref()
-                .is_some_and(|msg| msg.contains("menu extension exploded"))
-                && wb
-                    .lsp_output
-                    .iter()
-                    .any(|line| line.contains("bad.partial") && line.contains("menu extension exploded"))
+            wb.notifications.iter().any(|note| {
+                note.level == "error" && note.text.contains("menu extension exploded")
+            }) && wb
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("bad.partial") && line.contains("menu extension exploded"))
         });
         assert!(
             reported,
-            "failed command error was not reported; status={:?} output={:?}",
-            wb(&h, cx).status_message,
+            "failed command error was not reported; notifications={:?} output={:?}",
+            wb(&h, cx).notifications,
             wb(&h, cx).lsp_output
         );
-        let status = wb(&h, cx).status_message.clone().unwrap_or_default();
+        let toast = wb(&h, cx)
+            .notifications
+            .iter()
+            .find(|note| note.level == "error")
+            .expect("failed command toast");
         assert!(
-            status.contains("acme.bad-ext") && status.contains("failed to activate"),
-            "status lacks failed extension reason: {status}"
+            toast.text.contains("acme.bad-ext") && toast.text.contains("failed to activate"),
+            "toast lacks failed extension reason: {}",
+            toast.text
+        );
+        assert!(
+            wb(&h, cx).status_message.is_none(),
+            "failed command must not dump into status_message: {:?}",
+            wb(&h, cx).status_message
         );
     });
     let _ = std::fs::remove_dir_all(&dir);
