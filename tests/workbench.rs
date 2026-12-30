@@ -27634,3 +27634,584 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn extension_inline_chat_editor_context_overlay_and_cancel() {
+    use bucode::workbench::FocusArea;
+
+    let dir = temp_dir("ext-inline-chat-wb");
+    let file = dir.join("sample.rs");
+    let content = "fn main() {\n    let value = 1;\n}";
+    std::fs::write(&file, content).unwrap();
+    let canonical_file = file.canonicalize().unwrap();
+    let expected_file = canonical_file.to_string_lossy().to_string();
+    let cfg = temp_config("ext-inline-chat-wb");
+    let ext_dir = cfg.join("extensions").join("inline-chat-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "inline-chat-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "contributes": {
+                "commands": [
+                    { "command": "ext.inline.auto", "title": "Inline Test Auto" },
+                    { "command": "ext.inline.wait", "title": "Inline Test Wait" },
+                    { "command": "ext.inline.slow", "title": "Inline Test Slow" },
+                    { "command": "ext.inline.error", "title": "Inline Test Error" }
+                ],
+                "chatParticipants": [
+                    {
+                        "id": "github.copilot.editingSessionEditor",
+                        "name": "editor",
+                        "fullName": "Inline Editor",
+                        "description": "Inline editor participant for tests",
+                        "locations": ["editor"],
+                        "modes": ["edit"],
+                        "commands": [
+                            { "name": "generate", "title": "Generate" }
+                        ]
+                    }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+function summarize(request, context) {
+  const data = request.location2;
+  const hasEditorData = data instanceof vscode.ChatRequestEditorData;
+  return {
+    location: request.location,
+    editorLocation: request.location === vscode.ChatLocation.Editor,
+    hasEditorData,
+    fileName: hasEditorData ? data.document.fileName : '',
+    languageId: hasEditorData ? data.document.languageId : '',
+    version: hasEditorData ? data.document.version : -1,
+    text: hasEditorData ? data.document.getText() : '',
+    anchor: hasEditorData ? [data.selection.anchor.line, data.selection.anchor.character] : [],
+    active: hasEditorData ? [data.selection.active.line, data.selection.active.character] : [],
+    whole: hasEditorData ? [
+      [data.wholeRange.start.line, data.wholeRange.start.character],
+      [data.wholeRange.end.line, data.wholeRange.end.character],
+    ] : [],
+    command: request.command || '',
+    prompt: request.prompt,
+    historyLength: context.history.length,
+  };
+}
+exports.activate = function () {
+  vscode.chat.createChatParticipant(
+    'github.copilot.editingSessionEditor',
+    async (request, context, stream, token) => {
+      if (request.prompt === 'slow') {
+        stream.markdown('working…');
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 5000);
+          token.onCancellationRequested(() => { clearTimeout(timer); resolve(); });
+        });
+        stream.markdown('late');
+        return {};
+      }
+      if (request.prompt === 'error') {
+        return { errorDetails: { message: 'inline boom from participant' } };
+      }
+      stream.progress('inline-working');
+      stream.markdown(JSON.stringify(summarize(request, context)));
+      return {};
+    }
+  );
+  vscode.commands.registerCommand('ext.inline.auto', function () {
+    return vscode.commands.executeCommand('vscode.editorChat.start', {
+      message: '/generate change text',
+      autoSend: true,
+      initialSelection: {
+        anchor: { line: 1, character: 2 },
+        active: { line: 1, character: 6 }
+      },
+      position: { line: 1, character: 2 },
+      attachments: ['/tmp/auto-a.txt', { fsPath: '/tmp/auto-b.txt' }]
+    });
+  });
+  vscode.commands.registerCommand('ext.inline.wait', function () {
+    return vscode.commands.executeCommand('vscode.editorChat.start', {
+      message: 'queued prompt',
+      autoSend: false,
+      initialRange: {
+        start: { line: 0, character: 0 },
+        end: { line: 0, character: 5 }
+      },
+      position: { line: 0, character: 0 }
+    });
+  });
+  vscode.commands.registerCommand('ext.inline.slow', function () {
+    return vscode.commands.executeCommand('vscode.editorChat.start', {
+      message: 'slow',
+      autoSend: true,
+      position: { line: 0, character: 0 }
+    });
+  });
+  vscode.commands.registerCommand('ext.inline.error', function () {
+    return vscode.commands.executeCommand('vscode.editorChat.start', {
+      message: 'error',
+      autoSend: true
+    });
+  });
+};
+"#,
+    )
+    .unwrap();
+
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb.extensions.iter().any(|ext| {
+                    ext.chat_participants
+                        .iter()
+                        .any(|p| p.id == "github.copilot.editingSessionEditor")
+                })
+                && wb
+                    .chat_inline_participants()
+                    .iter()
+                    .any(|p| p.id == "github.copilot.editingSessionEditor")
+                && [
+                    "ext.inline.auto",
+                    "ext.inline.wait",
+                    "ext.inline.slow",
+                    "ext.inline.error",
+                ]
+                .iter()
+                .all(|cmd| wb.ext_commands.iter().any(|c| c.command == *cmd))
+        });
+        assert!(
+            ready,
+            "extension host, inline participant or commands not ready; status={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+
+        let status_before = wb(&h, cx).status_message.clone();
+        assert_eq!(
+            status_before, None,
+            "unexpected startup status message before inline chat test"
+        );
+        let inline_summary = |wb: &Workbench| -> Option<serde_json::Value> {
+            wb.inline_chat
+                .parts
+                .iter()
+                .filter(|part| part.kind == "markdown")
+                .find_map(|part| serde_json::from_str::<serde_json::Value>(&part.text).ok())
+        };
+        let assert_no_panel_leak = |wb: &Workbench| {
+            assert!(wb.chat_messages.is_empty(), "panel messages: {:?}", wb.chat_messages);
+            assert!(wb.chat_input.is_empty(), "panel input: {:?}", wb.chat_input);
+            assert!(
+                wb.chat_active_request.is_none(),
+                "panel active request: {:?}",
+                wb.chat_active_request
+            );
+            assert!(wb.chat_sessions.is_empty(), "panel sessions: {:?}", wb.chat_sessions);
+            assert_eq!(wb.status_message, status_before);
+            let status = wb.status_message.as_deref().unwrap_or("").to_ascii_lowercase();
+            assert!(
+                !status.contains("inline")
+                    && !status.contains("chat")
+                    && !status.contains("cancel"),
+                "global status leaked inline chat text: {:?}",
+                wb.status_message
+            );
+        };
+
+        // 1. Auto-sent editor-location request with /command, selection,
+        // position, attachments and streamed progress + JSON summary.
+        trigger_palette_command(cx, w, "Inline Test Auto");
+        let auto_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && !wb.inline_chat.pending
+                && wb.status_message == status_before
+                && inline_summary(wb).is_some()
+        });
+        assert!(
+            auto_done,
+            "auto inline request did not complete; inline={:?} status={:?} output={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.focus, FocusArea::InlineChat);
+            assert_eq!(wb.inline_chat.input, "");
+            assert_eq!(
+                wb.inline_chat.participant.as_deref(),
+                Some("github.copilot.editingSessionEditor")
+            );
+            assert_eq!(wb.inline_chat.command.as_deref(), Some("generate"));
+            assert_eq!(
+                wb.inline_chat.attachments,
+                vec!["/tmp/auto-a.txt".to_string(), "/tmp/auto-b.txt".to_string()]
+            );
+            assert_eq!(wb.inline_chat.error, None);
+            assert!(!wb.inline_chat.cancelled);
+            assert!(!wb.inline_chat.pending);
+            assert!(wb.inline_chat.request_id.is_none());
+            assert_eq!(wb.inline_chat.doc_path, wb.docs[0].doc.path);
+            assert!(wb.inline_chat.doc_path.as_deref().unwrap().ends_with("sample.rs"));
+            assert_eq!(wb.inline_chat.position, Some(Position::new(1, 2)));
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 2));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 6));
+            assert!(
+                wb.inline_chat
+                    .parts
+                    .iter()
+                    .any(|p| p.kind == "progress" && p.text == "inline-working"),
+                "inline progress part missing: {:?}",
+                wb.inline_chat.parts
+            );
+            let summary = inline_summary(wb).expect("auto inline summary");
+            assert_eq!(summary["location"], serde_json::json!(4));
+            assert_eq!(summary["editorLocation"], serde_json::json!(true));
+            assert_eq!(summary["hasEditorData"], serde_json::json!(true));
+            assert_eq!(
+                summary["fileName"].as_str(),
+                Some(expected_file.as_str())
+            );
+            assert!(summary["fileName"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("sample.rs")));
+            assert_eq!(summary["languageId"], serde_json::json!("rust"));
+            assert_eq!(
+                summary["version"],
+                serde_json::json!(wb.docs[0].doc.version)
+            );
+            assert_eq!(summary["text"], serde_json::json!(content));
+            assert_eq!(summary["anchor"], serde_json::json!([1, 2]));
+            assert_eq!(summary["active"], serde_json::json!([1, 6]));
+            assert_eq!(summary["whole"], serde_json::json!([[0, 0], [2, 1]]));
+            assert_eq!(summary["command"], serde_json::json!("generate"));
+            assert_eq!(summary["prompt"], serde_json::json!("change text"));
+            assert_eq!(summary["historyLength"], serde_json::json!(0));
+            assert_no_panel_leak(wb);
+        }
+        cx.draw(w);
+        for id in [
+            "inline-chat-card",
+            "inline-chat-input",
+            "inline-chat-send",
+            "inline-chat-cancel",
+            "inline-chat-attachment-0",
+            "inline-chat-attachment-1",
+        ] {
+            assert!(
+                cx.element_bounds(w, id).is_some(),
+                "missing inline element {id} after auto reply"
+            );
+        }
+        let auto_parts = wb(&h, cx).inline_chat.parts.len();
+        assert!(auto_parts >= 2, "expected progress + markdown parts");
+        for i in 0..auto_parts {
+            assert!(
+                cx.element_bounds(w, &format!("inline-chat-part-{i}")).is_some(),
+                "missing inline part element {i}"
+            );
+        }
+
+        // 2. Escape closes an idle inline session and restores editor focus.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.inline_chat.open);
+            assert_eq!(wb.focus, FocusArea::Editor);
+            assert_eq!(wb.inline_chat.parts.len(), 0);
+            assert_no_panel_leak(wb);
+        }
+        assert!(cx.element_bounds(w, "inline-chat-card").is_none());
+
+        // 3. autoSend: false opens prefilled without submitting; Return sends
+        // the queued prompt with the initialRange selection and no attachments.
+        trigger_palette_command(cx, w, "Inline Test Wait");
+        let waiting = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && wb.inline_chat.input == "queued prompt"
+                && !wb.inline_chat.pending
+                && wb.inline_chat.parts.is_empty()
+                && wb.status_message == status_before
+        });
+        assert!(
+            waiting,
+            "waiting inline session did not open; inline={:?} status={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.focus, FocusArea::InlineChat);
+            assert_eq!(
+                wb.inline_chat.participant.as_deref(),
+                Some("github.copilot.editingSessionEditor")
+            );
+            assert_eq!(wb.inline_chat.command, None);
+            assert!(wb.inline_chat.attachments.is_empty());
+            assert!(wb.inline_chat.request_id.is_none());
+            assert_eq!(wb.inline_chat.error, None);
+            assert_eq!(wb.inline_chat.position, Some(Position::new(0, 0)));
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 5));
+            assert_no_panel_leak(wb);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-chat-card").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-input").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-send").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-cancel").is_some());
+
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let wait_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && !wb.inline_chat.pending
+                && wb.status_message == status_before
+                && inline_summary(wb).is_some()
+        });
+        assert!(
+            wait_done,
+            "waiting inline request did not complete; inline={:?} status={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.focus, FocusArea::InlineChat);
+            assert_eq!(wb.inline_chat.input, "");
+            assert_eq!(wb.inline_chat.command, None);
+            assert!(wb.inline_chat.attachments.is_empty());
+            assert!(wb.inline_chat.request_id.is_none());
+            assert!(!wb.inline_chat.cancelled);
+            assert_eq!(wb.inline_chat.error, None);
+            assert!(
+                wb.inline_chat
+                    .parts
+                    .iter()
+                    .any(|p| p.kind == "progress" && p.text == "inline-working"),
+                "inline progress part missing on queued send: {:?}",
+                wb.inline_chat.parts
+            );
+            let summary = inline_summary(wb).expect("queued inline summary");
+            assert_eq!(summary["location"], serde_json::json!(4));
+            assert_eq!(summary["editorLocation"], serde_json::json!(true));
+            assert_eq!(summary["hasEditorData"], serde_json::json!(true));
+            assert_eq!(
+                summary["fileName"].as_str(),
+                Some(expected_file.as_str())
+            );
+            assert_eq!(summary["languageId"], serde_json::json!("rust"));
+            assert_eq!(
+                summary["version"],
+                serde_json::json!(wb.docs[0].doc.version)
+            );
+            assert_eq!(summary["text"], serde_json::json!(content));
+            assert_eq!(summary["anchor"], serde_json::json!([0, 0]));
+            assert_eq!(summary["active"], serde_json::json!([0, 5]));
+            assert_eq!(summary["whole"], serde_json::json!([[0, 0], [2, 1]]));
+            assert_eq!(summary["command"], serde_json::json!(""));
+            assert_eq!(summary["prompt"], serde_json::json!("queued prompt"));
+            // The completed auto request contributed one request/response pair.
+            assert_eq!(summary["historyLength"], serde_json::json!(2));
+            assert_no_panel_leak(wb);
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(!wb(&h, cx).inline_chat.open);
+        assert_eq!(wb(&h, cx).focus, FocusArea::Editor);
+
+        // 4. Stop button cancels a pending inline request; the card stays open
+        // with the local Cancelled progress part and never touches the panel.
+        trigger_palette_command(cx, w, "Inline Test Slow");
+        let slow_running = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && wb.inline_chat.pending
+                && wb.inline_chat.request_id.is_some()
+                && wb.status_message == status_before
+                && wb
+                    .inline_chat
+                    .parts
+                    .iter()
+                    .any(|p| p.kind == "markdown" && p.text.contains("working"))
+        });
+        assert!(
+            slow_running,
+            "slow inline request did not start; inline={:?} status={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).status_message
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-chat-card").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-pending").is_some());
+        let stop = cx
+            .element_bounds(w, "inline-chat-cancel")
+            .expect("inline stop button");
+        cx.simulate_click(
+            w,
+            stop.origin.x + stop.size.width / 2.0,
+            stop.origin.y + stop.size.height / 2.0,
+        );
+        cx.draw(w);
+        let inline_cancelled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && !wb.inline_chat.pending
+                && wb.inline_chat.cancelled
+                && wb.status_message == status_before
+                && wb.inline_chat.parts.iter().any(|p| {
+                    p.kind == "progress" && p.text == "Cancelled"
+                })
+        });
+        assert!(
+            inline_cancelled,
+            "inline stop did not cancel; inline={:?} status={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.focus, FocusArea::InlineChat);
+            assert!(wb.inline_chat.open);
+            assert!(wb.inline_chat.request_id.is_none());
+            assert_eq!(wb.inline_chat.error, None);
+            assert_eq!(wb.inline_chat.input, "");
+            assert_no_panel_leak(wb);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-chat-card").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-input").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-cancel").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-error").is_none());
+        assert!(cx.element_bounds(w, "inline-chat-pending").is_none());
+        let cancelled_parts = wb(&h, cx).inline_chat.parts.len();
+        for i in 0..cancelled_parts {
+            assert!(
+                cx.element_bounds(w, &format!("inline-chat-part-{i}")).is_some(),
+                "missing cancelled inline part element {i}"
+            );
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(!wb(&h, cx).inline_chat.open);
+        assert_eq!(wb(&h, cx).focus, FocusArea::Editor);
+        assert!(cx.element_bounds(w, "inline-chat-card").is_none());
+
+        // 5. Participant errorDetails stays local to the inline card.
+        trigger_palette_command(cx, w, "Inline Test Error");
+        let inline_error = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && !wb.inline_chat.pending
+                && wb.status_message == status_before
+                && wb.inline_chat.error.as_deref() == Some("inline boom from participant")
+        });
+        assert!(
+            inline_error,
+            "inline error did not arrive; inline={:?} status={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.focus, FocusArea::InlineChat);
+            assert!(wb.inline_chat.open);
+            assert!(!wb.inline_chat.pending);
+            assert!(!wb.inline_chat.cancelled);
+            assert!(wb.inline_chat.request_id.is_none());
+            assert_eq!(wb.inline_chat.input, "");
+            assert_eq!(
+                wb.inline_chat.participant.as_deref(),
+                Some("github.copilot.editingSessionEditor")
+            );
+            assert_no_panel_leak(wb);
+            assert!(
+                !wb.status_message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("inline boom"),
+                "inline error leaked to global status: {:?}",
+                wb.status_message
+            );
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-chat-card").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-input").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-error").is_some());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(!wb(&h, cx).inline_chat.open);
+        assert_eq!(wb(&h, cx).focus, FocusArea::Editor);
+        assert!(cx.element_bounds(w, "inline-chat-error").is_none());
+        assert!(cx.element_bounds(w, "inline-chat-card").is_none());
+
+        // 6. Escape cancels a pending request and closes immediately; late
+        // ChatDone/parts are swallowed instead of reopening the card or
+        // leaking into panel chat.
+        trigger_palette_command(cx, w, "Inline Test Slow");
+        let slow_running = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && wb.inline_chat.pending
+                && wb.inline_chat.request_id.is_some()
+                && wb.status_message == status_before
+                && wb
+                    .inline_chat
+                    .parts
+                    .iter()
+                    .any(|p| p.kind == "markdown" && p.text.contains("working"))
+        });
+        assert!(
+            slow_running,
+            "second slow inline request did not start; inline={:?} status={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).status_message
+        );
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.inline_chat.open);
+            assert_eq!(wb.focus, FocusArea::Editor);
+            assert!(!wb.inline_chat.pending);
+            assert!(wb.inline_chat.request_id.is_none());
+            assert!(wb.inline_chat.parts.is_empty());
+            assert_no_panel_leak(wb);
+            assert!(cx.element_bounds(w, "inline-chat-card").is_none());
+        }
+        let late_leak = pump_until(cx, w, &h, std::time::Duration::from_millis(350), |wb| {
+            wb.inline_chat.open
+                || wb.inline_chat.pending
+                || !wb.inline_chat.parts.is_empty()
+                || !wb.chat_messages.is_empty()
+                || wb.chat_active_request.is_some()
+                || !wb.chat_sessions.is_empty()
+        });
+        assert!(
+            !late_leak,
+            "late inline events leaked after Escape; inline={:?} messages={:?} status={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).chat_messages,
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.inline_chat.open);
+            assert_eq!(wb.focus, FocusArea::Editor);
+            assert!(wb.inline_chat.parts.is_empty());
+            assert_no_panel_leak(wb);
+            assert!(cx.element_bounds(w, "inline-chat-card").is_none());
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
