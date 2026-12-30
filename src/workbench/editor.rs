@@ -878,6 +878,24 @@ impl Workbench {
             cx.notify();
             return;
         }
+        if self.terminal_search.open && self.focus != FocusArea::Terminal {
+            self.terminal_search.open = false;
+        }
+        if self.focus == FocusArea::Terminal {
+            if self.terminal_search.open {
+                self.terminal_search_key(e, window, cx);
+                return;
+            }
+            let mods = &e.keystroke.modifiers;
+            if mods.control
+                && !mods.alt
+                && !mods.shift
+                && e.keystroke.key.eq_ignore_ascii_case("f")
+            {
+                self.open_terminal_search(cx);
+                return;
+            }
+        }
         if self.focus == FocusArea::Terminal && terminal_preempts_keymap(e) {
             self.terminal_key(e, window, cx);
             return;

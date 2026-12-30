@@ -12717,6 +12717,122 @@ fn terminal_profiles_start_default_pick_profile_and_persist_default() {
 }
 
 #[test]
+#[cfg(unix)]
+fn terminal_find_highlights_cycles_scrollback_and_resets_on_clear() {
+    let dir = temp_dir("term-find");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("term-find");
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let script = r#"i=1; while [ "$i" -le 40 ]; do
+            if [ "$i" = "3" ]; then printf 'needle line %s\n' "$i";
+            elif [ "$i" = "38" ]; then printf 'Needle line %s\n' "$i";
+            else printf 'filler line %s\n' "$i"; fi;
+            i=$((i + 1));
+        done; sleep 5"#;
+        h.update(cx, |wb, _, cx| {
+            wb.start_terminal_command(
+                vec!["/bin/sh".into(), "-c".into(), script.into()],
+                Some(dir.clone()),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal.as_ref().is_some_and(|t| {
+                let text = t.model.all_text();
+                text.contains("needle line 3")
+                    && text.contains("Needle line 38")
+                    && text.contains("filler line 40")
+            })
+        });
+        assert!(
+            ready,
+            "terminal output missing search fixture: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        assert_eq!(wb(&h, cx).focus, bucode::workbench::FocusArea::Terminal);
+
+        // Ctrl+F opens the terminal find widget rather than the editor find.
+        cx.simulate_key_with(w, "", "f", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).terminal_search.open);
+        assert!(cx.element_bounds(w, "terminal-find-widget").is_some());
+        assert!(cx.element_bounds(w, "panel-terminal-find").is_some());
+
+        type_str(cx, w, "needle");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.terminal_search.query, "needle");
+            assert_eq!(wb.terminal_search.matches.len(), 2);
+            assert_eq!(wb.terminal_search.index, 0);
+            // The first match lives in scrollback, so opening/typing scrolls
+            // the terminal away from the live bottom row.
+            let view = wb.terminal.as_ref().unwrap();
+            assert!(
+                view.scroll_back > 0,
+                "expected scrollback reveal, scroll_back={}",
+                view.scroll_back
+            );
+        }
+        let first_scroll = wb(&h, cx).terminal.as_ref().unwrap().scroll_back;
+
+        // Enter advances to the second match and scrolls toward the bottom.
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.terminal_search.index, 1);
+            let view = wb.terminal.as_ref().unwrap();
+            assert!(view.scroll_back < first_scroll);
+        }
+        // Shift+Enter goes back to the first match and reveals scrollback.
+        cx.simulate_key_with(w, "", "Return", false, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).terminal_search.index, 0);
+        let replaced_scroll = wb(&h, cx).terminal.as_ref().unwrap().scroll_back;
+        assert!(replaced_scroll > 0);
+
+        // Match Case narrows the query to the lowercase occurrence only.
+        let case_btn = cx.element_bounds(w, "terminal-find-case").unwrap();
+        cx.simulate_click(w, case_btn.origin.x + 8.0, case_btn.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.terminal_search.case_sensitive);
+            assert_eq!(wb.terminal_search.matches.len(), 1);
+            assert_eq!(wb.terminal_search.matches[0].row, 2);
+        }
+
+        // Clearing the terminal invalidates cached matches and shows no results.
+        let clear = cx.element_bounds(w, "panel-terminal-clear").unwrap();
+        cx.simulate_click(w, clear.origin.x + 8.0, clear.origin.y + 10.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).terminal_search.matches.is_empty());
+
+        // Escape closes the widget; the VS Code alias reopen command works.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(!wb(&h, cx).terminal_search.open);
+        assert!(cx.element_bounds(w, "terminal-find-widget").is_none());
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.terminal.focusFind", window, cx);
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(wb(&h, cx).terminal_search.open);
+        assert!(cx.element_bounds(w, "terminal-find-widget").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn terminal_ctrl_backtick_default_shell_accepts_typing() {
     let dir = temp_dir("term-default-shell");
     let file = dir.join("a.txt");

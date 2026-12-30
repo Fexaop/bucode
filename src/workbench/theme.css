@@ -2706,6 +2706,26 @@ html, body {
   background: var(--selection) !important;
 }
 
+.term-find-match {
+  background: rgba(234, 92, 0, 0.42) !important;
+}
+
+.term-find-current {
+  background: #ea5c00 !important;
+  color: #ffffff !important;
+}
+
+.terminal-find {
+  flex: none;
+  padding: 3px 8px;
+  background: var(--panel-bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.terminal-find .find-input {
+  max-width: 280px;
+}
+
 .term-cursor {
   background: var(--fg);
   color: var(--bg);

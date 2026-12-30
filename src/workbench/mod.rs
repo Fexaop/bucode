@@ -95,7 +95,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use serde_json::Value;
-use crate::model::terminal::TerminalModel;
+use crate::model::terminal::{TerminalModel, TerminalSearchMatch};
 
 const CSS: &str = include_str!("theme.css");
 
@@ -2597,6 +2597,27 @@ pub struct FindState {
     pub preserve_case: bool,
 }
 
+/// VS Code-style terminal find widget state. Matches are cached against the
+/// terminal model's content revision so output bursts do not rescan the grid
+/// unless the find widget is open and the visible buffer actually changed.
+#[derive(Debug, Default)]
+pub struct TerminalSearchState {
+    pub open: bool,
+    pub query: String,
+    pub case_sensitive: bool,
+    pub index: usize,
+    pub matches: Vec<TerminalSearchMatch>,
+    cache: Option<TerminalSearchCache>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TerminalSearchCache {
+    generation: u64,
+    revision: u64,
+    query: String,
+    case_sensitive: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Geom {
     pub vp_x: f32,
@@ -2686,6 +2707,7 @@ pub struct Workbench {
     explorer_row_rects: Vec<ExplorerRowRect>,
     explorer_drag_suppress_click: bool,
     pub find: FindState,
+    pub terminal_search: TerminalSearchState,
     pub dragging: bool,
 
     pub search_query: String,
@@ -3048,6 +3070,7 @@ impl Workbench {
             explorer_row_rects: Vec::new(),
             explorer_drag_suppress_click: false,
             find: FindState::default(),
+            terminal_search: TerminalSearchState::default(),
             dragging: false,
             search_query: String::new(),
             search_results: Vec::new(),
@@ -7404,6 +7427,9 @@ impl Workbench {
             }
             "terminal.select_default_profile" => {
                 self.open_palette(PaletteMode::TerminalDefaultProfile);
+            }
+            "terminal.find" => {
+                self.open_terminal_search(cx);
             }
             "view.explorer" => {
                 self.sidebar = SidebarView::Explorer;

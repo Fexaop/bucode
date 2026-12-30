@@ -1374,6 +1374,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "terminal.find",
+        title: "Find",
+        group: CommandGroup::Terminal,
+        keybinding: None,
+    },
+    Command {
         id: "diff.compare_saved",
         title: "Compare Active File with Saved",
         group: CommandGroup::Diff,
@@ -1601,6 +1607,7 @@ pub fn canonical_command_id(id: &str) -> &str {
         "workbench.action.terminal.new" => "terminal.new",
         "workbench.action.terminal.newWithProfile" => "terminal.new_with_profile",
         "workbench.action.terminal.selectDefaultShell" => "terminal.select_default_profile",
+        "workbench.action.terminal.focusFind" => "terminal.find",
 
         // Diff and merge editors
         "workbench.files.action.compareWithSaved" => "diff.compare_saved",
@@ -1807,6 +1814,7 @@ mod tests {
             ("workbench.action.terminal.toggleTerminal", "terminal.toggle"),
             ("workbench.action.terminal.newWithProfile", "terminal.new_with_profile"),
             ("workbench.action.terminal.selectDefaultShell", "terminal.select_default_profile"),
+            ("workbench.action.terminal.focusFind", "terminal.find"),
             ("workbench.action.debug.start", "run.start"),
             ("workbench.action.gotoSymbol", "go.symbol"),
             ("editor.action.smartSelect.expand", "editor.expand_selection_range"),

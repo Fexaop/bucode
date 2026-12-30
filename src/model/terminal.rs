@@ -89,6 +89,18 @@ pub struct TerminalModel {
     parser: vte::Parser,
     filter_state: FeedFilterState,
     osc_payload_len: usize,
+    /// Monotonic content revision used to invalidate cached search and
+    /// render-side decorations without rescanning unchanged buffers.
+    revision: u64,
+}
+
+/// One substring match in the combined scrollback+screen buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalSearchMatch {
+    pub row: usize,
+    pub start_col: usize,
+    /// Exclusive end column.
+    pub end_col: usize,
 }
 
 impl Clone for TerminalModel {
@@ -112,6 +124,7 @@ impl Clone for TerminalModel {
             parser: vte::Parser::new(),
             filter_state: FeedFilterState::Normal,
             osc_payload_len: 0,
+            revision: self.revision,
         }
     }
 }
@@ -158,7 +171,14 @@ impl TerminalModel {
             parser: vte::Parser::new(),
             filter_state: FeedFilterState::Normal,
             osc_payload_len: 0,
+            revision: 0,
         }
+    }
+
+    /// Monotonic content revision; changes whenever the visible grid or
+    /// scrollback changes.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Bytes that must be written back to the PTY (terminal query replies:
@@ -199,12 +219,14 @@ impl TerminalModel {
         }
         self.cursor_row = 0;
         self.cursor_col = 0;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Clear the screen and scrollback (`Clear Terminal`).
     pub fn clear_all(&mut self) {
         self.clear();
         self.scrollback.clear();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Row `idx` of the combined scrollback + screen buffer.
@@ -221,6 +243,10 @@ impl TerminalModel {
     pub fn resize(&mut self, rows: usize, cols: usize) {
         let rows = rows.max(1);
         let cols = cols.max(1);
+        if rows == self.rows && cols == self.cols {
+            return;
+        }
+        self.revision = self.revision.wrapping_add(1);
         if cols != self.cols {
             for row in self.screen.iter_mut().chain(self.scrollback.iter_mut()) {
                 row.resize(cols, Cell::default());
@@ -267,6 +293,7 @@ impl TerminalModel {
         if bytes.is_empty() {
             return;
         }
+        self.revision = self.revision.wrapping_add(1);
         // Move the parser out so `self` can be borrowed as the `Perform`
         // implementation while the parser advances. This is a cheap struct
         // move with no allocation.
@@ -797,6 +824,67 @@ impl TerminalModel {
             .collect::<Vec<_>>()
             .join("\n")
     }
+
+    /// Non-overlapping substring matches in the combined scrollback+screen
+    /// buffer. `end_col` is exclusive.
+    pub fn search_matches(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        limit: usize,
+    ) -> Vec<TerminalSearchMatch> {
+        if query.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let needle: Vec<char> = query.chars().collect();
+        let needle_len = needle.len();
+        let mut out = Vec::new();
+        let mut scan_row = |row_index: usize, row: &[Cell]| -> bool {
+            if row.len() < needle_len {
+                return false;
+            }
+            let mut start = 0;
+            while start + needle_len <= row.len() {
+                let matched = needle.iter().enumerate().all(|(offset, expected)| {
+                    let actual = row[start + offset].ch;
+                    if actual == *expected {
+                        true
+                    } else if case_sensitive {
+                        false
+                    } else if actual.is_ascii() && expected.is_ascii() {
+                        actual.eq_ignore_ascii_case(expected)
+                    } else {
+                        actual.to_lowercase().eq(expected.to_lowercase())
+                    }
+                });
+                if matched {
+                    out.push(TerminalSearchMatch {
+                        row: row_index,
+                        start_col: start,
+                        end_col: start + needle_len,
+                    });
+                    if out.len() >= limit {
+                        return true;
+                    }
+                    start += needle_len;
+                } else {
+                    start += 1;
+                }
+            }
+            false
+        };
+        for (idx, row) in self
+            .scrollback
+            .iter()
+            .chain(self.screen.iter())
+            .enumerate()
+        {
+            if scan_row(idx, row) {
+                return out;
+            }
+        }
+        out
+    }
 }
 
 impl vte::Perform for TerminalModel {
@@ -1113,6 +1201,45 @@ mod tests {
         assert_eq!(t.screen_text().lines().nth(1).unwrap(), "two");
         t.feed(b"\x1b[1S");
         assert!(t.scrollback_len() >= 1);
+    }
+
+    #[test]
+    fn search_matches_scrollback_case_and_non_overlapping() {
+        let mut t = TerminalModel::new(3, 12);
+        t.feed(b"Alpha alpha\r\n");
+        t.feed(b"aaaa\r\n");
+        t.feed(b"ALPHA tail");
+        let insensitive = t.search_matches("alpha", false, 10);
+        assert_eq!(insensitive.len(), 3, "{insensitive:?}");
+        assert_eq!(insensitive[0].row, 0);
+        assert_eq!(insensitive[0].start_col, 0);
+        assert_eq!(insensitive[0].end_col, 5);
+        assert_eq!(insensitive[1].row, 0);
+        assert_eq!(insensitive[1].start_col, 6);
+        assert_eq!(insensitive[2].row, 2);
+        assert_eq!(insensitive[2].start_col, 0);
+        let sensitive = t.search_matches("Alpha", true, 10);
+        assert_eq!(sensitive.len(), 1);
+        assert_eq!(sensitive[0].row, 0);
+        // Non-overlapping matches on repeated runs.
+        let repeats = t.search_matches("aa", true, 10);
+        assert_eq!(
+            repeats
+                .iter()
+                .filter(|m| m.row == 1)
+                .map(|m| (m.start_col, m.end_col))
+                .collect::<Vec<_>>(),
+            vec![(0, 2), (2, 4)]
+        );
+        // Limit is honored and empty queries return nothing.
+        assert_eq!(t.search_matches("a", false, 2).len(), 2);
+        assert!(t.search_matches("", false, 10).is_empty());
+        // Revision changes when content changes so cached matches invalidate.
+        let before = t.revision();
+        t.feed(b"!");
+        assert!(t.revision() > before);
+        t.clear_all();
+        assert!(t.search_matches("alpha", false, 10).is_empty());
     }
 
     #[test]

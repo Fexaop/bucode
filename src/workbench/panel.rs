@@ -20,6 +20,7 @@ use super::{
 };
 
 const PANEL_HEADER_H: f32 = 30.0;
+const TERMINAL_SEARCH_LIMIT: usize = 20_000;
 
 struct PreparedTask {
     execution_id: String,
@@ -426,6 +427,7 @@ impl Workbench {
         self.ext_terminal_id = None;
         self.ext_terminal_name = None;
         self.terminal_profile_name = None;
+        self.reset_terminal_search_cache();
         if let Some(view) = self.terminal.take() {
             if let Some(session) = view.session {
                 session.kill();
@@ -1750,6 +1752,7 @@ impl Workbench {
             view.selection_head = None;
             view.menu_pos = None;
         }
+        self.reset_terminal_search_cache();
     }
 
     fn terminal_kill(&mut self, cx: &mut Context<Self>) {
@@ -1775,6 +1778,198 @@ impl Workbench {
         self.ext_terminal_id = None;
         self.ext_terminal_name = None;
         self.terminal_profile_name = None;
+        self.reset_terminal_search_cache();
+    }
+
+    // ---- terminal find ------------------------------------------------------
+
+    pub(super) fn open_terminal_search(&mut self, cx: &mut Context<Self>) {
+        self.panel_visible = true;
+        self.panel_tab = PanelTab::Terminal;
+        self.ensure_terminal(cx);
+        self.focus = FocusArea::Terminal;
+        self.terminal_search.open = true;
+        self.refresh_terminal_search();
+        self.scroll_to_terminal_search_index();
+        cx.notify();
+    }
+
+    pub(super) fn close_terminal_search(&mut self) {
+        self.terminal_search.open = false;
+        self.focus = FocusArea::Terminal;
+    }
+
+    /// Drop cached search matches after the underlying terminal is replaced,
+    /// cleared or killed so stale row indices can never be highlighted.
+    pub(super) fn reset_terminal_search_cache(&mut self) {
+        self.terminal_search.cache = None;
+        self.terminal_search.matches.clear();
+        self.terminal_search.index = 0;
+    }
+
+    pub(super) fn refresh_terminal_search(&mut self) {
+        let Some(view) = self.terminal.as_ref() else {
+            self.reset_terminal_search_cache();
+            return;
+        };
+        if !self.terminal_search.open || self.terminal_search.query.is_empty() {
+            self.terminal_search.matches.clear();
+            self.terminal_search.index = 0;
+            self.terminal_search.cache = None;
+            return;
+        }
+        let generation = view.generation;
+        let revision = view.model.revision();
+        let case_sensitive = self.terminal_search.case_sensitive;
+        let cache_hit = self.terminal_search.cache.as_ref().is_some_and(|cache| {
+            cache.generation == generation
+                && cache.revision == revision
+                && cache.case_sensitive == case_sensitive
+                && cache.query == self.terminal_search.query
+        });
+        if cache_hit {
+            if !self.terminal_search.matches.is_empty() {
+                self.terminal_search.index = self
+                    .terminal_search
+                    .index
+                    .min(self.terminal_search.matches.len() - 1);
+            } else {
+                self.terminal_search.index = 0;
+            }
+            return;
+        }
+        let matches = view.model.search_matches(
+            &self.terminal_search.query,
+            case_sensitive,
+            TERMINAL_SEARCH_LIMIT,
+        );
+        let query = self.terminal_search.query.clone();
+        self.terminal_search.matches = matches;
+        self.terminal_search.cache = Some(super::TerminalSearchCache {
+            generation,
+            revision,
+            query,
+            case_sensitive,
+        });
+        if self.terminal_search.matches.is_empty() {
+            self.terminal_search.index = 0;
+        } else {
+            self.terminal_search.index = self
+                .terminal_search
+                .index
+                .min(self.terminal_search.matches.len() - 1);
+        }
+    }
+
+    pub(super) fn scroll_to_terminal_search_index(&mut self) {
+        let Some(row) = self
+            .terminal_search
+            .matches
+            .get(self.terminal_search.index)
+            .map(|m| m.row)
+        else {
+            return;
+        };
+        let Some(view) = self.terminal.as_mut() else {
+            return;
+        };
+        let total = view.model.scrollback_len() + view.model.rows();
+        let rows = view.rows.max(1);
+        let max_back = total.saturating_sub(rows);
+        let back = view.scroll_back.min(max_back);
+        let bottom = total.saturating_sub(back);
+        let start = bottom.saturating_sub(rows);
+        if row < start {
+            view.scroll_back = total.saturating_sub(row + rows).min(max_back);
+        } else if row >= bottom {
+            view.scroll_back = total.saturating_sub(row + 1).min(max_back);
+        }
+        view.menu_pos = None;
+    }
+
+    pub(super) fn terminal_search_step(&mut self, delta: isize) {
+        self.refresh_terminal_search();
+        let len = self.terminal_search.matches.len();
+        if len == 0 {
+            self.terminal_search.index = 0;
+            return;
+        }
+        let current = self.terminal_search.index.min(len - 1) as isize;
+        self.terminal_search.index = (current + delta).rem_euclid(len as isize) as usize;
+        self.scroll_to_terminal_search_index();
+    }
+
+    pub(super) fn toggle_terminal_search_case(&mut self) {
+        self.terminal_search.case_sensitive = !self.terminal_search.case_sensitive;
+        self.terminal_search.index = 0;
+        self.refresh_terminal_search();
+        self.scroll_to_terminal_search_index();
+    }
+
+    pub(super) fn terminal_search_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = e.keystroke.key.as_str();
+        let mods = e.keystroke.modifiers.clone();
+        if mods.alt && !mods.control && key.eq_ignore_ascii_case("c") {
+            self.toggle_terminal_search_case();
+            cx.notify();
+            return;
+        }
+        let mut changed = false;
+        match key {
+            "Escape" => {
+                self.close_terminal_search();
+            }
+            "Return" | "KP_Enter" => {
+                if mods.shift {
+                    self.terminal_search_step(-1);
+                } else {
+                    self.terminal_search_step(1);
+                }
+            }
+            "F3" => {
+                if mods.shift {
+                    self.terminal_search_step(-1);
+                } else {
+                    self.terminal_search_step(1);
+                }
+            }
+            "BackSpace" => {
+                if mods.control || mods.alt {
+                    super::delete_word_backward(&mut self.terminal_search.query);
+                } else {
+                    self.terminal_search.query.pop();
+                }
+                self.terminal_search.index = 0;
+                changed = true;
+            }
+            "space" if !mods.control && !mods.alt => {
+                self.terminal_search.query.push(' ');
+                self.terminal_search.index = 0;
+                changed = true;
+            }
+            _ => {
+                if !mods.control && !mods.alt {
+                    if let Some(ch) = e.keystroke.key_char.as_deref() {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            self.terminal_search.query.push_str(ch);
+                            self.terminal_search.index = 0;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.refresh_terminal_search();
+            self.scroll_to_terminal_search_index();
+        }
+        let _ = window;
+        cx.notify();
     }
 
     // ---- terminal input -----------------------------------------------------
@@ -2168,6 +2363,20 @@ impl Workbench {
             );
         }
         if self.panel_tab == PanelTab::Terminal {
+            header = header.child(
+                div()
+                    .id("panel-terminal-find")
+                    .class("panel-action")
+                    .title("Find in Terminal")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_terminal_search(cx);
+                        }),
+                    )
+                    .child(icons::icon(icons::SEARCH)),
+            );
             header = header.child(
                 div()
                     .id("panel-terminal-new")
@@ -2732,6 +2941,7 @@ impl Workbench {
                 }
             }
         }
+        self.refresh_terminal_search();
         let Some(view) = self.terminal.as_ref() else {
             return div().id("panel-body").class("panel-body");
         };
@@ -2746,6 +2956,30 @@ impl Workbench {
         let cursor_display = cursor_combined.checked_sub(start).filter(|r| *r < visible.len());
         let selection = self.terminal_selection_range();
         let focused = self.focus == FocusArea::Terminal;
+        let search_active = self.terminal_search.open && !self.terminal_search.query.is_empty();
+        let search_matches: &[crate::model::terminal::TerminalSearchMatch] =
+            if search_active {
+                &self.terminal_search.matches
+            } else {
+                &[]
+            };
+        let visible_end = start + visible.len();
+        let first_visible_match = if search_matches.is_empty() {
+            0
+        } else {
+            search_matches.partition_point(|m| m.row < start)
+        };
+        let last_visible_match = if search_matches.is_empty() {
+            0
+        } else {
+            search_matches.partition_point(|m| m.row < visible_end)
+        };
+        let active_match = if search_matches.is_empty() {
+            None
+        } else {
+            Some(self.terminal_search.index.min(search_matches.len() - 1))
+        };
+        let mut next_match = first_visible_match;
 
         let mut terminal = div()
             .id("terminal")
@@ -2758,6 +2992,7 @@ impl Workbench {
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     this.focus = FocusArea::Terminal;
+                    this.terminal_search.open = false;
                     cx.stop_propagation();
                     let cell = {
                         let Some(view) = this.terminal.as_ref() else {
@@ -2854,6 +3089,15 @@ impl Workbench {
                     ))
                 }
             });
+            while next_match < last_visible_match && search_matches[next_match].row < abs_row {
+                next_match += 1;
+            }
+            let row_match_start = next_match;
+            while next_match < last_visible_match && search_matches[next_match].row == abs_row {
+                next_match += 1;
+            }
+            let row_matches = &search_matches[row_match_start..next_match];
+            let mut row_match_pos = 0usize;
             // Group runs of cells with identical styling. The style signature
             // is compared structurally per cell; CSS class/color strings are
             // only allocated when a run actually starts.
@@ -2884,10 +3128,27 @@ impl Workbench {
             for (ci, cell) in row.iter().enumerate() {
                 let is_cursor = cursor_visible && cursor_display == Some(ri) && ci == ccol;
                 let is_selected = selected_cols.is_some_and(|(a, b)| ci >= a && ci <= b);
-                let key = term_style_key(cell, is_cursor, focused, is_selected);
+                let mut search_kind = 0u8;
+                while row_match_pos < row_matches.len() {
+                    let m = &row_matches[row_match_pos];
+                    if ci >= m.end_col {
+                        row_match_pos += 1;
+                        continue;
+                    }
+                    if ci >= m.start_col && ci < m.end_col {
+                        search_kind = if Some(row_match_start + row_match_pos) == active_match {
+                            2
+                        } else {
+                            1
+                        };
+                    }
+                    break;
+                }
+                let key = term_style_key(cell, is_cursor, focused, is_selected, search_kind);
                 if run_sig.as_ref().is_none_or(|(_, k)| *k != key) {
                     flush(&mut run_text, &mut run_sig, &mut spans);
-                    let style = cell_style(cell, is_cursor, focused, is_selected);
+                    let style =
+                        cell_style(cell, is_cursor, focused, is_selected, search_kind);
                     run_sig = Some((style, key));
                 }
                 run_text.push(cell.ch);
@@ -2957,6 +3218,121 @@ impl Workbench {
             }
             body = body.child(tabs);
         }
+        if self.terminal_search.open {
+            let query = self.terminal_search.query.clone();
+            let match_count = self.terminal_search.matches.len();
+            let active_match = if match_count == 0 {
+                0
+            } else {
+                self.terminal_search.index.min(match_count - 1) + 1
+            };
+            let count_text = if query.is_empty() {
+                String::new()
+            } else if match_count == 0 {
+                "No results".to_string()
+            } else {
+                format!("{active_match} of {match_count}")
+            };
+            let case_class = if self.terminal_search.case_sensitive {
+                "find-toggle on"
+            } else {
+                "find-toggle"
+            };
+            let mut input = div()
+                .id("terminal-find-input")
+                .class("find-input focus")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.focus = FocusArea::Terminal;
+                        cx.notify();
+                    }),
+                );
+            if query.is_empty() {
+                input = input.child(span().class("placeholder").child("Find"));
+            } else {
+                input = input.child(query);
+            }
+            let widget = div()
+                .id("terminal-find-widget")
+                .class("terminal-find")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.focus = FocusArea::Terminal;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .class("find-row")
+                        .child(input)
+                        .child(span().class("find-count").child(count_text))
+                        .child(
+                            div()
+                                .id("terminal-find-case")
+                                .class(case_class)
+                                .title("Match Case")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_terminal_search_case();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Aa"),
+                        )
+                        .child(
+                            div()
+                                .id("terminal-find-prev")
+                                .class("find-btn")
+                                .title("Previous Match")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.terminal_search_step(-1);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icons::icon(icons::CHEVRON_UP)),
+                        )
+                        .child(
+                            div()
+                                .id("terminal-find-next")
+                                .class("find-btn")
+                                .title("Next Match")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.terminal_search_step(1);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icons::icon(icons::CHEVRON_DOWN)),
+                        )
+                        .child(
+                            div()
+                                .id("terminal-find-close")
+                                .class("find-btn")
+                                .title("Close")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_terminal_search();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icons::icon(icons::CLOSE)),
+                        ),
+                );
+            body = body.child(widget);
+        }
         body = body.child(terminal);
         if let Some((mx, my)) = menu_pos {
             let menu_item = |id: &'static str, label: &'static str| {
@@ -2986,6 +3362,15 @@ impl Workbench {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.terminal_paste_clipboard(window);
                             cx.notify();
+                        })),
+                )
+                .child(
+                    menu_item("terminal-menu-find", "Find")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(view) = this.terminal.as_mut() {
+                                view.menu_pos = None;
+                            }
+                            this.open_terminal_search(cx);
                         })),
                 )
                 .child(
@@ -3041,6 +3426,7 @@ fn terminal_cell_at(
 struct TermStyleKey {
     cursor: u8,
     selected: bool,
+    search_kind: u8,
     fg: TermColor,
     bg: TermColor,
     flags: u8,
@@ -3051,11 +3437,13 @@ fn term_style_key(
     is_cursor: bool,
     focused: bool,
     is_selected: bool,
+    search_kind: u8,
 ) -> TermStyleKey {
     if is_cursor {
         return TermStyleKey {
             cursor: if focused { 1 } else { 2 },
             selected: false,
+            search_kind: 0,
             fg: TermColor::Default,
             bg: TermColor::Default,
             flags: 0,
@@ -3069,6 +3457,7 @@ fn term_style_key(
     TermStyleKey {
         cursor: 0,
         selected: is_selected,
+        search_kind,
         fg,
         bg,
         flags: (cell.bold as u8)
@@ -3082,6 +3471,7 @@ fn cell_style(
     is_cursor: bool,
     focused: bool,
     is_selected: bool,
+    search_kind: u8,
 ) -> (String, Option<Rgba>, Option<Rgba>) {
     if is_cursor {
         return (
@@ -3097,6 +3487,11 @@ fn cell_style(
     let mut classes: Vec<String> = Vec::new();
     if is_selected {
         classes.push("term-selected".to_string());
+    }
+    match search_kind {
+        1 => classes.push("term-find-match".to_string()),
+        2 => classes.push("term-find-current".to_string()),
+        _ => {}
     }
     let (fg, bg) = if cell.inverse {
         (cell.bg, cell.fg)
