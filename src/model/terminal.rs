@@ -69,11 +69,23 @@ impl Cell {
     }
 }
 
+struct ReflowRow {
+    cells: Vec<Cell>,
+    wrapped: bool,
+    cursor: Option<usize>,
+    saved: Option<usize>,
+}
+
 pub struct TerminalModel {
     rows: usize,
     cols: usize,
     screen: Vec<Vec<Cell>>,
     scrollback: Vec<Vec<Cell>>,
+    /// `screen_wrapped[i]`/`scrollback_wrapped[i]` is true when row `i` is a
+    /// soft-wrapped continuation of the preceding row. Used to reflow lines
+    /// when the PTY width changes without merging hard newlines.
+    screen_wrapped: Vec<bool>,
+    scrollback_wrapped: Vec<bool>,
     cursor_row: usize,
     cursor_col: usize,
     saved_cursor: (usize, usize),
@@ -110,6 +122,8 @@ impl Clone for TerminalModel {
             cols: self.cols,
             screen: self.screen.clone(),
             scrollback: self.scrollback.clone(),
+            screen_wrapped: self.screen_wrapped.clone(),
+            scrollback_wrapped: self.scrollback_wrapped.clone(),
             cursor_row: self.cursor_row,
             cursor_col: self.cursor_col,
             saved_cursor: self.saved_cursor,
@@ -157,6 +171,8 @@ impl TerminalModel {
             cols,
             screen: vec![vec![Cell::default(); cols]; rows],
             scrollback: Vec::new(),
+            screen_wrapped: vec![false; rows],
+            scrollback_wrapped: Vec::new(),
             cursor_row: 0,
             cursor_col: 0,
             saved_cursor: (0, 0),
@@ -217,6 +233,7 @@ impl TerminalModel {
         for row in &mut self.screen {
             row.copy_from_slice(&blank);
         }
+        self.screen_wrapped.fill(false);
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.revision = self.revision.wrapping_add(1);
@@ -226,6 +243,7 @@ impl TerminalModel {
     pub fn clear_all(&mut self) {
         self.clear();
         self.scrollback.clear();
+        self.scrollback_wrapped.clear();
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -248,22 +266,22 @@ impl TerminalModel {
         }
         self.revision = self.revision.wrapping_add(1);
         if cols != self.cols {
-            for row in self.screen.iter_mut().chain(self.scrollback.iter_mut()) {
-                row.resize(cols, Cell::default());
-            }
-            self.cols = cols;
-            self.cursor_col = self.cursor_col.min(cols.saturating_sub(1));
+            self.reflow_resize(rows, cols);
+            return;
         }
         let mut removed_rows = 0;
         if rows < self.screen.len() {
             removed_rows = self.screen.len() - rows;
             let removed: Vec<Vec<Cell>> = self.screen.drain(..removed_rows).collect();
-            for line in removed {
-                self.push_scrollback(line);
+            let removed_wrapped: Vec<bool> =
+                self.screen_wrapped.drain(..removed_rows).collect();
+            for (line, wrapped) in removed.into_iter().zip(removed_wrapped) {
+                self.push_scrollback_row(line, wrapped);
             }
         } else if rows > self.screen.len() {
             let blank = vec![Cell::default(); self.cols];
             self.screen.resize_with(rows, || blank.clone());
+            self.screen_wrapped.resize(rows, false);
         }
         self.rows = rows;
         // Dropping top rows moves remaining rows up; keep the cursor attached
@@ -280,11 +298,191 @@ impl TerminalModel {
         self.saved_cursor.1 = self.saved_cursor.1.min(cols.saturating_sub(1));
     }
 
-    fn push_scrollback(&mut self, line: Vec<Cell>) {
+    /// Re-wrap soft-wrapped rows for a new column count. Hard newlines stay
+    /// hard line breaks; scrollback+screen are processed newest-first and
+    /// bounded to `MAX_SCROLLBACK + rows`, so shrinking a very wide terminal
+    /// drops old history instead of allocating unbounded rows.
+    fn reflow_resize(&mut self, rows: usize, cols: usize) {
+        let old_screen = std::mem::take(&mut self.screen);
+        let old_scrollback = std::mem::take(&mut self.scrollback);
+        let old_screen_wrapped = std::mem::take(&mut self.screen_wrapped);
+        let old_scrollback_wrapped = std::mem::take(&mut self.scrollback_wrapped);
+        let sb_len = old_scrollback.len();
+        let old_total = sb_len + old_screen.len();
+        let old_cols = self.cols;
+        let cursor_col = self.cursor_col.min(old_cols);
+        let saved_col = self.saved_cursor.1.min(old_cols);
+        let cursor_combined = sb_len + self.cursor_row.min(old_screen.len().saturating_sub(1));
+        let saved_combined = sb_len + self.saved_cursor.0.min(old_screen.len().saturating_sub(1));
+        let row_ref = |idx: usize| -> &[Cell] {
+            if idx < sb_len {
+                old_scrollback[idx].as_slice()
+            } else {
+                old_screen[idx - sb_len].as_slice()
+            }
+        };
+        let row_wrapped = |idx: usize| -> bool {
+            if idx < sb_len {
+                old_scrollback_wrapped.get(idx).copied().unwrap_or(false)
+            } else {
+                old_screen_wrapped
+                    .get(idx - sb_len)
+                    .copied()
+                    .unwrap_or(false)
+            }
+        };
+        let max_out = MAX_SCROLLBACK + rows;
+        // Trailing blank screen rows are filler, not content. Reflowing them
+        // as hard lines would push a growing wrapped line into scrollback even
+        // when the new grid still has room for it; padding restores them.
+        let mut content_end = old_total;
+        while content_end > sb_len {
+            let idx = content_end - 1;
+            if idx == cursor_combined
+                || idx == saved_combined
+                || row_wrapped(idx)
+                || row_ref(idx)
+                    .iter()
+                    .any(|c| c.ch != ' ' || !c.is_default_style())
+            {
+                break;
+            }
+            content_end -= 1;
+        }
+        let mut out: std::collections::VecDeque<ReflowRow> = std::collections::VecDeque::new();
+        let mut end = content_end;
+        while end > 0 && out.len() < max_out {
+            let mut start = end - 1;
+            while start > 0 && row_wrapped(start) {
+                start -= 1;
+            }
+            let line_row_count = end - start;
+            let mut cells = Vec::with_capacity(line_row_count.saturating_mul(old_cols));
+            for idx in start..end {
+                cells.extend_from_slice(row_ref(idx));
+            }
+            let cursor_offset = (cursor_combined >= start && cursor_combined < end)
+                .then(|| (cursor_combined - start) * old_cols + cursor_col);
+            let saved_offset = (saved_combined >= start && saved_combined < end)
+                .then(|| (saved_combined - start) * old_cols + saved_col);
+            // Trim padding blanks from the logical line, keeping columns that
+            // hold the cursor (or saved cursor) even when those cells are blank.
+            let mut keep = cells.len();
+            while keep > 0 && cells[keep - 1].ch == ' ' && cells[keep - 1].is_default_style() {
+                keep -= 1;
+            }
+            let min_keep = cursor_offset.unwrap_or(0).max(saved_offset.unwrap_or(0));
+            let content_len = keep.max(min_keep);
+            cells.truncate(content_len);
+            if cells.len() < content_len {
+                cells.resize(content_len, Cell::default());
+            }
+            let chunks = if content_len == 0 {
+                1
+            } else {
+                content_len.div_ceil(cols)
+            };
+            let locate = |offset: usize| -> (usize, usize) {
+                if content_len == 0 {
+                    return (0, 0);
+                }
+                if offset >= content_len {
+                    let last = (content_len - 1) / cols;
+                    // Keep the pending-wrap column (`cols`) so a subsequent
+                    // reflow widens back to the original logical line instead
+                    // of shifting the cursor one cell left.
+                    let col = (content_len - 1) % cols + 1;
+                    (last, col)
+                } else {
+                    (offset / cols, offset % cols)
+                }
+            };
+            let cursor_pos = cursor_offset.map(locate);
+            let saved_pos = saved_offset.map(locate);
+            for k in (0..chunks).rev() {
+                let from = k * cols;
+                let to = (from + cols).min(content_len);
+                let mut line = Vec::with_capacity(cols);
+                if from < to {
+                    line.extend_from_slice(&cells[from..to]);
+                }
+                if line.len() < cols {
+                    line.resize(cols, Cell::default());
+                }
+                let mut out_row = ReflowRow {
+                    cells: line,
+                    wrapped: k > 0,
+                    cursor: None,
+                    saved: None,
+                };
+                if let Some((row, col)) = cursor_pos {
+                    if row == k {
+                        out_row.cursor = Some(col);
+                    }
+                }
+                if let Some((row, col)) = saved_pos {
+                    if row == k {
+                        out_row.saved = Some(col);
+                    }
+                }
+                out.push_front(out_row);
+            }
+            end = start;
+        }
+        while out.len() > max_out {
+            out.pop_front();
+        }
+        while out.len() < rows {
+            out.push_back(ReflowRow {
+                cells: vec![Cell::default(); cols],
+                wrapped: false,
+                cursor: None,
+                saved: None,
+            });
+        }
+        let sb_count = out.len().saturating_sub(rows);
+        let mut new_scrollback = Vec::with_capacity(sb_count);
+        let mut new_scrollback_wrapped = Vec::with_capacity(sb_count);
+        let mut new_screen = Vec::with_capacity(rows);
+        let mut new_screen_wrapped = Vec::with_capacity(rows);
+        let mut new_cursor = (self.cursor_row.min(rows - 1), self.cursor_col.min(cols - 1));
+        let mut new_saved = (
+            self.saved_cursor.0.min(rows - 1),
+            self.saved_cursor.1.min(cols - 1),
+        );
+        for (idx, row) in out.into_iter().enumerate() {
+            if let Some(col) = row.cursor {
+                new_cursor = (idx.saturating_sub(sb_count).min(rows - 1), col.min(cols));
+            }
+            if let Some(col) = row.saved {
+                new_saved = (idx.saturating_sub(sb_count).min(rows - 1), col.min(cols));
+            }
+            if idx < sb_count {
+                new_scrollback.push(row.cells);
+                new_scrollback_wrapped.push(row.wrapped);
+            } else {
+                new_screen.push(row.cells);
+                new_screen_wrapped.push(row.wrapped);
+            }
+        }
+        self.scrollback = new_scrollback;
+        self.scrollback_wrapped = new_scrollback_wrapped;
+        self.screen = new_screen;
+        self.screen_wrapped = new_screen_wrapped;
+        self.rows = rows;
+        self.cols = cols;
+        self.cursor_row = new_cursor.0;
+        self.cursor_col = new_cursor.1;
+        self.saved_cursor = new_saved;
+    }
+
+    fn push_scrollback_row(&mut self, line: Vec<Cell>, wrapped: bool) {
         self.scrollback.push(line);
+        self.scrollback_wrapped.push(wrapped);
         if self.scrollback.len() > MAX_SCROLLBACK {
             let drop = self.scrollback.len() - MAX_SCROLLBACK;
             self.scrollback.drain(..drop);
+            self.scrollback_wrapped.drain(..drop);
         }
     }
 
@@ -422,6 +620,9 @@ impl TerminalModel {
         if self.cursor_col >= self.cols {
             self.cursor_col = 0;
             self.linefeed();
+            if let Some(wrapped) = self.screen_wrapped.get_mut(self.cursor_row) {
+                *wrapped = true;
+            }
         }
         let cell = self.current_cell(ch);
         self.screen[self.cursor_row][self.cursor_col] = cell;
@@ -444,9 +645,17 @@ impl TerminalModel {
         let n = n.min(self.rows);
         for _ in 0..n {
             let line = self.screen.remove(0);
-            self.push_scrollback(line);
+            let wrapped = if self.screen_wrapped.is_empty() {
+                false
+            } else {
+                self.screen_wrapped.remove(0)
+            };
+            self.push_scrollback_row(line, wrapped);
             let blank = self.blank_row();
             self.screen.push(blank);
+            if self.screen_wrapped.len() < self.screen.len() {
+                self.screen_wrapped.push(false);
+            }
         }
     }
 
@@ -454,8 +663,14 @@ impl TerminalModel {
         let n = n.min(self.rows);
         for _ in 0..n {
             self.screen.pop();
+            if !self.screen_wrapped.is_empty() {
+                self.screen_wrapped.pop();
+            }
             let blank = self.blank_row();
             self.screen.insert(0, blank);
+            if self.screen_wrapped.len() < self.screen.len() {
+                self.screen_wrapped.insert(0, false);
+            }
         }
     }
 
@@ -468,17 +683,24 @@ impl TerminalModel {
                 for cell in &mut row[start..] {
                     *cell = blank;
                 }
+                if start == 0 {
+                    self.screen_wrapped[self.cursor_row] = false;
+                }
             }
             1 => {
                 let end = (self.cursor_col + 1).min(self.cols);
                 for cell in &mut row[..end] {
                     *cell = blank;
                 }
+                if end == self.cols {
+                    self.screen_wrapped[self.cursor_row] = false;
+                }
             }
             _ => {
                 for cell in row.iter_mut() {
                     *cell = blank;
                 }
+                self.screen_wrapped[self.cursor_row] = false;
             }
         }
     }
@@ -489,17 +711,20 @@ impl TerminalModel {
                 self.erase_line(0);
                 for r in self.cursor_row + 1..self.rows {
                     self.screen[r].fill(Cell::default());
+                    self.screen_wrapped[r] = false;
                 }
             }
             1 => {
                 self.erase_line(1);
                 for r in 0..self.cursor_row {
                     self.screen[r].fill(Cell::default());
+                    self.screen_wrapped[r] = false;
                 }
             }
             _ => {
                 for r in 0..self.rows {
                     self.screen[r].fill(Cell::default());
+                    self.screen_wrapped[r] = false;
                 }
             }
         }
@@ -586,14 +811,24 @@ impl TerminalModel {
                 for _ in 0..count {
                     self.screen.pop();
                     self.screen.insert(self.cursor_row, self.blank_row());
+                    if self.screen_wrapped.len() == self.rows {
+                        self.screen_wrapped.pop();
+                        self.screen_wrapped.insert(self.cursor_row, false);
+                    }
                 }
             }
             'M' => {
                 let count = n(0, 1).min(self.rows - self.cursor_row);
                 for _ in 0..count {
                     self.screen.remove(self.cursor_row);
+                    if self.screen_wrapped.len() == self.rows {
+                        self.screen_wrapped.remove(self.cursor_row);
+                    }
                     let blank = self.blank_row();
                     self.screen.push(blank);
+                    if self.screen_wrapped.len() < self.screen.len() {
+                        self.screen_wrapped.push(false);
+                    }
                 }
             }
             'S' if !private => self.scroll_up(n(0, 1)),
@@ -1188,6 +1423,80 @@ mod tests {
         t.resize(2, 10);
         assert_eq!(t.cursor(), (0, 3));
         assert_eq!(t.screen_text().lines().nth(1).unwrap(), "row3");
+    }
+
+    #[test]
+    fn reflow_soft_wrap_narrow_and_widen_round_trip() {
+        let mut t = TerminalModel::new(4, 5);
+        t.feed(b"abcdefgh");
+        assert_eq!(t.screen_text().lines().take(2).collect::<Vec<_>>(), ["abcde", "fgh"]);
+        assert_eq!(t.cursor(), (1, 3));
+        t.resize(4, 3);
+        assert_eq!(
+            t.screen_text().lines().take(3).collect::<Vec<_>>(),
+            ["abc", "def", "gh"]
+        );
+        assert_eq!(t.cursor(), (2, 2));
+        t.resize(4, 5);
+        assert_eq!(t.screen_text().lines().take(2).collect::<Vec<_>>(), ["abcde", "fgh"]);
+        assert_eq!(t.cursor(), (1, 3));
+    }
+
+    #[test]
+    fn reflow_preserves_hard_newlines_when_widening() {
+        let mut t = TerminalModel::new(4, 10);
+        t.feed(b"abc\r\ndef");
+        t.resize(4, 20);
+        assert_eq!(t.screen_text().lines().take(2).collect::<Vec<_>>(), ["abc", "def"]);
+        assert_eq!(t.cursor(), (1, 3));
+    }
+
+    #[test]
+    fn reflow_keeps_pending_wrap_column_across_width_round_trip() {
+        let mut t = TerminalModel::new(4, 3);
+        t.feed(b"abcdef");
+        // Writing exactly `cols` fills a row; the cursor sits at the pending
+        // wrap column (`cols`) on the second row.
+        assert_eq!(t.cursor(), (1, 3));
+        t.resize(4, 5);
+        assert_eq!(t.screen_text().lines().take(2).collect::<Vec<_>>(), ["abcde", "f"]);
+        assert_eq!(t.cursor(), (1, 1));
+        t.resize(4, 3);
+        assert_eq!(t.screen_text().lines().take(2).collect::<Vec<_>>(), ["abc", "def"]);
+        assert_eq!(t.cursor(), (1, 3));
+    }
+
+    #[test]
+    fn reflow_merges_wrapped_scrollback_and_preserves_cursor() {
+        let mut t = TerminalModel::new(2, 3);
+        t.feed(b"abcdefgh");
+        // Continuous output is one soft-wrapped logical line: scrollback holds
+        // "abc", screen rows are "def" and "gh".
+        assert_eq!(t.scrollback_len(), 1);
+        assert_eq!(t.cursor(), (1, 2));
+        t.resize(2, 10);
+        assert_eq!(t.scrollback_len(), 0);
+        assert_eq!(t.screen_text().lines().next().unwrap(), "abcdefgh");
+        assert_eq!(t.cursor(), (0, 8));
+        // And narrowing again restores the three-row layout with the cursor
+        // offset back on "gh".
+        t.resize(2, 3);
+        assert_eq!(t.cursor(), (1, 2));
+        let all = t.all_text();
+        assert!(all.contains("abc") && all.contains("def") && all.contains("gh"), "{all:?}");
+    }
+
+    #[test]
+    fn erase_line_breaks_soft_wrap_for_later_reflow() {
+        let mut t = TerminalModel::new(4, 5);
+        t.feed(b"abcdef");
+        assert_eq!(t.screen_text().lines().take(2).collect::<Vec<_>>(), ["abcde", "f"]);
+        // Erase the continuation row completely: it is no longer part of the
+        // wrapped line, so widening must not merge it into the first row.
+        t.feed(b"\x1b[2;1H\x1b[2K");
+        t.resize(4, 10);
+        assert_eq!(t.screen_text().lines().take(2).collect::<Vec<_>>(), ["abcde", ""]);
+        assert_eq!(t.cursor(), (1, 0));
     }
 
     #[test]

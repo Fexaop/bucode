@@ -3044,6 +3044,8 @@ impl Workbench {
         let bottom = total.saturating_sub(scroll_back);
         let start = bottom.saturating_sub(visible.len());
         let (crow, ccol) = view.model.cursor();
+        // A cursor at `cols` is pending auto-wrap; draw it on the last cell.
+        let ccol = ccol.min(view.cols.saturating_sub(1));
         let cursor_combined = view.model.scrollback_len() + crow;
         let cursor_visible = view.exited.is_none() && scroll_back == 0;
         let cursor_display = cursor_combined.checked_sub(start).filter(|r| *r < visible.len());
