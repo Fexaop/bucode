@@ -60,6 +60,60 @@ impl Default for ProviderCapability {
     }
 }
 
+/// Decoded `semanticTokensProvider` server capabilities and legend.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SemanticTokensCapability {
+    pub enabled: bool,
+    pub token_types: Vec<String>,
+    pub token_modifiers: Vec<String>,
+    pub full: bool,
+    pub delta: bool,
+}
+
+impl SemanticTokensCapability {
+    pub fn type_name(&self, index: u32) -> Option<&str> {
+        self.token_types.get(index as usize).map(String::as_str)
+    }
+}
+
+fn semantic_tokens_capability(raw: Option<&Value>) -> SemanticTokensCapability {
+    let Some(obj) = raw.and_then(Value::as_object) else {
+        return SemanticTokensCapability::default();
+    };
+    let legend = obj.get("legend").and_then(Value::as_object);
+    let names = |key: &str| {
+        legend
+            .and_then(|legend| legend.get(key))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let full_value = obj.get("full");
+    let full = match full_value {
+        Some(Value::Bool(enabled)) => *enabled,
+        None | Some(Value::Null) | Some(Value::Object(_)) => true,
+        Some(_) => true,
+    };
+    let delta = full_value
+        .and_then(Value::as_object)
+        .and_then(|full| full.get("delta"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    SemanticTokensCapability {
+        enabled: true,
+        token_types: names("tokenTypes"),
+        token_modifiers: names("tokenModifiers"),
+        full,
+        delta,
+    }
+}
+
 /// Parsed subset of LSP `ServerCapabilities`.
 ///
 /// Capability gating is deliberately permissive: a missing or `null` key
@@ -83,11 +137,18 @@ pub struct ServerCapabilities {
     pub range_formatting: bool,
     pub rename: bool,
     pub code_action: bool,
+    pub code_action_resolve: bool,
     pub execute_command: bool,
     pub document_highlight: bool,
     pub document_link: bool,
     pub document_color: bool,
     pub selection_range: bool,
+    pub folding_range: bool,
+    pub semantic_tokens: SemanticTokensCapability,
+    pub inlay_hint: bool,
+    pub inlay_hint_resolve: bool,
+    pub code_lens: bool,
+    pub code_lens_resolve: bool,
 }
 
 impl Default for ServerCapabilities {
@@ -109,11 +170,18 @@ impl Default for ServerCapabilities {
             range_formatting: true,
             rename: true,
             code_action: true,
+            code_action_resolve: false,
             execute_command: true,
             document_highlight: true,
             document_link: true,
             document_color: true,
             selection_range: true,
+            folding_range: true,
+            semantic_tokens: SemanticTokensCapability::default(),
+            inlay_hint: true,
+            inlay_hint_resolve: false,
+            code_lens: true,
+            code_lens_resolve: false,
         }
     }
 }
@@ -124,6 +192,13 @@ fn capability_key_enabled(caps: &serde_json::Map<String, Value>, key: &str) -> b
         Some(Value::Bool(enabled)) => *enabled,
         Some(_) => true,
     }
+}
+
+fn provider_object_flag(raw: Option<&Value>, key: &str) -> bool {
+    raw.and_then(Value::as_object)
+        .and_then(|obj| obj.get(key))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn disabled_provider() -> ProviderCapability {
@@ -445,6 +520,21 @@ impl ServerCapabilities {
                     lsp_types::CodeActionProviderCapability::Simple(false)
                 )
             });
+        out.code_action_resolve = typed
+            .code_action_provider
+            .as_ref()
+            .and_then(|provider| match provider {
+                lsp_types::CodeActionProviderCapability::Options(options) => {
+                    options.resolve_provider
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                provider_object_flag(
+                    map.and_then(|map| map.get("codeActionProvider")),
+                    "resolveProvider",
+                )
+            });
         out.execute_command = typed.execute_command_provider.is_some()
             || map.is_none_or(|m| capability_key_enabled(m, "executeCommandProvider"));
         out.document_highlight = typed
@@ -468,6 +558,39 @@ impl ServerCapabilities {
                 !matches!(
                     provider,
                     lsp_types::SelectionRangeProviderCapability::Simple(false)
+                )
+            });
+        out.folding_range = typed
+            .folding_range_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(
+                    provider,
+                    lsp_types::FoldingRangeProviderCapability::Simple(false)
+                )
+            });
+        out.semantic_tokens = semantic_tokens_capability(
+            map.and_then(|map| map.get("semanticTokensProvider")),
+        );
+        out.inlay_hint = typed
+            .inlay_hint_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(provider, lsp_types::OneOf::Left(false))
+            });
+        out.inlay_hint_resolve = provider_object_flag(
+            map.and_then(|map| map.get("inlayHintProvider")),
+            "resolveProvider",
+        );
+        out.code_lens = typed.code_lens_provider.is_some()
+            || map.is_none_or(|m| capability_key_enabled(m, "codeLensProvider"));
+        out.code_lens_resolve = typed
+            .code_lens_provider
+            .and_then(|provider| provider.resolve_provider)
+            .unwrap_or_else(|| {
+                provider_object_flag(
+                    map.and_then(|map| map.get("codeLensProvider")),
+                    "resolveProvider",
                 )
             });
         out
@@ -515,6 +638,8 @@ impl ServerCapabilities {
                 )
             },
         );
+        out.code_action_resolve =
+            provider_object_flag(map.get("codeActionProvider"), "resolveProvider");
         out.execute_command = typed_bool_capability::<lsp_types::ExecuteCommandOptions>(
             map.get("executeCommandProvider"),
             |_| true,
@@ -543,6 +668,33 @@ impl ServerCapabilities {
                     )
                 },
             );
+        out.folding_range =
+            typed_bool_capability::<lsp_types::FoldingRangeProviderCapability>(
+                map.get("foldingRangeProvider"),
+                |provider| {
+                    !matches!(
+                        provider,
+                        lsp_types::FoldingRangeProviderCapability::Simple(false)
+                    )
+                },
+            );
+        out.semantic_tokens = semantic_tokens_capability(map.get("semanticTokensProvider"));
+        out.inlay_hint = typed_bool_capability::<lsp_types::OneOf<bool, lsp_types::InlayHintServerCapabilities>>(
+            map.get("inlayHintProvider"),
+            |provider| !matches!(provider, lsp_types::OneOf::Left(false)),
+        );
+        out.inlay_hint_resolve = provider_object_flag(
+            map.get("inlayHintProvider"),
+            "resolveProvider",
+        );
+        out.code_lens = typed_bool_capability::<lsp_types::CodeLensOptions>(
+            map.get("codeLensProvider"),
+            |_| true,
+        );
+        out.code_lens_resolve = provider_object_flag(
+            map.get("codeLensProvider"),
+            "resolveProvider",
+        );
         out
     }
 
@@ -585,6 +737,10 @@ pub enum LspRequestTag {
         pos: LspPosition,
         version: u64,
     },
+    CodeActionResolve {
+        path: PathBuf,
+        version: u64,
+    },
     DocumentHighlight {
         path: PathBuf,
         version: u64,
@@ -612,6 +768,31 @@ pub enum LspRequestTag {
         path: PathBuf,
         version: u64,
     },
+    FoldingRange {
+        path: PathBuf,
+        version: u64,
+    },
+    SemanticTokens {
+        path: PathBuf,
+        version: u64,
+    },
+    InlayHints {
+        path: PathBuf,
+        version: u64,
+    },
+    InlayHintResolve {
+        path: PathBuf,
+        version: u64,
+    },
+    CodeLenses {
+        path: PathBuf,
+        version: u64,
+    },
+    CodeLensResolve {
+        path: PathBuf,
+        version: u64,
+        index: usize,
+    },
     ColorPresentation {
         path: PathBuf,
         range: LspRange,
@@ -620,6 +801,14 @@ pub enum LspRequestTag {
     ExecuteCommand {
         command: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LspRefreshKind {
+    SemanticTokens,
+    InlayHints,
+    CodeLenses,
+    FoldingRanges,
 }
 
 #[derive(Clone, Debug)]
@@ -638,6 +827,9 @@ pub enum LspEvent {
     Log {
         level: i64,
         message: String,
+    },
+    Refresh {
+        kind: LspRefreshKind,
     },
     Exited { code: Option<i32> },
 }
@@ -1093,6 +1285,7 @@ pub struct CodeAction {
     pub is_preferred: bool,
     pub edit: Option<WorkspaceEdit>,
     pub command: Option<(String, Vec<Value>)>,
+    pub data: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1142,12 +1335,17 @@ fn convert_code_action_or_command(
                 is_preferred,
                 edit,
                 command: Some(command_payload(&command)),
+                data: raw_item
+                    .get("data")
+                    .filter(|value| !value.is_null())
+                    .cloned(),
             })
         }
         lsp_types::CodeActionOrCommand::CodeAction(action) => {
             let edit = action.edit.as_ref().map(convert_lsp_workspace_edit);
             let command = action.command.as_ref().map(command_payload);
-            if edit.is_none() && command.is_none() {
+            let data = action.data.clone();
+            if edit.is_none() && command.is_none() && data.is_none() {
                 return None;
             }
             Some(CodeAction {
@@ -1156,6 +1354,7 @@ fn convert_code_action_or_command(
                 is_preferred: action.is_preferred.unwrap_or(false),
                 edit,
                 command,
+                data,
             })
         }
     }
@@ -1183,6 +1382,7 @@ fn convert_legacy_code_action(action: LegacyCodeAction) -> Option<CodeAction> {
         is_preferred,
         edit,
         command,
+        data: None,
     })
 }
 
@@ -1218,7 +1418,11 @@ fn parse_code_action_fallback(item: &Value) -> Option<CodeAction> {
             Some((name, arguments))
         }
     });
-    if edit.is_none() && command.is_none() {
+    let data = item
+        .get("data")
+        .filter(|value| !value.is_null())
+        .cloned();
+    if edit.is_none() && command.is_none() && data.is_none() {
         return None;
     }
     Some(CodeAction {
@@ -1227,29 +1431,27 @@ fn parse_code_action_fallback(item: &Value) -> Option<CodeAction> {
         is_preferred,
         edit,
         command,
+        data,
     })
 }
 
-/// Parse `textDocument/codeAction` results; actions without an edit or command
-/// are dropped because bucode does not resolve actions.
+pub fn parse_code_action(item: &Value) -> Option<CodeAction> {
+    match serde_json::from_value::<lsp_types::CodeActionOrCommand>(item.clone()) {
+        Ok(action) => convert_code_action_or_command(item, action),
+        Err(_) => match serde_json::from_value::<LegacyCodeAction>(item.clone()) {
+            Ok(legacy) => convert_legacy_code_action(legacy),
+            Err(_) => parse_code_action_fallback(item),
+        },
+    }
+}
+
+/// Parse `textDocument/codeAction` results; actions with an edit, command, or
+/// resolve data are retained.
 pub fn parse_code_actions(result: &Value) -> Vec<CodeAction> {
     let Some(items) = result.as_array() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for item in items {
-        let action = match serde_json::from_value::<lsp_types::CodeActionOrCommand>(item.clone()) {
-            Ok(action) => convert_code_action_or_command(item, action),
-            Err(_) => match serde_json::from_value::<LegacyCodeAction>(item.clone()) {
-                Ok(legacy) => convert_legacy_code_action(legacy),
-                Err(_) => parse_code_action_fallback(item),
-            },
-        };
-        if let Some(action) = action {
-            out.push(action);
-        }
-    }
-    out
+    items.iter().filter_map(parse_code_action).collect()
 }
 
 pub fn completion_kind_label(kind: Option<u32>) -> &'static str {
@@ -3013,6 +3215,16 @@ fn handle_incoming(shared: &Arc<Shared>, msg: &Message, callback: &LspCallback) 
     match msg {
         Message::Request(req) => {
             // Server -> client request: answer with the least surprising default.
+            let refresh = match req.method.as_str() {
+                "workspace/semanticTokens/refresh" => Some(LspRefreshKind::SemanticTokens),
+                "workspace/inlayHint/refresh" => Some(LspRefreshKind::InlayHints),
+                "workspace/codeLens/refresh" => Some(LspRefreshKind::CodeLenses),
+                "workspace/foldingRange/refresh" => Some(LspRefreshKind::FoldingRanges),
+                _ => None,
+            };
+            if let Some(kind) = refresh {
+                callback(LspEvent::Refresh { kind });
+            }
             let result = match req.method.as_str() {
                 "workspace/configuration" => {
                     let n = serde_json::from_value::<lsp_types::ConfigurationParams>(
@@ -3336,7 +3548,10 @@ mod tests {
             "documentHighlightProvider": false,
             "documentLinkProvider": false,
             "colorProvider": false,
-            "selectionRangeProvider": false
+            "selectionRangeProvider": false,
+            "foldingRangeProvider": false,
+            "inlayHintProvider": false,
+            "codeLensProvider": false
         })));
         assert!(!disabled.completion.enabled);
         assert!(!disabled.signature_help.enabled);
@@ -3355,6 +3570,84 @@ mod tests {
         assert!(!disabled.document_link);
         assert!(!disabled.document_color);
         assert!(!disabled.selection_range);
+        assert!(!disabled.folding_range);
+        assert!(!disabled.inlay_hint);
+        assert!(!disabled.inlay_hint_resolve);
+        assert!(!disabled.code_lens);
+        assert!(!disabled.code_lens_resolve);
+    }
+
+    #[test]
+    fn parses_inlay_hint_and_code_lens_capabilities() {
+        let actions = ServerCapabilities::parse(Some(&json!({
+            "codeActionProvider": {"resolveProvider": true}
+        })));
+        assert!(actions.code_action);
+        assert!(actions.code_action_resolve);
+
+        let no_resolve = ServerCapabilities::parse(Some(&json!({
+            "codeActionProvider": true
+        })));
+        assert!(no_resolve.code_action);
+        assert!(!no_resolve.code_action_resolve);
+
+        let hints = ServerCapabilities::parse(Some(&json!({
+            "inlayHintProvider": {"resolveProvider": true}
+        })));
+        assert!(hints.inlay_hint);
+        assert!(hints.inlay_hint_resolve);
+
+        let lenses = ServerCapabilities::parse(Some(&json!({
+            "codeLensProvider": {"resolveProvider": true}
+        })));
+        assert!(lenses.code_lens);
+        assert!(lenses.code_lens_resolve);
+
+        let simple = ServerCapabilities::parse(Some(&json!({
+            "inlayHintProvider": true,
+            "codeLensProvider": {"resolveProvider": false}
+        })));
+        assert!(simple.inlay_hint);
+        assert!(!simple.inlay_hint_resolve);
+        assert!(simple.code_lens);
+        assert!(!simple.code_lens_resolve);
+    }
+
+    #[test]
+    fn parses_semantic_tokens_capability_and_legend() {
+        let disabled = ServerCapabilities::parse(Some(&json!({
+            "semanticTokensProvider": false
+        })));
+        assert!(!disabled.semantic_tokens.enabled);
+
+        let enabled = ServerCapabilities::parse(Some(&json!({
+            "semanticTokensProvider": {
+                "legend": {
+                    "tokenTypes": ["keyword", "variable", "function"],
+                    "tokenModifiers": ["declaration", "deprecated"]
+                },
+                "full": {"delta": true},
+                "range": true
+            }
+        })));
+        assert!(enabled.semantic_tokens.enabled);
+        assert!(enabled.semantic_tokens.full);
+        assert!(enabled.semantic_tokens.delta);
+        assert_eq!(enabled.semantic_tokens.type_name(1), Some("variable"));
+        assert_eq!(enabled.semantic_tokens.type_name(9), None);
+        assert_eq!(
+            enabled.semantic_tokens.token_modifiers,
+            vec!["declaration".to_string(), "deprecated".to_string()]
+        );
+
+        let no_full = ServerCapabilities::parse(Some(&json!({
+            "semanticTokensProvider": {
+                "legend": {"tokenTypes": [], "tokenModifiers": []},
+                "full": false
+            }
+        })));
+        assert!(no_full.semantic_tokens.enabled);
+        assert!(!no_full.semantic_tokens.full);
     }
 
     #[test]
@@ -3956,6 +4249,16 @@ mod tests {
             Some(("mock.plain".to_string(), vec![json!(1), json!(true)]))
         );
         assert!(parse_code_actions(&json!(null)).is_empty());
+        let unresolved = parse_code_action(&json!({
+            "title": "Resolve me",
+            "kind": "quickfix",
+            "data": {"id": 7}
+        }))
+        .expect("unresolved action with data should be retained");
+        assert!(unresolved.edit.is_none());
+        assert!(unresolved.command.is_none());
+        assert_eq!(unresolved.data, Some(json!({"id": 7})));
+        assert!(parse_code_action(&json!({"title": "No-op"})).is_none());
     }
 
     #[test]

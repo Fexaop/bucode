@@ -14,13 +14,25 @@ Speaks LSP over stdin/stdout (Content-Length framing) and implements:
   "rename_other.py" exists next to the document, it is included too so
   unopened-file edit application can be tested)
 - textDocument/references (current doc line 0 col 0 plus the next line col 0)
-- textDocument/codeAction (edit-based "Replace with FORMATTED" quickfix plus a
-  command-only "Run Mock Command" action with command "mock.run")
+- textDocument/documentHighlight (all "highlight_me" occurrences)
+- textDocument/documentLink (LINK -> sibling linked.py file target)
+- textDocument/selectionRange (word -> line -> document chain)
+- textDocument/codeAction (edit-based "Replace with FORMATTED" quickfix, a
+  command-only "Run Mock Command" action with command "mock.run", and an
+  unresolved "Resolve Replacement" action carrying data for codeAction/resolve)
+- codeAction/resolve (returns an edit replacing "resolve_me" with "RESOLVED")
+- textDocument/inlayHint (inferred types for "let" lines plus textEdits and
+  resolve data for "hint_fix"/"hint_resolve" markers)
+- inlayHint/resolve (returns an edit replacing "hint_resolve" with "HINT_RESOLVED")
+- textDocument/codeLens (resolved "mock.run" lenses for "fn" lines plus an
+  unresolved "fn resolve_me" lens carrying data for codeLens/resolve)
+- codeLens/resolve (fills in the command for unresolved lenses)
 - workspace/executeCommand (logs "command:<command>:<arguments-json>" and succeeds)
 - workspace/configuration server->client request right after initialized
 """
 import json
 import os
+import re
 import sys
 from urllib.parse import quote, unquote, urlparse
 
@@ -256,6 +268,8 @@ def handle(msg):
         # Response to our workspace/configuration request.
         if mid == 900:
             log("config-reply:" + json.dumps(msg.get("result")))
+        if mid in (910, 911, 912, 913):
+            log("refresh-reply:" + str(mid) + ":" + json.dumps(msg.get("result")))
         return
 
     if method == "initialize":
@@ -272,7 +286,20 @@ def handle(msg):
                         "documentFormattingProvider": True,
                         "renameProvider": True,
                         "referencesProvider": True,
-                        "codeActionProvider": True,
+                        "documentHighlightProvider": True,
+                        "documentLinkProvider": True,
+                        "selectionRangeProvider": True,
+                        "codeActionProvider": {"resolveProvider": True},
+                        "foldingRangeProvider": True,
+                        "inlayHintProvider": {"resolveProvider": True},
+                        "codeLensProvider": {"resolveProvider": True},
+                        "semanticTokensProvider": {
+                            "legend": {
+                                "tokenTypes": ["keyword", "variable", "function", "string", "comment", "number"],
+                                "tokenModifiers": ["declaration"],
+                            },
+                            "full": {"delta": False},
+                        },
                         "executeCommandProvider": {"commands": ["mock.run"]},
                     },
                     "serverInfo": {"name": "mock-lsp", "version": "1.0"},
@@ -500,6 +527,112 @@ def handle(msg):
         )
         return
 
+    if method == "textDocument/documentHighlight":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        highlights = []
+        for li, line in enumerate(split_lines(doc["text"])):
+            start = 0
+            kind = 1
+            while True:
+                idx = line.find("highlight_me", start)
+                if idx < 0:
+                    break
+                end = idx + len("highlight_me")
+                highlights.append({
+                    "range": {
+                        "start": {"line": li, "character": col_utf16(line, idx)},
+                        "end": {"line": li, "character": col_utf16(line, end)},
+                    },
+                    "kind": kind,
+                })
+                kind = 2
+                start = end
+        send({"jsonrpc": "2.0", "id": mid, "result": highlights})
+        return
+
+    if method == "textDocument/documentLink":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        links = []
+        for li, line in enumerate(split_lines(doc["text"])):
+            idx = line.find("LINK")
+            if idx < 0:
+                continue
+            target = os.path.join(os.path.dirname(uri_to_path(uri)), "linked.py")
+            links.append({
+                "range": {
+                    "start": {"line": li, "character": col_utf16(line, idx)},
+                    "end": {"line": li, "character": col_utf16(line, idx + len("LINK"))},
+                },
+                "target": path_to_uri(target),
+                "tooltip": "Open linked file",
+            })
+        send({"jsonrpc": "2.0", "id": mid, "result": links})
+        return
+
+    if method == "textDocument/selectionRange":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        lines = split_lines(doc["text"])
+        results = []
+        for position in params.get("positions", []):
+            line_no = position.get("line", 0)
+            character = position.get("character", 0)
+            line = lines[line_no] if 0 <= line_no < len(lines) else ""
+            idx = utf16_to_index(line, character)
+            if idx is None:
+                idx = 0
+            start = idx
+            end = idx
+            while start > 0 and (line[start - 1].isalnum() or line[start - 1] == "_"):
+                start -= 1
+            while end < len(line) and (line[end].isalnum() or line[end] == "_"):
+                end += 1
+            if start == end:
+                end = min(len(line), start + 1)
+            last_line = max(0, len(lines) - 1)
+            last_len = len(lines[last_line]) if lines else 0
+            chain = {
+                "range": {
+                    "start": {"line": 0, "character": 0},
+                    "end": {"line": last_line, "character": col_utf16(lines[last_line], last_len) if lines else 0},
+                },
+                "parent": {
+                    "range": {
+                        "start": {"line": line_no, "character": 0},
+                        "end": {"line": line_no, "character": col_utf16(line, len(line))},
+                    },
+                    "parent": {
+                        "range": {
+                            "start": {"line": line_no, "character": col_utf16(line, start)},
+                            "end": {"line": line_no, "character": col_utf16(line, end)},
+                        }
+                    },
+                },
+            }
+            # Inner-most node is the word, matching SelectionRange.parent nesting.
+            results.append({
+                "range": {
+                    "start": {"line": line_no, "character": col_utf16(line, start)},
+                    "end": {"line": line_no, "character": col_utf16(line, end)},
+                },
+                "parent": {
+                    "range": {
+                        "start": {"line": line_no, "character": 0},
+                        "end": {"line": line_no, "character": col_utf16(line, len(line))},
+                    },
+                    "parent": {
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": last_line, "character": col_utf16(lines[last_line], last_len) if lines else 0},
+                        }
+                    },
+                },
+            })
+        send({"jsonrpc": "2.0", "id": mid, "result": results})
+        return
+
     if method == "textDocument/codeAction":
         uri = params["textDocument"]["uri"]
         doc = DOCS.get(uri, {"text": ""})
@@ -527,15 +660,231 @@ def handle(msg):
                         "command": "mock.run",
                         "arguments": ["mock-arg"],
                     },
+                    {
+                        "title": "Resolve Replacement",
+                        "kind": "quickfix",
+                        "data": {"id": "resolve-replacement"},
+                    },
                 ],
             }
         )
+        return
+
+    if method == "codeAction/resolve":
+        data = params.get("data")
+        log("code-action-resolve:" + json.dumps(data, sort_keys=True))
+        uri = None
+        for doc_uri in DOCS:
+            if "resolve_me" in DOCS[doc_uri].get("text", ""):
+                uri = doc_uri
+                break
+        if uri is None:
+            send({"jsonrpc": "2.0", "id": mid, "result": params})
+            return
+        doc = DOCS[uri]
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "title": params.get("title", "Resolve Replacement"),
+                    "kind": params.get("kind"),
+                    "edit": {
+                        "documentChanges": [
+                            {
+                                "textDocument": {"uri": uri, "version": doc.get("version", 0)},
+                                "edits": replace_edits(doc["text"], "resolve_me", "RESOLVED"),
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+        return
+
+    if method == "textDocument/foldingRange":
+        log("request:textDocument/foldingRange")
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        lines = split_lines(doc["text"])
+        ranges = []
+        for li, line in enumerate(lines):
+            if not line.startswith("def ") or not line.rstrip().endswith(":"):
+                continue
+            end = li
+            j = li + 1
+            while j < len(lines):
+                if lines[j].startswith("    ") or lines[j].strip() == "":
+                    end = j
+                    j += 1
+                else:
+                    break
+            while end > li and lines[end].strip() == "":
+                end -= 1
+            if end > li:
+                ranges.append({"startLine": li, "endLine": end, "kind": "region"})
+        send({"jsonrpc": "2.0", "id": mid, "result": ranges})
+        return
+
+    if method == "textDocument/semanticTokens/full":
+        log("request:textDocument/semanticTokens/full")
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        keywords = {"def", "return", "class", "if", "else", "for", "in", "import", "from", "as", "True", "False", "None"}
+        pattern = re.compile(r'"[^"]*"|[A-Za-z_][A-Za-z0-9_]*|\d+')
+        encoded = []
+        prev_line = 0
+        prev_start = 0
+        for li, line in enumerate(split_lines(doc["text"])):
+            for match in pattern.finditer(line):
+                word = match.group(0)
+                if word.startswith('"'):
+                    token_type = 3
+                elif word.isdigit():
+                    token_type = 5
+                elif word in keywords:
+                    token_type = 0
+                elif word == "alpha":
+                    token_type = 2
+                else:
+                    token_type = 1
+                start = col_utf16(line, match.start())
+                length = col_utf16(line, match.end()) - start
+                if length <= 0:
+                    continue
+                if li != prev_line:
+                    delta_line = li - prev_line
+                    delta_start = start
+                else:
+                    delta_line = 0
+                    delta_start = start - prev_start
+                prev_line = li
+                prev_start = start
+                encoded.extend([delta_line, delta_start, length, token_type, 0])
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "resultId": "mock-" + str(doc.get("version", 0)),
+                "data": encoded,
+            },
+        })
+        return
+
+    if method == "textDocument/inlayHint":
+        log("request:textDocument/inlayHint")
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        hints = []
+        for li, line in enumerate(split_lines(doc["text"])):
+            if "let " in line:
+                hints.append({
+                    "position": {"line": li, "character": col_utf16(line, len(line))},
+                    "label": [{"value": ": "}, {"value": "i32"}],
+                    "kind": 1,
+                    "paddingLeft": True,
+                    "paddingRight": True,
+                    "tooltip": {"kind": "markdown", "value": "Inferred type"},
+                })
+            if "hint_fix" in line:
+                hints.append({
+                    "position": {"line": li, "character": col_utf16(line, len(line))},
+                    "label": ": fix",
+                    "kind": 1,
+                    "paddingLeft": True,
+                    "textEdits": replace_edits(doc["text"], "hint_fix", "HINT_FIXED"),
+                })
+            if "hint_resolve" in line:
+                hints.append({
+                    "position": {"line": li, "character": col_utf16(line, len(line))},
+                    "label": ": resolve",
+                    "kind": 2,
+                    "paddingRight": True,
+                    "data": {"id": "resolve-hint"},
+                })
+        send({"jsonrpc": "2.0", "id": mid, "result": hints})
+        return
+
+    if method == "inlayHint/resolve":
+        log("inlay-hint-resolve:" + json.dumps(params.get("data"), sort_keys=True))
+        uri = None
+        for doc_uri in DOCS:
+            if "hint_resolve" in DOCS[doc_uri].get("text", ""):
+                uri = doc_uri
+                break
+        result = {
+            "position": params.get("position"),
+            "label": params.get("label", ": resolve"),
+        }
+        if params.get("kind") is not None:
+            result["kind"] = params.get("kind")
+        if uri is not None:
+            result["textEdits"] = replace_edits(DOCS[uri]["text"], "hint_resolve", "HINT_RESOLVED")
+        send({"jsonrpc": "2.0", "id": mid, "result": result})
+        return
+
+    if method == "textDocument/codeLens":
+        log("request:textDocument/codeLens")
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        lenses = []
+        for li, line in enumerate(split_lines(doc["text"])):
+            if line.startswith("fn "):
+                name = line[3:].split("(")[0].strip() or "demo"
+                start = line.find(name)
+                end = start + len(name)
+                lens_range = {
+                    "start": {"line": li, "character": col_utf16(line, start)},
+                    "end": {"line": li, "character": col_utf16(line, end)},
+                }
+                if name == "resolve_me":
+                    lenses.append({
+                        "range": lens_range,
+                        "data": {"name": name},
+                    })
+                else:
+                    lenses.append({
+                        "range": lens_range,
+                        "command": {
+                            "title": "Run " + name,
+                            "command": "mock.run",
+                            "arguments": ["lens", name],
+                        },
+                    })
+        send({"jsonrpc": "2.0", "id": mid, "result": lenses})
+        return
+
+    if method == "codeLens/resolve":
+        data = params.get("data") or {}
+        log("code-lens-resolve:" + json.dumps(data, sort_keys=True))
+        name = data.get("name", "demo")
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "range": params.get("range"),
+                "command": {
+                    "title": "Resolved lens " + str(name),
+                    "command": "mock.run",
+                    "arguments": ["lens-resolved", name],
+                },
+            },
+        })
         return
 
     if method == "workspace/executeCommand":
         command = params.get("command", "")
         arguments = params.get("arguments", [])
         log("command:" + str(command) + ":" + json.dumps(arguments))
+        if command == "mock.run" and "refresh" in arguments:
+            for rid, method_name in (
+                (910, "workspace/semanticTokens/refresh"),
+                (911, "workspace/inlayHint/refresh"),
+                (912, "workspace/codeLens/refresh"),
+                (913, "workspace/foldingRange/refresh"),
+            ):
+                send({"jsonrpc": "2.0", "id": rid, "method": method_name})
+                log("refresh-sent:" + method_name)
         send({"jsonrpc": "2.0", "id": mid, "result": None})
         return
 

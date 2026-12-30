@@ -14,8 +14,8 @@ use crate::services::pty::{TerminalCallback, TerminalEvent, TerminalSession, Ter
 
 use super::icons;
 use super::{
-    ExtTerminal, FONT_SIZE, FocusArea, PanelTab, TaskTerminal, TERM_FONT, TERM_LINE_H,
-    TerminalView, Workbench,
+    ExtTerminal, FONT_SIZE, FocusArea, InputPurpose, PanelTab, TaskTerminal, TERM_FONT,
+    TERM_LINE_H, TerminalView, Workbench,
 };
 
 const PANEL_HEADER_H: f32 = 30.0;
@@ -2141,6 +2141,97 @@ impl Workbench {
                     .child(icons::icon(icons::REFRESH)),
             );
         }
+        if self.panel_tab == PanelTab::Output {
+            let channel_label = self.active_output_channel_name().to_string();
+            header = header.child(
+                div()
+                    .id("panel-output-channel")
+                    .class("panel-action panel-output-channel")
+                    .title("Select Output Channel")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.output_channel_menu_open = !this.output_channel_menu_open;
+                            cx.notify();
+                        }),
+                    )
+                    .child(span().class("output-channel-label").child(channel_label))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+            );
+            let filter_active = !self.output_filter.is_empty();
+            header = header.child(
+                div()
+                    .id("panel-output-filter")
+                    .class(if filter_active {
+                        "panel-action active"
+                    } else {
+                        "panel-action"
+                    })
+                    .title("Filter Output")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            let value = this.output_filter.clone();
+                            this.open_input(InputPurpose::OutputFilter, "Filter Output", &value);
+                            cx.notify();
+                        }),
+                    )
+                    .child(icons::icon(icons::SEARCH)),
+            );
+            let timestamps_active = self.output_timestamps;
+            header = header.child(
+                div()
+                    .id("panel-output-timestamps")
+                    .class(if timestamps_active {
+                        "panel-action active"
+                    } else {
+                        "panel-action"
+                    })
+                    .title("Toggle Timestamps")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.output_timestamps = !this.output_timestamps;
+                            cx.notify();
+                        }),
+                    )
+                    .child(icons::icon(icons::HISTORY)),
+            );
+            let level_label = self.output_level_filter.label();
+            header = header.child(
+                div()
+                    .id("panel-output-level")
+                    .class("panel-action panel-output-level")
+                    .title("Cycle Output Level Filter")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.output_level_filter = this.output_level_filter.next();
+                            cx.notify();
+                        }),
+                    )
+                    .child(level_label),
+            );
+            header = header.child(
+                div()
+                    .id("panel-output-clear")
+                    .class("panel-action")
+                    .title("Clear Output")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.clear_active_output_channel();
+                            cx.notify();
+                        }),
+                    )
+                    .child(icons::icon(icons::CLEAR_ALL)),
+            );
+        }
         let maximized = self.panel_maximized;
         header = header.child(
             div()
@@ -2392,14 +2483,71 @@ impl Workbench {
         body.child(row)
     }
 
-    fn render_output_body(&self, _cx: &mut Context<Self>) -> Div {
+    fn render_output_body(&self, cx: &mut Context<Self>) -> Div {
         let mut body = div().id("panel-body").class("panel-body panel-output");
-        if self.lsp_output.is_empty() {
-            return body.child(div().class("panel-empty").child("Output will appear here."));
+        if self.output_channel_menu_open {
+            let active = self.active_output_channel_name().to_string();
+            let mut menu = div().id("output-channel-menu").class("output-channel-menu");
+            for (idx, channel) in self.output_channels.iter().enumerate() {
+                let name = channel.name.clone();
+                let selected = name == active;
+                let class = if selected {
+                    "output-channel-item selected"
+                } else {
+                    "output-channel-item"
+                };
+                menu = menu.child(
+                    div()
+                        .id(format!("output-channel-{idx}"))
+                        .class(class)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.select_output_channel(&name);
+                                cx.notify();
+                            }),
+                        )
+                        .child(channel.name.clone()),
+                );
+            }
+            body = body.child(menu);
         }
-        let skip = self.lsp_output.len().saturating_sub(400);
-        for line in &self.lsp_output[skip..] {
-            body = body.child(div().class("output-line").child(line.clone()));
+        if !self.output_filter.is_empty() {
+            let filter = self.output_filter.clone();
+            body = body.child(
+                div()
+                    .id("output-filter-banner")
+                    .class("output-filter-banner")
+                    .title("Edit Output Filter")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            let value = this.output_filter.clone();
+                            this.open_input(InputPurpose::OutputFilter, "Filter Output", &value);
+                            cx.notify();
+                        }),
+                    )
+                    .child(format!("Filter: {filter}")),
+            );
+        }
+        let lines = self.output_display_lines();
+        if lines.is_empty() {
+            let message = if self.active_output_channel_is_empty() {
+                "Output will appear here."
+            } else {
+                "No output matches the filter."
+            };
+            return body.child(div().class("panel-empty").child(message));
+        }
+        for (idx, line) in lines.into_iter().enumerate() {
+            body = body.child(
+                div()
+                    .id(format!("output-line-{idx}"))
+                    .class("output-line")
+                    .child(line),
+            );
         }
         body
     }

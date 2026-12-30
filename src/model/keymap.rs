@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use super::commands::{CommandGroup, COMMANDS};
 use super::settings::parse_jsonc;
@@ -223,14 +224,37 @@ pub struct KeyContext {
     pub find_input_focus: bool,
     pub find_widget_visible: bool,
     pub search_focus: bool,
+    pub search_input_focus: bool,
+    pub replace_input_focus: bool,
     pub explorer_focus: bool,
+    pub explorer_viewlet_visible: bool,
+    pub search_viewlet_visible: bool,
     pub sidebar_focus: bool,
+    pub side_bar_visible: bool,
+    pub activity_bar_visible: bool,
+    pub status_bar_visible: bool,
+    pub panel_visible: bool,
     pub palette_focus: bool,
     pub terminal_focus: bool,
+    pub terminal_is_open: bool,
+    pub terminal_process_supported: bool,
     pub panel_focus: bool,
     pub input_focus: bool,
     pub text_input_focus: bool,
+    pub quick_input_visible: bool,
+    pub quick_pick_visible: bool,
+    pub input_box_visible: bool,
+    pub confirm_dialog_visible: bool,
+    pub suggest_widget_visible: bool,
+    pub parameter_hints_visible: bool,
+    pub rename_input_visible: bool,
+    pub replace_active: bool,
     pub has_selection: bool,
+    pub has_multiple_selections: bool,
+    pub editor_is_open: bool,
+    pub resource_is_untitled: bool,
+    pub resource_is_dirty: bool,
+    pub active_editor_group_empty: bool,
     pub readonly: bool,
     pub can_navigate_back: bool,
     pub can_navigate_forward: bool,
@@ -241,6 +265,8 @@ pub struct KeyContext {
     pub in_debug_mode: bool,
     pub debug_state: DebugContextState,
     pub debug_type: Option<String>,
+    pub debug_paused: bool,
+    pub debug_console_focus: bool,
     pub resource_language: String,
     pub resource_scheme: String,
     pub resource_filename: String,
@@ -855,15 +881,43 @@ impl KeyContext {
             "editorFocus" => boolean(self.editor_focus),
             "findInputFocus" => boolean(self.find_input_focus),
             "findWidgetVisible" => boolean(self.find_widget_visible),
-            "searchInputFocus" | "searchFocus" => boolean(self.search_focus),
-            "explorerFocus" => boolean(self.explorer_focus),
+            "searchInputFocus" => boolean(self.search_input_focus),
+            "searchFocus" => boolean(self.search_focus),
+            "replaceInputFocus" => boolean(self.replace_input_focus),
+            "replaceActive" | "searchReplaceActive" => boolean(self.replace_active),
+            "explorerFocus" | "explorerViewletFocus" | "filesExplorerFocus" => {
+                boolean(self.explorer_focus)
+            }
+            "explorerViewletVisible" => boolean(self.explorer_viewlet_visible),
+            "searchViewletVisible" => boolean(self.search_viewlet_visible),
+            "searchViewletFocus" => boolean(self.search_focus),
             "sideBarFocus" => boolean(self.sidebar_focus),
-            "paletteFocus" | "inQuickOpen" | "quickPickVisible" => boolean(self.palette_focus),
+            "sideBarVisible" => boolean(self.side_bar_visible),
+            "activityBarVisible" => boolean(self.activity_bar_visible),
+            "statusBarVisible" => boolean(self.status_bar_visible),
+            "panelVisible" => boolean(self.panel_visible),
+            "paletteFocus" => boolean(self.palette_focus),
+            "inQuickOpen" | "quickInputVisible" => boolean(self.quick_input_visible),
+            "quickPickVisible" => boolean(self.quick_pick_visible),
+            "inputBoxVisible" => boolean(self.input_box_visible),
+            "confirmDialogVisible" => boolean(self.confirm_dialog_visible),
             "terminalFocus" => boolean(self.terminal_focus),
+            "terminalIsOpen" => boolean(self.terminal_is_open),
+            "terminalProcessSupported" => boolean(self.terminal_process_supported),
             "panelFocus" => boolean(self.panel_focus),
             "inputFocus" => boolean(self.input_focus),
             "textInputFocus" => boolean(self.text_input_focus),
+            "suggestWidgetVisible" | "inSuggestionWidget" => {
+                boolean(self.suggest_widget_visible)
+            }
+            "parameterHintsVisible" => boolean(self.parameter_hints_visible),
+            "renameInputVisible" | "renameInputFocus" => boolean(self.rename_input_visible),
             "editorHasSelection" => boolean(self.has_selection),
+            "editorHasMultipleSelections" => boolean(self.has_multiple_selections),
+            "editorIsOpen" => boolean(self.editor_is_open),
+            "resourceIsUntitled" => boolean(self.resource_is_untitled),
+            "resourceIsDirty" | "activeEditorIsDirty" => boolean(self.resource_is_dirty),
+            "activeEditorGroupEmpty" => boolean(self.active_editor_group_empty),
             "editorReadonly" => boolean(self.readonly),
             "canNavigateBack" => boolean(self.can_navigate_back),
             "canNavigateForward" => boolean(self.can_navigate_forward),
@@ -880,6 +934,8 @@ impl KeyContext {
                 .as_deref()
                 .filter(|kind| !kind.is_empty())
                 .map(|kind| WhenValue::Str(kind.to_string())),
+            "debugPaused" => boolean(self.debug_paused),
+            "inDebugRepl" | "debugConsoleFocus" => boolean(self.debug_console_focus),
             "shellExecutionSupported"
             | "processExecutionSupported"
             | "customExecutionSupported" => boolean(true),
@@ -999,6 +1055,9 @@ fn default_bindings() -> Vec<Keybinding> {
     for (key, command, when) in [
         ("ctrl+shift+z", "edit.redo", Some("editorTextFocus")),
         ("ctrl+shift+p", "view.command_palette", None),
+        // F5 starts a session when idle and continues the active session while
+        // debugging, matching VS Code's context-dependent F5.
+        ("f5", "debug.continue", Some("inDebugMode")),
         // VS Code's navigation history chords are global on Linux.
         ("ctrl+alt+-", "go.back", None),
         ("ctrl+shift+-", "go.forward", None),
@@ -1030,6 +1089,20 @@ fn default_bindings() -> Vec<Keybinding> {
             "explorer.copy_relative_path",
             Some("editorTextFocus"),
         ),
+        // Reveal in OS is Ctrl+Alt+R outside the editor (Linux) and Ctrl+K R
+        // for the active file everywhere, matching VS Code.
+        (
+            "ctrl+alt+r",
+            "explorer.reveal_in_os",
+            Some("!editorTextFocus"),
+        ),
+        ("ctrl+k r", "explorer.reveal_in_os", None),
+        // Explorer cut/copy/paste share Ctrl+X/C/V with the editor text
+        // commands and are scoped by Explorer focus so editor copy still wins
+        // in the editor.
+        ("ctrl+x", "explorer.cut", Some("explorerFocus")),
+        ("ctrl+c", "explorer.copy", Some("explorerFocus")),
+        ("ctrl+v", "explorer.paste", Some("explorerFocus")),
     ] {
         if let Some(keys) = parse_sequence(key) {
             // Do not duplicate a command+keys pair already present.
@@ -1061,6 +1134,108 @@ pub fn parse_sequence(text: &str) -> Option<Vec<Chord>> {
     } else {
         Some(chords)
     }
+}
+
+const MAX_USER_KEYBINDINGS_BYTES: u64 = 4 * 1024 * 1024;
+
+fn ensure_user_keybindings_file(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{}: refusing symlinked keybindings file",
+            path.display()
+        )),
+        Ok(meta) if !meta.file_type().is_file() => Err(format!(
+            "{}: keybindings path is not a regular file",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn read_user_keybindings_array(path: &Path) -> Result<Vec<Value>, String> {
+    ensure_user_keybindings_file(path)?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if text.len() as u64 > MAX_USER_KEYBINDINGS_BYTES {
+        return Err(format!(
+            "{}: keybindings file exceeds {MAX_USER_KEYBINDINGS_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let value = parse_jsonc(&text)
+        .map_err(|e| format!("{}: malformed keybindings JSON: {e}", path.display()))?;
+    match value {
+        Value::Array(items) => Ok(items),
+        _ => Err(format!("{}: expected a JSON array", path.display())),
+    }
+}
+
+fn write_user_keybindings_array(path: &Path, items: &[Value]) -> Result<(), String> {
+    let pretty = serde_json::to_string_pretty(&Value::Array(items.to_vec()))
+        .map_err(|e| e.to_string())?;
+    crate::services::persist::write_atomic(path, &format!("{pretty}\n"))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Set (or replace) the user keybinding for one command in
+/// `keybindings.json`. Existing positive entries and `-command` removal
+/// markers for the command are replaced so the keyboard shortcuts editor
+/// writes a single authoritative user override per command.
+pub fn write_user_keybinding(
+    path: &Path,
+    key: &str,
+    command: &str,
+    when: Option<&str>,
+) -> Result<(), String> {
+    let key = key.trim();
+    let command = command.trim();
+    if parse_sequence(key).is_none() {
+        return Err(format!("keybindings: cannot parse key {key:?}"));
+    }
+    if command.is_empty() || command.starts_with('-') {
+        return Err("keybindings: invalid command id".to_string());
+    }
+    let mut items = read_user_keybindings_array(path)?;
+    let removal = format!("-{command}");
+    items.retain(|item| {
+        item.get("command")
+            .and_then(Value::as_str)
+            .is_none_or(|existing| existing != command && existing != removal)
+    });
+    let mut entry = Map::new();
+    entry.insert("key".to_string(), Value::String(key.to_string()));
+    entry.insert("command".to_string(), Value::String(command.to_string()));
+    if let Some(when) = when.map(str::trim).filter(|w| !w.is_empty()) {
+        entry.insert("when".to_string(), Value::String(when.to_string()));
+    }
+    items.push(Value::Object(entry));
+    write_user_keybindings_array(path, &items)
+}
+
+/// Remove every user keybinding override for one command (including
+/// `-command` removal markers), restoring the default binding set.
+pub fn remove_user_keybinding(path: &Path, command: &str) -> Result<(), String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Ok(());
+    }
+    let mut items = read_user_keybindings_array(path)?;
+    let removal = format!("-{command}");
+    let before = items.len();
+    items.retain(|item| {
+        item.get("command")
+            .and_then(Value::as_str)
+            .is_none_or(|existing| existing != command && existing != removal)
+    });
+    if items.len() == before {
+        return Ok(());
+    }
+    write_user_keybindings_array(path, &items)
 }
 
 /// One keybinding contributed by an extension manifest.
@@ -1258,6 +1433,25 @@ mod tests {
             editor_text_focus: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn f5_starts_debugging_when_idle_and_continues_while_debugging() {
+        let km = Keymap::with_defaults();
+        let chord = Chord::parse("f5").unwrap();
+        assert_eq!(
+            km.lookup(&[chord.clone()], &KeyContext::default()),
+            Lookup::Exact("run.start".into())
+        );
+        let debugging = KeyContext {
+            in_debug_mode: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            km.lookup(&[chord], &debugging),
+            Lookup::Exact("debug.continue".into())
+        );
+        assert_eq!(km.display_for("debug.continue"), Some("F5"));
     }
 
     #[test]
@@ -1510,6 +1704,42 @@ mod tests {
     }
 
     #[test]
+    fn explorer_cut_copy_paste_chords_are_explorer_focused() {
+        let km = Keymap::with_defaults();
+        let explorer = KeyContext {
+            explorer_focus: true,
+            ..Default::default()
+        };
+        let plain = KeyContext::default();
+        for (key, command) in [
+            ("ctrl+x", "explorer.cut"),
+            ("ctrl+c", "explorer.copy"),
+            ("ctrl+v", "explorer.paste"),
+        ] {
+            let chord = Chord::parse(key).unwrap();
+            assert_eq!(
+                km.lookup(std::slice::from_ref(&chord), &explorer),
+                Lookup::Exact(command.into()),
+                "{key} in explorer"
+            );
+            assert_eq!(
+                km.lookup(&[chord], &ctx_editor()),
+                Lookup::Exact(match command {
+                    "explorer.cut" => "edit.cut".into(),
+                    "explorer.copy" => "edit.copy".into(),
+                    _ => "edit.paste".into(),
+                })
+            );
+        }
+        // Without editor or Explorer focus, the editor-scoped text commands do
+        // not fire.
+        for key in ["ctrl+x", "ctrl+c", "ctrl+v"] {
+            let chord = Chord::parse(key).unwrap();
+            assert_eq!(km.lookup(&[chord], &plain), Lookup::None, "{key} plain");
+        }
+    }
+
+    #[test]
     fn when_evaluator_rejects_oversized_deep_and_long_expressions() {
         let ctx = KeyContext::default();
         // Deep NOT/parenthesis nests are bounded instead of overflowing.
@@ -1525,6 +1755,52 @@ mod tests {
         assert!(ctx.eval("file =~ /\\.rs$/"));
         assert!(ctx.eval("file =~ /\\.rs$/"));
         assert!(!ctx.eval(&format!("file =~ /{}x/", "a".repeat(MAX_WHEN_REGEX_BYTES))));
+    }
+
+    #[test]
+    fn key_context_exposes_workbench_state_keys() {
+        let mut ctx = KeyContext {
+            explorer_viewlet_visible: true,
+            side_bar_visible: true,
+            activity_bar_visible: true,
+            status_bar_visible: true,
+            has_multiple_selections: true,
+            editor_is_open: true,
+            resource_is_untitled: true,
+            resource_is_dirty: true,
+            terminal_process_supported: true,
+            terminal_is_open: true,
+            replace_active: true,
+            replace_input_focus: true,
+            quick_input_visible: true,
+            quick_pick_visible: true,
+            confirm_dialog_visible: true,
+            suggest_widget_visible: true,
+            parameter_hints_visible: true,
+            rename_input_visible: true,
+            in_debug_mode: true,
+            debug_paused: true,
+            debug_console_focus: true,
+            search_input_focus: true,
+            active_editor_group_empty: true,
+            ..Default::default()
+        };
+        ctx.extra
+            .insert("replaceInputFocus".into(), serde_json::json!(true));
+        assert!(ctx.eval("explorerViewletVisible && sideBarVisible"));
+        assert!(ctx.eval("activityBarVisible && statusBarVisible"));
+        assert!(ctx.eval("editorHasMultipleSelections && editorIsOpen"));
+        assert!(ctx.eval("resourceIsUntitled && resourceIsDirty"));
+        assert!(ctx.eval("terminalProcessSupported && terminalIsOpen"));
+        assert!(ctx.eval("replaceActive && replaceInputFocus"));
+        assert!(ctx.eval("inQuickOpen && quickPickVisible && confirmDialogVisible"));
+        assert!(ctx.eval("suggestWidgetVisible && parameterHintsVisible"));
+        assert!(ctx.eval("renameInputVisible && activeEditorGroupEmpty"));
+        assert!(ctx.eval("inDebugMode && debugPaused && inDebugRepl"));
+        assert!(ctx.eval("searchInputFocus"));
+        assert!(!KeyContext::default().eval("explorerViewletVisible"));
+        assert!(!KeyContext::default().eval("inDebugMode"));
+        assert!(!KeyContext::default().eval("resourceIsDirty"));
     }
 
     #[test]
@@ -1662,6 +1938,30 @@ mod tests {
         assert_eq!(
             km.lookup(&relative_editor, &editor),
             Lookup::Exact("explorer.copy_relative_path".into())
+        );
+    }
+
+    #[test]
+    fn reveal_in_os_chords_are_focus_scoped() {
+        let km = Keymap::with_defaults();
+        let non_editor = KeyContext::default();
+        let editor = ctx_editor();
+
+        let plain = Chord::parse("ctrl+alt+r").unwrap();
+        assert_eq!(
+            km.lookup(std::slice::from_ref(&plain), &non_editor),
+            Lookup::Exact("explorer.reveal_in_os".into())
+        );
+        assert_eq!(km.lookup(&[plain], &editor), Lookup::None);
+
+        let active = parse_sequence("ctrl+k r").unwrap();
+        assert_eq!(
+            km.lookup(&active, &editor),
+            Lookup::Exact("explorer.reveal_in_os".into())
+        );
+        assert_eq!(
+            km.lookup(&active, &non_editor),
+            Lookup::Exact("explorer.reveal_in_os".into())
         );
     }
 
@@ -1964,6 +2264,53 @@ mod tests {
             km.lookup(&[chord], &ctx_editor()),
             Lookup::Exact("edit.redo".into())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_user_keybinding_replaces_command_and_removal_marker() {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-keys-write-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("User").join("keybindings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"[
+  { "key": "ctrl+alt+s", "command": "file.save", "when": "editorTextFocus" },
+  { "key": "ctrl+shift+p", "command": "file.save" },
+  { "key": "ctrl+shift+p", "command": "-file.save" },
+  { "key": "ctrl+shift+p", "command": "file.save_all" }
+]"#,
+        )
+        .unwrap();
+
+        write_user_keybinding(&path, "ctrl+k ctrl+s", "file.save", None).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let items = value.as_array().unwrap();
+        assert_eq!(items.len(), 2, "{text}");
+        assert_eq!(items[0]["command"], "file.save_all");
+        assert_eq!(items[1]["key"], "ctrl+k ctrl+s");
+        assert_eq!(items[1]["command"], "file.save");
+        assert!(items[1].get("when").is_none());
+
+        // Removing the override leaves unrelated entries untouched.
+        remove_user_keybinding(&path, "file.save").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value.as_array().unwrap().len(), 1);
+        assert_eq!(value[0]["command"], "file.save_all");
+
+        // Invalid key and malformed files are rejected without rewriting.
+        assert!(write_user_keybinding(&path, "ctrl+space+", "file.save", None).is_err());
+        std::fs::write(&path, "not json").unwrap();
+        assert!(write_user_keybinding(&path, "ctrl+k ctrl+s", "file.save", None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

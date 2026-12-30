@@ -76,6 +76,8 @@ impl Workbench {
     pub fn open_settings_view(&mut self, cx: &mut Context<Self>) {
         self.collapse_split_for_global_view();
         self.settings_open = true;
+        self.keybindings_open = false;
+        self.keybinding_recording = None;
         self.active_webview = None;
         self.focus = FocusArea::Settings;
         cx.notify();
@@ -152,6 +154,74 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(super) fn reset_setting_in_scope(
+        &mut self,
+        scope: SettingsScope,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let result = match scope {
+            SettingsScope::User => {
+                crate::model::settings::delete_user_setting(&self.config_dir, key)
+            }
+            SettingsScope::Workspace => match self.workspace.root.as_deref() {
+                Some(root) => crate::model::settings::delete_workspace_setting(root, key),
+                None => Err("Open a folder to edit workspace settings".to_string()),
+            },
+        };
+        match result {
+            Ok(()) => {
+                self.reload_config();
+                self.status_message = Some(format!("Reset setting: {key}"));
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Setting reset failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn setting_control(
+        &self,
+        scope: SettingsScope,
+        key: &'static str,
+        modified: bool,
+        control: Div,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut out = div().class("setting-control").child(control);
+        if modified {
+            out = out.child(
+                div()
+                    .id(format!("settings-reset-{key}"))
+                    .class("setting-reset")
+                    .title("Reset setting")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.reset_setting_in_scope(scope, key, cx);
+                    }))
+                    .child(icons::icon(icons::DISCARD)),
+            );
+        }
+        out
+    }
+
+    fn setting_row_class(modified: bool) -> &'static str {
+        if modified {
+            "setting-row modified"
+        } else {
+            "setting-row"
+        }
+    }
+
+    fn setting_title(label: &str, modified: bool) -> Div {
+        let mut title = div().class("setting-title").child(label.to_string());
+        if modified {
+            title = title.child(span().class("setting-modified-dot"));
+        }
+        title
+    }
+
     /// Full VS Code-like Settings page rendered in the editor area.
     pub(crate) fn render_settings_view(&mut self, cx: &mut Context<Self>) -> Div {
         let scope = self.settings_scope;
@@ -205,6 +275,10 @@ impl Workbench {
                 None => workspace_settings_path(std::path::Path::new("")),
             },
         };
+        // Read the selected scope once per frame; rows only need presence
+        // checks for modified indicators and reset affordances.
+        let scope_values = crate::model::settings::settings_file_values(&scope_path);
+        let is_modified = |key: &str| crate::model::settings::value_has_setting(&scope_values, key);
 
         let mut page = div().id("settings-page").class("settings-page");
         page = page.child(
@@ -262,66 +336,64 @@ impl Workbench {
         // ---- Appearance ---------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
         if setting_matches(&query, "Color Theme", "Sets the color theme of the workbench.", "workbench.colorTheme") {
-            rows.push(
+            let modified = is_modified("workbench.colorTheme");
+            let row = div()
+                .id("settings-row-color-theme")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_palette(PaletteMode::ColorTheme);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Color Theme", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Specifies the color theme used in the workbench."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                "workbench.colorTheme",
+                modified,
                 div()
-                    .id("settings-row-color-theme")
-                    .class("setting-row")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_palette(PaletteMode::ColorTheme);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .class("setting-info")
-                            .child(div().class("setting-title").child("Color Theme"))
-                            .child(
-                                div()
-                                    .class("setting-desc")
-                                    .child("Specifies the color theme used in the workbench."),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .class("setting-control")
-                            .child(
-                                div()
-                                    .class("setting-select")
-                                    .child(span().class("setting-select-label").child(self.active_color_theme.label.clone()))
-                                    .child(icons::icon(icons::CHEVRON_DOWN)),
-                            ),
-                    ),
-            );
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(self.active_color_theme.label.clone()))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
         }
         if setting_matches(&query, "File Icon Theme", "Specifies the file icon theme used in the workbench.", "workbench.iconTheme") {
-            rows.push(
+            let modified = is_modified("workbench.iconTheme");
+            let row = div()
+                .id("settings-row-icon-theme")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_palette(PaletteMode::IconTheme);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("File Icon Theme", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Specifies the file icon theme used in the workbench."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                "workbench.iconTheme",
+                modified,
                 div()
-                    .id("settings-row-icon-theme")
-                    .class("setting-row")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_palette(PaletteMode::IconTheme);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .class("setting-info")
-                            .child(div().class("setting-title").child("File Icon Theme"))
-                            .child(
-                                div()
-                                    .class("setting-desc")
-                                    .child("Specifies the file icon theme used in the workbench."),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .class("setting-control")
-                            .child(
-                                div()
-                                    .class("setting-select")
-                                    .child(span().class("setting-select-label").child(self.active_icon_theme.label.clone()))
-                                    .child(icons::icon(icons::CHEVRON_DOWN)),
-                            ),
-                    ),
-            );
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(self.active_icon_theme.label.clone()))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
         }
         if setting_matches(
             &query,
@@ -335,6 +407,7 @@ impl Workbench {
                 "Menu Bar Visibility",
                 "Controls the visibility of the menu bar.",
                 "window.menuBarVisibility",
+                is_modified("window.menuBarVisibility"),
                 s.menu_bar_visible(),
                 false,
                 cx,
@@ -352,6 +425,7 @@ impl Workbench {
                 "Activity Bar Visibility",
                 "Controls whether the activity bar is visible.",
                 "workbench.activityBar.visible",
+                is_modified("workbench.activityBar.visible"),
                 s.activity_bar_visible,
                 false,
                 cx,
@@ -369,6 +443,7 @@ impl Workbench {
                 "Status Bar Visibility",
                 "Controls whether the status bar is visible.",
                 "workbench.statusBar.visible",
+                is_modified("workbench.statusBar.visible"),
                 s.status_bar_visible,
                 false,
                 cx,
@@ -427,6 +502,7 @@ impl Workbench {
                     label,
                     desc,
                     key,
+                    is_modified(key),
                     value,
                     string_value,
                     cx,
@@ -446,74 +522,72 @@ impl Workbench {
         // ---- Files --------------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
         if setting_matches(&query, "Auto Save", "Controls auto save of editors that have unsaved changes.", "files.autoSave") {
-            rows.push(
+            let modified = is_modified("files.autoSave");
+            let row = div()
+                .id("settings-row-auto-save")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = match this.settings.auto_save.as_str() {
+                        "off" => "afterDelay",
+                        "afterDelay" => "onFocusChange",
+                        _ => "off",
+                    };
+                    this.write_setting_in_scope(scope, "files.autoSave", json!(next), cx);
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Auto Save", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls auto save of editors that have unsaved changes."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                "files.autoSave",
+                modified,
                 div()
-                    .id("settings-row-auto-save")
-                    .class("setting-row")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let next = match this.settings.auto_save.as_str() {
-                            "off" => "afterDelay",
-                            "afterDelay" => "onFocusChange",
-                            _ => "off",
-                        };
-                        this.write_setting_in_scope(scope, "files.autoSave", json!(next), cx);
-                    }))
-                    .child(
-                        div()
-                            .class("setting-info")
-                            .child(div().class("setting-title").child("Auto Save"))
-                            .child(
-                                div()
-                                    .class("setting-desc")
-                                    .child("Controls auto save of editors that have unsaved changes."),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .class("setting-control")
-                            .child(
-                                div()
-                                    .class("setting-select")
-                                    .child(span().class("setting-select-label").child(s.auto_save.clone()))
-                                    .child(icons::icon(icons::CHEVRON_DOWN)),
-                            ),
-                    ),
-            );
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(s.auto_save.clone()))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
         }
         if setting_matches(&query, "Auto Save Delay", "Controls the delay in milliseconds after which an editor with unsaved changes is saved.", "files.autoSaveDelay") {
             let value = s.auto_save_delay_ms;
-            rows.push(
+            let modified = is_modified("files.autoSaveDelay");
+            let row = div()
+                .id("settings-row-auto-save-delay")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    const STEPS: [u64; 5] = [250, 500, 1000, 2000, 5000];
+                    let current = this.settings.auto_save_delay_ms;
+                    let idx = STEPS.iter().position(|v| *v == current).unwrap_or(2);
+                    let next = STEPS[(idx + 1) % STEPS.len()];
+                    this.write_setting_in_scope(scope, "files.autoSaveDelay", json!(next), cx);
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Auto Save Delay", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls the delay in milliseconds after which an editor with unsaved changes is saved."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                "files.autoSaveDelay",
+                modified,
                 div()
-                    .id("settings-row-auto-save-delay")
-                    .class("setting-row")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        const STEPS: [u64; 5] = [250, 500, 1000, 2000, 5000];
-                        let current = this.settings.auto_save_delay_ms;
-                        let idx = STEPS.iter().position(|v| *v == current).unwrap_or(2);
-                        let next = STEPS[(idx + 1) % STEPS.len()];
-                        this.write_setting_in_scope(scope, "files.autoSaveDelay", json!(next), cx);
-                    }))
-                    .child(
-                        div()
-                            .class("setting-info")
-                            .child(div().class("setting-title").child("Auto Save Delay"))
-                            .child(
-                                div()
-                                    .class("setting-desc")
-                                    .child("Controls the delay in milliseconds after which an editor with unsaved changes is saved."),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .class("setting-control")
-                            .child(
-                                div()
-                                    .class("setting-select")
-                                    .child(span().class("setting-select-label").child(format!("{value} ms")))
-                                    .child(icons::icon(icons::CHEVRON_DOWN)),
-                            ),
-                    ),
-            );
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(format!("{value} ms")))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
         }
         if setting_matches(&query, "Format On Save", "Formats a file on save using the active language server.", "editor.formatOnSave") {
             rows.push(self.bool_setting_row(
@@ -522,6 +596,7 @@ impl Workbench {
                 "Format On Save",
                 "Formats a file on save using the active language server.",
                 "editor.formatOnSave",
+                is_modified("editor.formatOnSave"),
                 s.format_on_save,
                 false,
                 cx,
@@ -534,6 +609,7 @@ impl Workbench {
                 "Trim Trailing Whitespace",
                 "Trims trailing whitespace when saving a file.",
                 "files.trimTrailingWhitespace",
+                is_modified("files.trimTrailingWhitespace"),
                 s.trim_trailing_whitespace,
                 false,
                 cx,
@@ -546,6 +622,7 @@ impl Workbench {
                 "Trim Trailing Whitespace In Regex And Strings",
                 "Removes trailing whitespace from multiline strings and regexes on save or when running Trim Trailing Whitespace.",
                 "files.trimTrailingWhitespaceInRegexAndStrings",
+                is_modified("files.trimTrailingWhitespaceInRegexAndStrings"),
                 s.trim_trailing_whitespace_in_regex_and_strings,
                 false,
                 cx,
@@ -558,6 +635,7 @@ impl Workbench {
                 "Trim Final Newlines",
                 "Trims all new lines after the final content in a file when saving.",
                 "files.trimFinalNewlines",
+                is_modified("files.trimFinalNewlines"),
                 s.trim_final_newlines,
                 false,
                 cx,
@@ -570,6 +648,7 @@ impl Workbench {
                 "Insert Final Newline",
                 "Ensures a file ends in a newline when saving.",
                 "files.insertFinalNewline",
+                is_modified("files.insertFinalNewline"),
                 s.insert_final_newline,
                 false,
                 cx,
@@ -589,42 +668,47 @@ impl Workbench {
         let mut rows: Vec<Div> = Vec::new();
         if setting_matches(&query, "Terminal Shell", "The shell used by the integrated terminal.", "bucode.terminalShell") {
             let shell = s.terminal_shell.as_deref().unwrap_or("$SHELL").to_string();
-            rows.push(
-                div()
-                    .id("settings-row-terminal-shell")
-                    .class("setting-row")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let value = this
-                            .settings
-                            .terminal_shell
-                            .clone()
-                            .unwrap_or_else(|| "$SHELL".to_string());
-                        this.overlay = Overlay::Input(super::InputState {
-                            title: "Terminal Shell".to_string(),
-                            value,
-                            placeholder: "Type a shell command and press Enter".to_string(),
-                            purpose: InputPurpose::TerminalShell,
-                            password: false,
-                        });
-                        this.focus = FocusArea::Input;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .class("setting-info")
-                            .child(div().class("setting-title").child("Terminal Shell"))
-                            .child(
-                                div()
-                                    .class("setting-desc")
-                                    .child("The shell used by the integrated terminal."),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .class("setting-control")
-                            .child(div().class("setting-input").child(shell)),
-                    ),
-            );
+            let modified = is_modified("bucode.terminalShell");
+            let row = div()
+                .id("settings-row-terminal-shell")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let value = this
+                        .settings
+                        .terminal_shell
+                        .clone()
+                        .unwrap_or_else(|| "$SHELL".to_string());
+                    let cursor = value.chars().count();
+                    this.overlay = Overlay::Input(super::InputState {
+                        title: "Terminal Shell".to_string(),
+                        value,
+                        cursor,
+                        anchor: None,
+                        placeholder: "Type a shell command and press Enter".to_string(),
+                        purpose: InputPurpose::TerminalShell,
+                        password: false,
+                        validation_message: None,
+                    });
+                    this.focus = FocusArea::Input;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Terminal Shell", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("The shell used by the integrated terminal."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                "bucode.terminalShell",
+                modified,
+                div().class("setting-input").child(shell),
+                cx,
+            )));
         }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(
@@ -697,13 +781,14 @@ impl Workbench {
         label: &'static str,
         desc: &'static str,
         key: &'static str,
+        modified: bool,
         value: bool,
         string_value: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        div()
+        let row = div()
             .id(id)
-            .class("setting-row")
+            .class(Self::setting_row_class(modified))
             .on_click(cx.listener(move |this, _, _, cx| {
                 // Read the live setting instead of the value captured at the
                 // previous render so rapid clicks always toggle consistently.
@@ -736,20 +821,22 @@ impl Workbench {
             .child(
                 div()
                     .class("setting-info")
-                    .child(div().class("setting-title").child(label))
+                    .child(Self::setting_title(label, modified))
                     .child(div().class("setting-desc").child(desc)),
-            )
-            .child(
-                div().class("setting-control").child(
-                    div()
-                        .class(if value {
-                            "setting-switch on"
-                        } else {
-                            "setting-switch"
-                        })
-                        .child(div().class("setting-switch-knob")),
-                ),
-            )
+            );
+        row.child(self.setting_control(
+            scope,
+            key,
+            modified,
+            div()
+                .class(if value {
+                    "setting-switch on"
+                } else {
+                    "setting-switch"
+                })
+                .child(div().class("setting-switch-knob")),
+            cx,
+        ))
     }
 }
 

@@ -2028,11 +2028,18 @@ impl Workbench {
             | Tag::Rename { path, .. }
             | Tag::References { path, .. }
             | Tag::CodeAction { path, .. }
+            | Tag::CodeActionResolve { path, .. }
             | Tag::DocumentHighlight { path, .. }
             | Tag::DocumentLink { path, .. }
             | Tag::OnTypeFormatting { path, .. }
             | Tag::SelectionRange { path, .. }
             | Tag::DocumentColor { path, .. }
+            | Tag::FoldingRange { path, .. }
+            | Tag::SemanticTokens { path, .. }
+            | Tag::InlayHints { path, .. }
+            | Tag::InlayHintResolve { path, .. }
+            | Tag::CodeLenses { path, .. }
+            | Tag::CodeLensResolve { path, .. }
             | Tag::ColorPresentation { path, .. } => path,
             Tag::WorkspaceSymbol { .. } | Tag::ExecuteCommand { .. } => return None,
         })
@@ -2113,6 +2120,12 @@ impl Workbench {
                 return;
             }
         }
+        if self.notification_is_suppressed(super::EXTENSION_NOTIFICATION_SOURCE, level, text) {
+            if let Some(request_id) = request_id {
+                self.respond_ext_ui(request_id, Value::Null);
+            }
+            return;
+        }
         let duplicate = self.notifications.iter().any(|note| {
             note.level == level && note.text == text && note.actions == actions
         });
@@ -2123,8 +2136,18 @@ impl Workbench {
             return;
         }
         self.notification_counter = self.notification_counter.wrapping_add(1);
+        let id = self.notification_counter;
+        self.record_notification(
+            id,
+            request_id,
+            level,
+            text,
+            "",
+            super::EXTENSION_NOTIFICATION_SOURCE,
+            actions.clone(),
+        );
         self.notifications.push(ExtToastNotification {
-            id: self.notification_counter,
+            id,
             request_id,
             level: level.to_string(),
             text: text.to_string(),
@@ -2151,6 +2174,14 @@ impl Workbench {
             self.respond_ext_ui(notification.request_id, Value::Null);
             return;
         }
+        if self.notification_is_suppressed(
+            super::EXTENSION_NOTIFICATION_SOURCE,
+            &notification.level,
+            &notification.message,
+        ) {
+            self.respond_ext_ui(notification.request_id, Value::Null);
+            return;
+        }
         let duplicate = self.ext_notifications.iter().any(|note| {
             note.level == notification.level
                 && note.message == notification.message
@@ -2161,6 +2192,28 @@ impl Workbench {
             self.respond_ext_ui(notification.request_id, Value::Null);
             return;
         }
+        self.notification_counter = self.notification_counter.wrapping_add(1);
+        let id = self.notification_counter;
+        let actions: Vec<String> = notification
+            .items
+            .iter()
+            .map(|item| {
+                if item.label.is_empty() {
+                    "OK".to_string()
+                } else {
+                    item.label.clone()
+                }
+            })
+            .collect();
+        self.record_notification(
+            id,
+            Some(notification.request_id),
+            &notification.level,
+            &notification.message,
+            &notification.detail,
+            super::EXTENSION_NOTIFICATION_SOURCE,
+            actions,
+        );
         self.ext_notifications.push(notification);
         while self.ext_notifications.len() > EXT_NOTIFICATION_LIMIT {
             let dropped = self.ext_notifications.remove(0);
@@ -2232,12 +2285,16 @@ impl Workbench {
         } else {
             place_holder
         };
+        let cursor = value.chars().count();
         self.overlay = Overlay::Input(InputState {
             title,
             value,
+            cursor,
+            anchor: None,
             placeholder,
             purpose: InputPurpose::ExtensionInput,
             password,
+            validation_message: None,
         });
         self.focus = FocusArea::Input;
         cx.notify();
@@ -2390,9 +2447,18 @@ impl Workbench {
         self.apply_theme_state();
     }
 
+    fn extensions_root(&self) -> PathBuf {
+        self.extensions_dir
+            .clone()
+            .unwrap_or_else(|| self.config_dir.join("extensions"))
+    }
+
     /// Start the Bun extension host once per workspace when an extensions
     /// directory with at least one extension folder exists.
     pub(super) fn ensure_exthost(&mut self, cx: &mut Context<Self>) {
+        if self.disable_extensions {
+            return;
+        }
         let Some(root) = self.workspace.root.as_deref() else {
             return;
         };
@@ -2449,18 +2515,23 @@ impl Workbench {
             }
         }
 
-        let mut candidates = vec![self.config_dir.join("extensions")];
-        if crate::model::settings::trust_workspace_local_extensions(&self.config_dir) {
-            candidates.push(root.join(".bucode").join("extensions"));
-            candidates.push(root.join(".vscode").join("extensions"));
-        }
-        if self.config_dir == crate::model::settings::config_dir() {
-            for dir in crate::services::exthost::vscode_extensions_dirs() {
-                if !candidates.contains(&dir) {
-                    candidates.push(dir);
+        let candidates = if let Some(dir) = self.extensions_dir.clone() {
+            vec![dir]
+        } else {
+            let mut candidates = vec![self.config_dir.join("extensions")];
+            if crate::model::settings::trust_workspace_local_extensions(&self.config_dir) {
+                candidates.push(root.join(".bucode").join("extensions"));
+                candidates.push(root.join(".vscode").join("extensions"));
+            }
+            if self.config_dir == crate::model::settings::config_dir() {
+                for dir in crate::services::exthost::vscode_extensions_dirs() {
+                    if !candidates.contains(&dir) {
+                        candidates.push(dir);
+                    }
                 }
             }
-        }
+            candidates
+        };
         let has_extension = candidates.iter().any(|dir| {
             dir.is_dir()
                 && std::fs::read_dir(dir)
@@ -2480,11 +2551,18 @@ impl Workbench {
             crate::model::settings::Theme::Light => "light",
             crate::model::settings::Theme::HighContrast => "high-contrast",
         };
+        let mut disabled = self.extension_state.effective_disabled_ids();
+        for id in &self.disabled_extensions_cli {
+            let id = id.trim().to_ascii_lowercase();
+            if !id.is_empty() && !disabled.contains(&id) {
+                disabled.push(id);
+            }
+        }
         let options = ExtensionHostOptions::default()
             .with_extensions_dirs(candidates)
             .with_workspace_root(root.clone())
             .with_settings(settings)
-            .with_disabled_extensions(self.extension_state.effective_disabled_ids())
+            .with_disabled_extensions(disabled)
             .with_storage_dir(self.config_dir.join("User"))
             .with_theme_kind(theme_kind)
             .with_workbench(true);
@@ -3169,6 +3247,8 @@ impl Workbench {
                             placeholder
                         },
                         query: String::new(),
+                        cursor: 0,
+                        anchor: None,
                         filtered: (0..items.len()).collect(),
                         selected: 0,
                         can_pick_many: if is_message { false } else { can_pick_many },
@@ -3191,6 +3271,7 @@ impl Workbench {
                         .get("canSelectMany")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let cursor = value.chars().count();
                     let state = ExtInputState {
                         request_id,
                         kind,
@@ -3203,6 +3284,8 @@ impl Workbench {
                         prompt,
                         placeholder,
                         value,
+                        cursor,
+                        anchor: None,
                         password,
                         validation_message: validation_message.filter(|m| !m.is_empty()),
                         can_select_many,
@@ -3219,9 +3302,10 @@ impl Workbench {
             ExtHostEvent::ProgressStart {
                 request_id,
                 title,
-                location: _,
+                location,
                 cancellable,
             } => {
+                let show_status = location != "notification";
                 self.ext_progress.insert(
                     request_id,
                     ExtProgressState {
@@ -3229,13 +3313,16 @@ impl Workbench {
                         message: String::new(),
                         value: None,
                         cancellable,
+                        location,
                     },
                 );
-                self.status_message = Some(if title.is_empty() {
-                    "Working…".to_string()
-                } else {
-                    title
-                });
+                if show_status {
+                    self.status_message = Some(if title.is_empty() {
+                        "Working…".to_string()
+                    } else {
+                        title
+                    });
+                }
             }
             ExtHostEvent::ProgressUpdate {
                 request_id,
@@ -3243,7 +3330,9 @@ impl Workbench {
                 value,
             } => {
                 let mut label = None;
+                let mut show_status = true;
                 if let Some(progress) = self.ext_progress.get_mut(&request_id) {
+                    show_status = progress.location != "notification";
                     if !message.is_empty() {
                         progress.message = message;
                     }
@@ -3264,8 +3353,10 @@ impl Workbench {
                         label = Some(parts.join(" — "));
                     }
                 }
-                if let Some(label) = label {
-                    self.status_message = Some(label);
+                if show_status {
+                    if let Some(label) = label {
+                        self.status_message = Some(label);
+                    }
                 }
             }
             ExtHostEvent::ProgressEnd { request_id } => {
@@ -3518,7 +3609,7 @@ impl Workbench {
                 }
             }
             ExtHostEvent::Output { channel, text } => {
-                self.push_output(format!("[{channel}] {}", text.trim_end()));
+                self.write_output_channel(&channel, &text);
             }
             ExtHostEvent::Diagnostics { path, diagnostics } => {
                 let key = Self::diag_key(&path);
@@ -3991,9 +4082,10 @@ impl Workbench {
                 }
             }
             ExtHostEvent::OutputShow {
-                channel: _,
+                channel,
                 preserve_focus,
             } => {
+                self.select_output_channel(&channel);
                 self.panel_visible = true;
                 self.panel_tab = PanelTab::Output;
                 if !preserve_focus
@@ -6382,7 +6474,7 @@ impl Workbench {
         self.ext_pending_installs.insert(key.clone());
         self.ext_install_counter += 1;
         let counter = self.ext_install_counter;
-        let extensions_dir = self.config_dir.join("extensions");
+        let extensions_dir = self.extensions_root();
         let tmp = std::env::temp_dir().join(format!(
             "bucode-vsix-download-{}-{}.vsix",
             std::process::id(),
@@ -6445,7 +6537,7 @@ impl Workbench {
     }
 
     pub(crate) fn install_vsix_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let extensions_dir = self.config_dir.join("extensions");
+        let extensions_dir = self.extensions_root();
         match vsix::install_vsix(path, &extensions_dir) {
             Ok(installed) => {
                 let msg = format!(
@@ -6473,7 +6565,7 @@ impl Workbench {
     }
 
     fn uninstall_extension(&mut self, id: &str, dir: &Path, cx: &mut Context<Self>) {
-        let config_root = self.config_dir.join("extensions");
+        let config_root = self.extensions_root();
         let ws_root = self
             .workspace
             .root
@@ -7132,7 +7224,7 @@ impl Workbench {
                 "No extension host is running for this folder.",
                 Some(format!(
                     "Install a VSIX or add VS Code-style extensions under {} or <folder>/.bucode/extensions.",
-                    self.config_dir.join("extensions").display()
+                    self.extensions_root().display()
                 )),
             ));
         } else if host_loading && query.trim().is_empty() {
@@ -7156,7 +7248,7 @@ impl Workbench {
                 "Extensions you install will appear here.",
                 Some(format!(
                     "Use Install from VSIX… above or add extensions under {}.",
-                    self.config_dir.join("extensions").display()
+                    self.extensions_root().display()
                 )),
             ));
         }
@@ -7212,7 +7304,7 @@ impl Workbench {
                         .child("No installed extensions match your search."),
                 );
             }
-            let config_root = self.config_dir.join("extensions");
+            let config_root = self.extensions_root();
             let ws_root = self
                 .workspace
                 .root
@@ -8861,6 +8953,7 @@ impl Workbench {
                     ("view.close_editor_group", "1_layout@30"),
                     ("file.reopen_closed_editor", "2_reopen@10"),
                     ("file.revert", "2_reopen@20"),
+                    ("explorer.reveal_in_os", "2_files@10"),
                     ("explorer.copy_path", "1_cutcopypaste@10"),
                     ("explorer.copy_relative_path", "1_cutcopypaste@20"),
                 ],
@@ -8868,11 +8961,16 @@ impl Workbench {
             ContextMenuTarget::Explorer { .. } => (
                 "explorer/context",
                 &[
+                    ("explorer.open_to_side", "0_open@10"),
+                    ("explorer.reveal_in_os", "0_open@20"),
                     ("explorer.new_file", "1_modification@10"),
                     ("explorer.new_folder", "1_modification@20"),
                     ("explorer.rename", "2_rename@10"),
                     ("explorer.delete", "3_delete@10"),
                     ("explorer.reveal_active_file", "4_reveal@10"),
+                    ("explorer.cut", "5_cutcopypaste@8"),
+                    ("explorer.copy", "5_cutcopypaste@10"),
+                    ("explorer.paste", "5_cutcopypaste@20"),
                     ("explorer.refresh", "5_refresh@10"),
                     ("explorer.collapse_folders", "5_refresh@20"),
                     ("explorer.copy_path", "6_copypath@10"),
@@ -8885,6 +8983,21 @@ impl Workbench {
 
         let mut nodes: Vec<ContextMenuNode> = Vec::new();
         for (order, (command, group)) in builtin_defs.iter().enumerate() {
+            // Explorer cut/copy/paste mirror VS Code's context-key guards:
+            // the root cannot be cut/copied/renamed/deleted, and Paste only
+            // appears on folders once a resource is on the Explorer clipboard.
+            let suppressed = match *command {
+                "explorer.cut" | "explorer.copy" | "explorer.rename" | "explorer.delete" => {
+                    ctx.eval("explorerResourceIsRoot")
+                }
+                "explorer.paste" => {
+                    !ctx.eval("fileCopied") || !ctx.eval("explorerResourceIsFolder")
+                }
+                _ => false,
+            };
+            if suppressed {
+                continue;
+            }
             if let Some(cmd) = crate::model::commands::find(command) {
                 nodes.push(ContextMenuNode {
                     command: cmd.id.to_string(),

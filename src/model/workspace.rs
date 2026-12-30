@@ -3,13 +3,15 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use fancy_regex::Regex;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 
-use super::document::{is_word_boundary, is_word_boundary_bytes};
+use super::document::{is_word_boundary, is_word_boundary_bytes, preserve_case_replace};
 
 pub const IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -371,6 +373,471 @@ impl Workspace {
             std::fs::remove_file(&target)
         }
     }
+
+    /// Resolve a not-yet-existing destination entry inside the workspace.
+    fn resolve_destination(&self, destination: &Path) -> std::io::Result<PathBuf> {
+        let root = self.workspace_root()?;
+        let name = destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid file or folder name",
+                )
+            })?;
+        validate_entry_name(name)?;
+        let parent = destination.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid workspace path",
+            )
+        })?;
+        let parent = self.resolve_parent(parent)?;
+        let resolved = parent.join(name);
+        if resolved == root {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot modify the workspace root",
+            ));
+        }
+        Ok(resolved)
+    }
+
+    /// Compute a paste destination for `source` inside `target_dir`. With
+    /// `IncrementalNaming::Simple`/`Smart` an existing sibling is skipped using
+    /// VS Code's incremental naming; `Disabled` refuses to overwrite silently.
+    pub fn paste_destination(
+        &self,
+        source: &Path,
+        target_dir: &Path,
+        mode: IncrementalNaming,
+    ) -> std::io::Result<PathBuf> {
+        let source = self.resolve_existing(source)?;
+        let is_dir = std::fs::symlink_metadata(&source)?.file_type().is_dir();
+        let target = self.resolve_parent(target_dir)?;
+        if is_dir && target.starts_with(&source) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot paste a folder into itself",
+            ));
+        }
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid file or folder name",
+                )
+            })?
+            .to_string();
+        let mut candidate_name = name.clone();
+        let mut candidate = target.join(&candidate_name);
+        if mode == IncrementalNaming::Disabled {
+            if std::fs::symlink_metadata(&candidate).is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("an entry named {candidate_name:?} already exists"),
+                ));
+            }
+        } else {
+            while std::fs::symlink_metadata(&candidate).is_ok() {
+                candidate_name = increment_file_name(&candidate_name, is_dir, mode);
+                candidate = target.join(&candidate_name);
+            }
+        }
+        Ok(candidate)
+    }
+
+    /// Copy a file, symlink, or directory tree to a new path inside the
+    /// workspace without overwriting an existing entry.
+    pub fn copy_entry(&self, source: &Path, destination: &Path) -> std::io::Result<PathBuf> {
+        self.copy_entry_with_overwrite(source, destination, false)
+    }
+
+    /// Copy a file, symlink, or directory tree to a path inside the workspace,
+    /// optionally replacing an existing destination (VS Code's Duplicate
+    /// overwrite confirmation).
+    pub fn copy_entry_with_overwrite(
+        &self,
+        source: &Path,
+        destination: &Path,
+        overwrite: bool,
+    ) -> std::io::Result<PathBuf> {
+        let source = self.resolve_existing(source)?;
+        let destination = self.resolve_destination(destination)?;
+        copy_path_with_overwrite(&source, &destination, overwrite)
+    }
+
+    /// Move a file, symlink, or directory tree to a new path inside the
+    /// workspace without overwriting an existing entry. Falls back to a copy
+    /// plus remove when source and destination are on different filesystems.
+    pub fn move_entry(&self, source: &Path, destination: &Path) -> std::io::Result<PathBuf> {
+        let source = self.resolve_existing(source)?;
+        let destination = self.resolve_destination(destination)?;
+        move_path(&source, &destination)
+    }
+}
+
+/// Copy a resolved file, symlink, or directory tree to a destination path,
+/// optionally replacing an existing entry. Shared by workspace-scoped copy and
+/// external active-file Duplicate.
+pub fn copy_path_with_overwrite(
+    source: &Path,
+    destination: &Path,
+    overwrite: bool,
+) -> std::io::Result<PathBuf> {
+    if source == destination {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "source and destination are the same entry",
+        ));
+    }
+    let source_meta = std::fs::symlink_metadata(source)?;
+    if source_meta.file_type().is_dir() && destination.starts_with(source) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot copy a folder into itself",
+        ));
+    }
+    if let Ok(existing) = std::fs::symlink_metadata(destination) {
+        if !overwrite {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "an entry named {:?} already exists",
+                    destination
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("")
+                ),
+            ));
+        }
+        if existing.file_type().is_dir() {
+            std::fs::remove_dir_all(destination)?;
+        } else {
+            std::fs::remove_file(destination)?;
+        }
+    }
+    if let Err(err) = copy_entry_inner(source, destination) {
+        if let Ok(meta) = std::fs::symlink_metadata(destination) {
+            if meta.file_type().is_dir() {
+                let _ = std::fs::remove_dir_all(destination);
+            } else {
+                let _ = std::fs::remove_file(destination);
+            }
+        }
+        return Err(err);
+    }
+    Ok(destination.to_path_buf())
+}
+
+/// Move a resolved file, symlink, or directory tree to a destination path
+/// without overwriting an existing entry. Falls back to a copy plus remove
+/// when source and destination are on different filesystems.
+pub fn move_path(source: &Path, destination: &Path) -> std::io::Result<PathBuf> {
+    if source == destination {
+        return Ok(destination.to_path_buf());
+    }
+    let source_meta = std::fs::symlink_metadata(source)?;
+    if source_meta.file_type().is_dir() && destination.starts_with(source) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot move a folder into itself",
+        ));
+    }
+    if std::fs::symlink_metadata(destination).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "an entry named {:?} already exists",
+                destination
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("")
+            ),
+        ));
+    }
+    match std::fs::rename(source, destination) {
+        Ok(()) => Ok(destination.to_path_buf()),
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+            if let Err(err) = copy_entry_inner(source, destination) {
+                if let Ok(meta) = std::fs::symlink_metadata(destination) {
+                    if meta.file_type().is_dir() {
+                        let _ = std::fs::remove_dir_all(destination);
+                    } else {
+                        let _ = std::fs::remove_file(destination);
+                    }
+                }
+                return Err(err);
+            }
+            let remove = if source_meta.file_type().is_dir() {
+                std::fs::remove_dir_all(source)
+            } else {
+                std::fs::remove_file(source)
+            };
+            match remove {
+                Ok(()) => Ok(destination.to_path_buf()),
+                Err(err) => {
+                    // Roll back the copy when the source could not be removed
+                    // so a failed move does not leave two copies.
+                    if destination.is_dir() {
+                        let _ = std::fs::remove_dir_all(destination);
+                    } else {
+                        let _ = std::fs::remove_file(destination);
+                    }
+                    Err(err)
+                }
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Strategy used when pasting a conflicting file or folder name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncrementalNaming {
+    Simple,
+    Smart,
+    Disabled,
+}
+
+impl IncrementalNaming {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "simple" => Some(Self::Simple),
+            "smart" => Some(Self::Smart),
+            "disabled" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Simple => "simple",
+            Self::Smart => "smart",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+impl Default for IncrementalNaming {
+    fn default() -> Self {
+        Self::Simple
+    }
+}
+
+const MAX_SAFE_SMALL_INTEGER: u64 = 9_007_199_254_740_991;
+
+fn file_extension(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(idx) if idx > 0 => &name[idx..],
+        _ => "",
+    }
+}
+
+fn trailing_digits_split(name: &str) -> (&str, &str) {
+    let bytes = name.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && bytes[start - 1].is_ascii_digit() {
+        start -= 1;
+    }
+    (&name[..start], &name[start..])
+}
+
+fn leading_digits_split(name: &str) -> (&str, &str) {
+    let bytes = name.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    (&name[..end], &name[end..])
+}
+
+/// Increment a decimal run the way JavaScript's `padStart(originalLength, '0')`
+/// does, or return `None` past the max-safe-integer limit so callers can use
+/// VS Code's fallback suffix.
+fn bump_padded(digits: &str) -> Option<String> {
+    let number = digits.parse::<u64>().ok()?;
+    if number >= MAX_SAFE_SMALL_INTEGER {
+        return None;
+    }
+    let next = (number + 1).to_string();
+    if next.len() < digits.len() {
+        Some(format!("{}{next}", "0".repeat(digits.len() - next.len())))
+    } else {
+        Some(next)
+    }
+}
+
+struct SmartNameRegexes {
+    suffix_file: regex::Regex,
+    prefix_file: regex::Regex,
+    prefix_no_name: regex::Regex,
+}
+
+fn smart_name_regexes() -> &'static SmartNameRegexes {
+    static REGEXES: OnceLock<SmartNameRegexes> = OnceLock::new();
+    REGEXES.get_or_init(|| SmartNameRegexes {
+        suffix_file: regex::Regex::new(r"^(.*[._-])([0-9]+)(\..*)$").unwrap(),
+        prefix_file: regex::Regex::new(r"^([0-9]+)([._-].*)(\..*)$").unwrap(),
+        prefix_no_name: regex::Regex::new(r"^([0-9]+)(\..*)$").unwrap(),
+    })
+}
+
+/// Port of VS Code's `incrementFileName`: produce the next duplicate name for
+/// a colliding paste target using either `"simple"` (`name copy`, `name copy 2`)
+/// or `"smart"` (`file.1.txt`, `file.2.txt`, numeric prefix/suffix handling).
+pub fn increment_file_name(name: &str, is_folder: bool, mode: IncrementalNaming) -> String {
+    match mode {
+        IncrementalNaming::Disabled => name.to_string(),
+        IncrementalNaming::Simple => {
+            let ext = if is_folder { "" } else { file_extension(name) };
+            let prefix = &name[..name.len() - ext.len()];
+            let split = prefix.rfind(" copy").and_then(|idx| {
+                if idx == 0 {
+                    return None;
+                }
+                let rest = &prefix[idx + " copy".len()..];
+                if rest.is_empty() {
+                    Some((&prefix[..idx + " copy".len()], None))
+                } else {
+                    let digits = rest.strip_prefix(' ')?;
+                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                        Some((&prefix[..idx + " copy".len()], Some(digits)))
+                    } else {
+                        None
+                    }
+                }
+            });
+            if let Some((base, number)) = split {
+                let value = number
+                    .and_then(|digits| digits.parse::<u64>().ok())
+                    .unwrap_or(1);
+                let next = if value == 0 {
+                    base.to_string()
+                } else if value < MAX_SAFE_SMALL_INTEGER {
+                    format!("{base} {}", value + 1)
+                } else {
+                    format!("{base}{} copy", number.map(|d| format!(" {d}")).unwrap_or_default())
+                };
+                return format!("{next}{ext}");
+            }
+            format!("{prefix} copy{ext}")
+        }
+        IncrementalNaming::Smart => {
+            let regexes = smart_name_regexes();
+            if !is_folder {
+                if let Some(caps) = regexes.suffix_file.captures(name) {
+                    let g1 = caps.get(1).map_or("", |m| m.as_str());
+                    let g2 = caps.get(2).map_or("", |m| m.as_str());
+                    let g3 = caps.get(3).map_or("", |m| m.as_str());
+                    let bumped = bump_padded(g2).unwrap_or_else(|| format!("{g2}.1"));
+                    return format!("{g1}{bumped}{g3}");
+                }
+                if let Some(caps) = regexes.prefix_file.captures(name) {
+                    let g1 = caps.get(1).map_or("", |m| m.as_str());
+                    let g2 = caps.get(2).map_or("", |m| m.as_str());
+                    let g3 = caps.get(3).map_or("", |m| m.as_str());
+                    return match bump_padded(g1) {
+                        Some(next) => format!("{next}{g2}{g3}"),
+                        None => format!("{g1}{g2}.1{g3}"),
+                    };
+                }
+                if let Some(caps) = regexes.prefix_no_name.captures(name) {
+                    let g1 = caps.get(1).map_or("", |m| m.as_str());
+                    let g2 = caps.get(2).map_or("", |m| m.as_str());
+                    return match bump_padded(g1) {
+                        Some(next) => format!("{next}{g2}"),
+                        None => format!("{g1}.1{g2}"),
+                    };
+                }
+                if let Some(dot) = name.rfind('.') {
+                    return format!("{}.1{}", &name[..dot], &name[dot..]);
+                }
+                let (prefix, digits) = trailing_digits_split(name);
+                if !digits.is_empty() {
+                    return match bump_padded(digits) {
+                        Some(next) => format!("{prefix}{next}"),
+                        None => format!("{prefix}{digits}.1"),
+                    };
+                }
+                // No dot and no trailing number: append 1.
+                return format!("{name}1");
+            }
+            let (prefix, digits) = trailing_digits_split(name);
+            if !digits.is_empty() {
+                return match bump_padded(digits) {
+                    Some(next) => format!("{prefix}{next}"),
+                    None => format!("{prefix}{digits}.1"),
+                };
+            }
+            let (digits, rest) = leading_digits_split(name);
+            if !digits.is_empty() {
+                return match bump_padded(digits) {
+                    Some(next) => format!("{next}{rest}"),
+                    None => format!("{digits}{rest}.1"),
+                };
+            }
+            format!("{name}.1")
+        }
+    }
+}
+
+fn copy_entry_inner(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(source)?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        let target = std::fs::read_link(source)?;
+        return copy_symlink(source, &target, destination);
+    }
+    if file_type.is_dir() {
+        std::fs::create_dir(destination)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_entry_inner(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+        std::fs::set_permissions(destination, meta.permissions())?;
+        return Ok(());
+    }
+    if file_type.is_file() {
+        let mut input = File::open(source)?;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.set_permissions(meta.permissions())?;
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "unsupported file type",
+    ))
+}
+
+#[cfg(unix)]
+fn copy_symlink(_source: &Path, target: &Path, destination: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, destination)
+}
+
+#[cfg(windows)]
+fn copy_symlink(source: &Path, target: &Path, destination: &Path) -> std::io::Result<()> {
+    let is_dir = std::fs::metadata(source).map(|meta| meta.is_dir()).unwrap_or(false);
+    if is_dir {
+        std::os::windows::fs::symlink_dir(target, destination)
+    } else {
+        std::os::windows::fs::symlink_file(target, destination)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn copy_symlink(_source: &Path, _target: &Path, _destination: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "copying symlinks is not supported on this platform",
+    ))
 }
 
 /// Validate a single file or folder name entered in the Explorer.
@@ -387,6 +854,31 @@ pub fn validate_entry_name(name: &str) -> std::io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Parse a relative file path entered for File: Duplicate or File: Rename into
+/// its validated path components. Rejects absolute paths, Windows drive
+/// prefixes, `.`/`..` and invalid entry names, accepting `/` or `\`
+/// separators like VS Code's input box.
+pub fn parse_relative_entry_path(raw: &str) -> Result<Vec<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("A file path must be provided.");
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err("The file path must be relative.");
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return Err("The file path must be relative.");
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split(['/', '\\']) {
+        validate_entry_name(part)
+            .map_err(|_| "The name is not valid as a file or folder name.")?;
+        parts.push(part.to_string());
+    }
+    Ok(parts)
 }
 
 fn push_rows(node: &TreeNode, depth: usize, expanded: &HashSet<PathBuf>, out: &mut Vec<TreeRow>) {
@@ -960,6 +1452,84 @@ pub fn search_text_in_files(
 
 const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
 
+/// Compiled include/exclude matchers shared by workspace search and replace so
+/// both apply exactly the same file filtering rules.
+struct SearchFileFilter {
+    include: Option<IncludeMatcher>,
+    exclude: ExcludeMatcher,
+    has_excludes: bool,
+    need_name: bool,
+    need_paths: bool,
+}
+
+impl SearchFileFilter {
+    fn new(excludes: &[String], options: &SearchOptions) -> Self {
+        let has_include_filter = options
+            .include
+            .iter()
+            .any(|pattern| !pattern.trim().is_empty());
+        let include = has_include_filter
+            .then(|| IncludeMatcher::from_patterns(&options.include));
+        let mut all_excludes: Vec<String> = excludes
+            .iter()
+            .map(|pattern| pattern.trim().to_string())
+            .filter(|pattern| !pattern.is_empty())
+            .collect();
+        for pattern in &options.exclude {
+            let trimmed = pattern.trim();
+            if !trimmed.is_empty() && !all_excludes.iter().any(|existing| existing == trimmed) {
+                all_excludes.push(trimmed.to_string());
+            }
+        }
+        let exclude = ExcludeMatcher::from_patterns(&all_excludes);
+        let has_excludes = !exclude.is_empty();
+        let need_names = include
+            .as_ref()
+            .is_some_and(|matcher| !matcher.names.is_empty())
+            || (has_excludes && !exclude.names.is_empty());
+        let need_paths = include
+            .as_ref()
+            .is_some_and(|matcher| !matcher.paths.is_empty())
+            || (has_excludes && exclude.has_path_patterns());
+        // Basename filters need the name; a relative fallback also needs it
+        // when a path is not under root.
+        Self {
+            include,
+            exclude,
+            has_excludes,
+            need_name: need_names || need_paths,
+            need_paths,
+        }
+    }
+
+    fn accepts(&self, root: &Path, path: &Path) -> bool {
+        let name = if self.need_name {
+            path.file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_else(|| Cow::Borrowed(""))
+        } else {
+            Cow::Borrowed("")
+        };
+        let rel_owned = if self.need_paths {
+            path.strip_prefix(root)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let rel = rel_owned.as_deref().unwrap_or(name.as_ref());
+        if let Some(matcher) = &self.include {
+            if !matcher.is_match(name.as_ref(), rel) {
+                return false;
+            }
+        }
+        if self.has_excludes && self.exclude.is_excluded(name.as_ref(), rel) {
+            return false;
+        }
+        true
+    }
+}
+
 /// Search a pre-collected file list with regex, whole-word/case options and
 /// include/exclude glob filters. Invalid regular expressions return an error.
 pub fn search_text_in_files_with_options(
@@ -1008,24 +1578,7 @@ pub(crate) fn search_text_in_files_with_options_cancellable(
     } else {
         None
     };
-    let has_include_filter = options
-        .include
-        .iter()
-        .any(|pattern| !pattern.trim().is_empty());
-    let include_matcher = has_include_filter
-        .then(|| IncludeMatcher::from_patterns(&options.include));
-    let mut all_excludes: Vec<String> = excludes
-        .iter()
-        .map(|pattern| pattern.trim().to_string())
-        .filter(|pattern| !pattern.is_empty())
-        .collect();
-    for pattern in &options.exclude {
-        let trimmed = pattern.trim();
-        if !trimmed.is_empty() && !all_excludes.iter().any(|existing| existing == trimmed) {
-            all_excludes.push(trimmed.to_string());
-        }
-    }
-    let exclude_matcher = ExcludeMatcher::from_patterns(&all_excludes);
+    let filter = SearchFileFilter::new(excludes, options);
     let needle = if options.case_sensitive {
         query.to_string()
     } else {
@@ -1033,45 +1586,12 @@ pub(crate) fn search_text_in_files_with_options_cancellable(
     };
     let finder = memchr::memmem::Finder::new(query.as_bytes());
     let ascii_query = query.is_ascii();
-    let has_excludes = !exclude_matcher.is_empty();
-    let need_names = include_matcher
-        .as_ref()
-        .is_some_and(|matcher| !matcher.names.is_empty())
-        || (has_excludes && !exclude_matcher.names.is_empty());
-    let need_paths = include_matcher
-        .as_ref()
-        .is_some_and(|matcher| !matcher.paths.is_empty())
-        || (has_excludes && exclude_matcher.has_path_patterns());
-    // Basename filters need the name; a relative fallback also needs it when
-    // a path is not under root. Avoid allocating the relative string entirely
-    // for the common unfiltered/basename-only search.
-    let need_name = need_names || need_paths;
     let mut hits = Vec::new();
     for path in files {
         if hits.len() >= limit || cancelled() {
             break;
         }
-        let name = if need_name {
-            path.file_name()
-                .map(|n| n.to_string_lossy())
-                .unwrap_or_else(|| Cow::Borrowed(""))
-        } else {
-            Cow::Borrowed("")
-        };
-        let rel_owned = if need_paths {
-            path.strip_prefix(root)
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-        } else {
-            None
-        };
-        let rel = rel_owned.as_deref().unwrap_or(name.as_ref());
-        if let Some(matcher) = &include_matcher {
-            if !matcher.is_match(name.as_ref(), rel) {
-                continue;
-            }
-        }
-        if has_excludes && exclude_matcher.is_excluded(name.as_ref(), rel) {
+        if !filter.accepts(root, path) {
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -1226,6 +1746,295 @@ pub(crate) fn search_text_in_files_with_options_cancellable(
         }
     }
     Ok(hits)
+}
+
+/// Outcome of a workspace-wide replace operation.
+#[derive(Clone, Debug, Default)]
+pub struct ReplaceSummary {
+    pub changed_files: Vec<PathBuf>,
+    pub replacements: usize,
+    pub errors: Vec<String>,
+}
+
+/// Replace every non-overlapping match in workspace files using the same
+/// include/exclude, case, whole-word, and regex rules as workspace search.
+/// Files are rewritten atomically while preserving their permissions.
+pub fn replace_in_files_with_options(
+    root: &Path,
+    files: &[PathBuf],
+    query: &str,
+    replacement: &str,
+    excludes: &[String],
+    options: &SearchOptions,
+    preserve_case: bool,
+) -> Result<ReplaceSummary, String> {
+    replace_in_files_with_options_cancellable(
+        root,
+        files,
+        query,
+        replacement,
+        excludes,
+        options,
+        preserve_case,
+        &|| false,
+    )
+}
+
+/// Same as [`replace_in_files_with_options`] but polls `cancelled` between
+/// files and lines so a superseded replace stops doing I/O promptly without
+/// writing partially processed files.
+pub(crate) fn replace_in_files_with_options_cancellable(
+    root: &Path,
+    files: &[PathBuf],
+    query: &str,
+    replacement: &str,
+    excludes: &[String],
+    options: &SearchOptions,
+    preserve_case: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ReplaceSummary, String> {
+    let mut summary = ReplaceSummary::default();
+    if is_blank_query(query) || cancelled() {
+        return Ok(summary);
+    }
+    let regex = if options.regex {
+        let pattern = if options.case_sensitive {
+            query.to_string()
+        } else {
+            format!("(?i){query}")
+        };
+        Some(
+            Regex::new(&pattern)
+                .map_err(|error| format!("Invalid regular expression: {error}"))?,
+        )
+    } else {
+        None
+    };
+    let needle_lower = if options.case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+    let filter = SearchFileFilter::new(excludes, options);
+    for path in files {
+        if cancelled() {
+            break;
+        }
+        if !filter.accepts(root, path) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        // Skip symlinks and non-regular files, and bound the read so a file
+        // that grows after the size check cannot trigger unbounded allocation.
+        if !meta.file_type().is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        if file
+            .take(MAX_SEARCH_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_SEARCH_FILE_BYTES
+        {
+            continue;
+        }
+        if bytes.iter().take(1024).any(|&b| b == 0) {
+            continue;
+        }
+        // Replace only valid UTF-8 so lossy decoding can never corrupt a file.
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let mut out = String::with_capacity(text.len());
+        let mut file_replacements = 0usize;
+        let mut cancelled_file = false;
+        for chunk in text.split_inclusive('\n') {
+            if cancelled() {
+                cancelled_file = true;
+                break;
+            }
+            let (line, ending) = if let Some(body) = chunk.strip_suffix('\n') {
+                match body.strip_suffix('\r') {
+                    Some(stripped) => (stripped, "\r\n"),
+                    None => (body, "\n"),
+                }
+            } else {
+                (chunk, "")
+            };
+            match replace_line(
+                line,
+                query,
+                &needle_lower,
+                replacement,
+                options,
+                regex.as_ref(),
+                preserve_case,
+            ) {
+                Some((replaced, count)) => {
+                    out.push_str(&replaced);
+                    out.push_str(ending);
+                    file_replacements += count;
+                }
+                None => out.push_str(chunk),
+            }
+        }
+        if cancelled_file {
+            break;
+        }
+        if file_replacements == 0 {
+            continue;
+        }
+        match write_atomic_preserving(path, &out, Some(meta.permissions())) {
+            Ok(()) => {
+                summary.changed_files.push(path.clone());
+                summary.replacements += file_replacements;
+            }
+            Err(error) => summary.errors.push(format!(
+                "{}: {error}",
+                path.strip_prefix(root).unwrap_or(path).display()
+            )),
+        }
+    }
+    Ok(summary)
+}
+
+fn find_literal_matches(hay: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    let mut from = 0usize;
+    while from <= hay.len() {
+        let Some(rel) = hay[from..].find(needle) else {
+            break;
+        };
+        let start = from + rel;
+        let end = start + needle.len();
+        out.push((start, end));
+        from = end;
+    }
+    out
+}
+
+fn replace_line(
+    line: &str,
+    query: &str,
+    needle_lower: &str,
+    replacement: &str,
+    options: &SearchOptions,
+    regex: Option<&Regex>,
+    preserve_case: bool,
+) -> Option<(String, usize)> {
+    let mut out = String::with_capacity(line.len());
+    let mut last = 0usize;
+    let mut count = 0usize;
+    if let Some(regex) = regex {
+        for caps in regex.captures_iter(line).flatten() {
+            let Some(found) = caps.get(0) else { continue };
+            let (start, end) = (found.start(), found.end());
+            if end <= start || start < last {
+                continue;
+            }
+            if options.whole_word && !is_word_boundary(line, start, end) {
+                continue;
+            }
+            let mut expanded = String::new();
+            caps.expand(replacement, &mut expanded);
+            let expanded = if preserve_case {
+                preserve_case_replace(found.as_str(), &expanded)
+            } else {
+                expanded
+            };
+            out.push_str(&line[last..start]);
+            out.push_str(&expanded);
+            last = end;
+            count += 1;
+        }
+    } else {
+        let ranges = if options.case_sensitive {
+            find_literal_matches(line, query)
+        } else {
+            find_case_insensitive_matches(line, needle_lower)
+        };
+        for (start, end) in ranges {
+            if options.whole_word && !is_word_boundary(line, start, end) {
+                continue;
+            }
+            out.push_str(&line[last..start]);
+            let matched = &line[start..end];
+            if preserve_case {
+                out.push_str(&preserve_case_replace(matched, replacement));
+            } else {
+                out.push_str(replacement);
+            }
+            last = end;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    out.push_str(&line[last..]);
+    Some((out, count))
+}
+
+/// Write a replacement result through a unique sibling temp file and rename so
+/// readers never observe a truncated file, preserving the original mode.
+fn write_atomic_preserving(
+    path: &Path,
+    contents: &str,
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "bucode".to_string());
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{name}.bucode-replace-{pid}-{seq}"));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let result = (|| -> std::io::Result<()> {
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
+            file.write_all(contents.as_bytes())?;
+            file.flush()?;
+            file.sync_all().ok();
+            drop(file);
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return result;
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create temporary file",
+        )
+    }))
 }
 
 #[cfg(test)]
@@ -1931,6 +2740,329 @@ mod tests {
         std::fs::write(dir.join(".git/HEAD"), "0123456789abcdef\n").unwrap();
         assert_eq!(read_git_branch(&dir).as_deref(), Some("0123456"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_in_files_honors_options_case_filters_and_crlf() {
+        let dir = temp_workspace("replace-options");
+        let rust = dir.join("src/main.rs");
+        let text = dir.join("notes.txt");
+        std::fs::write(&rust, "foo Foo FOO\r\nfoobar foo\r\n").unwrap();
+        std::fs::write(&text, "foo\r\n").unwrap();
+        // Binary and invalid UTF-8 files are skipped untouched.
+        let bin = dir.join("bin.dat");
+        std::fs::write(&bin, [0u8, b'f', b'o', b'o']).unwrap();
+        let invalid = dir.join("invalid.txt");
+        std::fs::write(&invalid, [b'f', b'o', b'o', 0xff]).unwrap();
+        let files = vec![rust.clone(), text.clone(), bin.clone(), invalid.clone()];
+
+        let options = SearchOptions {
+            whole_word: true,
+            include: vec!["*.{rs,txt}".to_string()],
+            ..Default::default()
+        };
+        let summary = replace_in_files_with_options(
+            &dir,
+            &files,
+            "foo",
+            "bar",
+            &[],
+            &options,
+            true,
+        )
+        .unwrap();
+        assert_eq!(summary.replacements, 5);
+        assert_eq!(summary.changed_files.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&rust).unwrap(),
+            "bar Bar BAR\r\nfoobar bar\r\n"
+        );
+        assert_eq!(std::fs::read_to_string(&text).unwrap(), "bar\r\n");
+        assert_eq!(std::fs::read(&bin).unwrap(), [0u8, b'f', b'o', b'o']);
+        assert_eq!(std::fs::read(&invalid).unwrap(), [b'f', b'o', b'o', 0xff]);
+
+        // Excludes filter out the text file; regex replacement expands captures.
+        let options = SearchOptions {
+            regex: true,
+            case_sensitive: true,
+            exclude: vec!["notes.txt".to_string()],
+            ..Default::default()
+        };
+        let summary = replace_in_files_with_options(
+            &dir,
+            &files,
+            r"(b)(ar)",
+            "$2$1",
+            &[],
+            &options,
+            false,
+        )
+        .unwrap();
+        assert_eq!(summary.replacements, 3);
+        assert_eq!(
+            std::fs::read_to_string(&rust).unwrap(),
+            "arb Bar BAR\r\nfooarb arb\r\n"
+        );
+        assert_eq!(std::fs::read_to_string(&text).unwrap(), "bar\r\n");
+
+        // Invalid regex is reported without touching files.
+        let bad = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        assert!(replace_in_files_with_options(
+            &dir, &files, "(", "x", &[], &bad, false
+        )
+        .unwrap_err()
+        .contains("Invalid regular expression"));
+        assert_eq!(
+            std::fs::read_to_string(&rust).unwrap(),
+            "arb Bar BAR\r\nfooarb arb\r\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_in_files_preserves_permissions_and_stops_on_cancel() {
+        let dir = temp_workspace("replace-cancel");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "hit\n").unwrap();
+        std::fs::write(&b, "hit\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let files = vec![a.clone(), b.clone()];
+        let calls = std::cell::Cell::new(0usize);
+        let cancelled = || {
+            let n = calls.get();
+            calls.set(n + 1);
+            n >= 3
+        };
+        let summary = replace_in_files_with_options_cancellable(
+            &dir,
+            &files,
+            "hit",
+            "replaced",
+            &[],
+            &SearchOptions::default(),
+            false,
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(summary.replacements, 1);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "replaced\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "hit\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn increment_file_name_matches_vscode_simple_and_smart() {
+        for (input, folder, mode, expected) in [
+            ("file.txt", false, IncrementalNaming::Simple, "file copy.txt"),
+            ("file copy.txt", false, IncrementalNaming::Simple, "file copy 2.txt"),
+            ("file copy 2.txt", false, IncrementalNaming::Simple, "file copy 3.txt"),
+            ("file copy 0.txt", false, IncrementalNaming::Simple, "file copy.txt"),
+            ("hello", false, IncrementalNaming::Simple, "hello copy"),
+            (".env", false, IncrementalNaming::Simple, ".env copy"),
+            ("folder", true, IncrementalNaming::Simple, "folder copy"),
+            ("folder copy", true, IncrementalNaming::Simple, "folder copy 2"),
+            ("file.1.txt", false, IncrementalNaming::Simple, "file.1 copy.txt"),
+            ("file.1.txt", false, IncrementalNaming::Smart, "file.2.txt"),
+            ("file.01.txt", false, IncrementalNaming::Smart, "file.02.txt"),
+            ("file.9.txt", false, IncrementalNaming::Smart, "file.10.txt"),
+            ("1.file.txt", false, IncrementalNaming::Smart, "2.file.txt"),
+            ("01.file.txt", false, IncrementalNaming::Smart, "02.file.txt"),
+            ("1.txt", false, IncrementalNaming::Smart, "2.txt"),
+            ("README", false, IncrementalNaming::Smart, "README1"),
+            ("README1", false, IncrementalNaming::Smart, "README2"),
+            ("folder", true, IncrementalNaming::Smart, "folder.1"),
+            ("1.folder", true, IncrementalNaming::Smart, "2.folder"),
+            ("folder.9", true, IncrementalNaming::Smart, "folder.10"),
+            ("file.1.txt", true, IncrementalNaming::Smart, "file.1.txt.1"),
+            ("file.txt", false, IncrementalNaming::Disabled, "file.txt"),
+        ] {
+            assert_eq!(
+                increment_file_name(input, folder, mode),
+                expected,
+                "input={input} folder={folder} mode={mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn paste_destination_increments_and_rejects_self_paste() {
+        let dir = temp_workspace("paste-dest");
+        let mut ws = Workspace::new();
+        ws.open(dir.clone()).unwrap();
+        let file = dir.join("README.md");
+        let dest = ws
+            .paste_destination(&file, &dir, IncrementalNaming::Simple)
+            .unwrap();
+        assert_eq!(dest, dir.join("README copy.md"));
+        std::fs::write(dir.join("README copy.md"), "x").unwrap();
+        let next = ws
+            .paste_destination(&file, &dir, IncrementalNaming::Simple)
+            .unwrap();
+        assert_eq!(next, dir.join("README copy 2.md"));
+        let smart = ws
+            .paste_destination(&dir.join("README.md"), &dir, IncrementalNaming::Smart)
+            .unwrap();
+        assert_eq!(smart, dir.join("README.1.md"));
+
+        // Disabled refuses to overwrite an existing destination.
+        let err = ws
+            .paste_destination(&file, &dir, IncrementalNaming::Disabled)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        // Pasting a folder into itself or its descendant is rejected.
+        let src = dir.join("src");
+        assert_eq!(
+            ws.paste_destination(&src, &src, IncrementalNaming::Simple)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let outside = temp_workspace("paste-outside");
+        assert!(ws
+            .paste_destination(&outside.join("README.md"), &dir, IncrementalNaming::Simple)
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn copy_and_move_entries_handle_trees_symlinks_and_no_overwrite() {
+        let dir = temp_workspace("copy-move");
+        let mut ws = Workspace::new();
+        ws.open(dir.clone()).unwrap();
+        let src = dir.join("src");
+        let nested = src.join("main.rs");
+        let copy = ws.copy_entry(&src, &dir.join("src-copy")).unwrap();
+        assert_eq!(std::fs::read_to_string(copy.join("main.rs")).unwrap(), "fn main() {}\nlet needle = 1;\n");
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "fn main() {}\nlet needle = 1;\n");
+
+        // Copy refuses to overwrite an existing destination and to copy a
+        // folder into itself.
+        assert_eq!(
+            ws.copy_entry(&src, &copy).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            ws.copy_entry(&src, &src.join("inner"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // Move preserves content and removes the source; moving onto itself
+        // is a no-op.
+        let moved = ws.move_entry(&copy, &dir.join("src-moved")).unwrap();
+        assert!(!copy.exists());
+        assert_eq!(
+            std::fs::read_to_string(moved.join("main.rs")).unwrap(),
+            "fn main() {}\nlet needle = 1;\n"
+        );
+        assert_eq!(ws.move_entry(&moved, &moved).unwrap(), moved);
+        assert_eq!(
+            ws.move_entry(&moved, &dir.join("src")).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+
+        // Symlinks are copied as links, not followed into a copy of the
+        // target contents.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.rs");
+            std::os::unix::fs::symlink("src/main.rs", &link).unwrap();
+            let copied = ws.copy_entry(&link, &dir.join("link-copy.rs")).unwrap();
+            let meta = std::fs::symlink_metadata(&copied).unwrap();
+            assert!(meta.file_type().is_symlink());
+            assert_eq!(
+                std::fs::read_link(&copied).unwrap(),
+                PathBuf::from("src/main.rs")
+            );
+            let moved_link = ws.move_entry(&copied, &dir.join("link-moved.rs")).unwrap();
+            assert!(std::fs::symlink_metadata(&moved_link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+
+        // Copying or moving the workspace root is rejected.
+        assert!(ws.copy_entry(&dir, &dir.join("root-copy")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_relative_entry_path_accepts_nested_and_rejects_escapes() {
+        assert_eq!(
+            parse_relative_entry_path("src/deep/file.ts").unwrap(),
+            vec!["src", "deep", "file.ts"]
+        );
+        assert_eq!(
+            parse_relative_entry_path("  src\\nested\\file.rs  ").unwrap(),
+            vec!["src", "nested", "file.rs"]
+        );
+        for bad in [
+            "",
+            "   ",
+            "/absolute/path.ts",
+            "\\absolute\\path.ts",
+            "C:\\Users\\file.ts",
+            "c:file.ts",
+            "../escape.ts",
+            "src/../escape.ts",
+            ".",
+            "a//b",
+            "bad\0name",
+        ] {
+            assert!(
+                parse_relative_entry_path(bad).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_entry_with_overwrite_replaces_existing_destination() {
+        let dir = temp_workspace("copy-overwrite");
+        let mut ws = Workspace::new();
+        ws.open(dir.clone()).unwrap();
+        let src = dir.join("README.md");
+        let dest = dir.join("copy.md");
+        std::fs::write(&dest, "old\n").unwrap();
+        assert_eq!(
+            ws.copy_entry(&src, &dest).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let copied = ws.copy_entry_with_overwrite(&src, &dest, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&copied).unwrap(),
+            "# Hello\nworld\n"
+        );
+        // Directory overwrite replaces the whole tree.
+        let dst_dir = dir.join("src-copy");
+        std::fs::create_dir_all(dst_dir.join("stale")).unwrap();
+        std::fs::write(dst_dir.join("stale/old.txt"), "old").unwrap();
+        let copied = ws
+            .copy_entry_with_overwrite(&dir.join("src"), &dst_dir, true)
+            .unwrap();
+        assert!(!copied.join("stale").exists());
+        assert_eq!(
+            std::fs::read_to_string(copied.join("main.rs")).unwrap(),
+            "fn main() {}\nlet needle = 1;\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

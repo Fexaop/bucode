@@ -292,6 +292,9 @@ fn inlay_width(hint: &InlayHintSpan) -> usize {
 }
 
 fn code_lens_width(lens: &CodeLensSpan) -> usize {
+    if lens.command.is_empty() {
+        return 0;
+    }
     // "▶ " + title + one-cell gap between lenses.
     lens.title.chars().count() + 3
 }
@@ -322,8 +325,10 @@ fn emit_inlay_hint(
     spans: &mut Vec<AnyElement>,
     disp: &mut usize,
     row: usize,
+    line: usize,
     idx: usize,
     hint: &InlayHintSpan,
+    cx: &mut Context<Workbench>,
 ) {
     let mut class = String::from("inlay-hint");
     match hint.kind {
@@ -337,12 +342,25 @@ fn emit_inlay_hint(
     if hint.padding_right {
         class.push_str(" inlay-pad-right");
     }
+    let actionable = !hint.text_edits.is_empty()
+        || hint.command.is_some()
+        || hint.data.is_some();
+    if actionable {
+        class.push_str(" inlay-actionable");
+    }
     let mut hint_el = span()
         .id(format!("inlay-hint-{}-{}", row, idx))
         .class(class)
         .child(hint.label.clone());
     if !hint.tooltip.is_empty() {
         hint_el = hint_el.title(hint.tooltip.clone());
+    }
+    if actionable {
+        hint_el = hint_el.on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.focus = FocusArea::Editor;
+            this.activate_inlay_hint(line, idx, window, cx);
+        }));
     }
     spans.push(hint_el.into_any_element());
     *disp += inlay_width(hint);
@@ -677,6 +695,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.keybinding_recording.is_some() {
+            self.keybinding_record_key(e, cx);
+            return;
+        }
         match &self.overlay {
             Overlay::Palette(_) => {
                 self.palette_key(e, window, cx);
@@ -707,6 +729,20 @@ impl Workbench {
                 return;
             }
             self.context_menu = None;
+        }
+        if self.output_channel_menu_open {
+            self.output_channel_menu_open = false;
+            if e.keystroke.key == "Escape" {
+                cx.notify();
+                return;
+            }
+        }
+        if self.notification_center.open {
+            self.notification_center.open = false;
+            if e.keystroke.key == "Escape" {
+                cx.notify();
+                return;
+            }
         }
         if self.menu.is_some() {
             if e.keystroke.key == "Escape" {
@@ -784,6 +820,7 @@ impl Workbench {
             FocusArea::Chat => self.chat_key(e, window, cx),
             FocusArea::ScmInput => self.scm_key(e, window, cx),
             FocusArea::Settings => self.settings_key(e, cx),
+            FocusArea::Keybindings => self.keybindings_key(e, cx),
             FocusArea::ExtensionsSearch => self.extensions_search_key(e, window, cx),
             FocusArea::Editor => self.editor_key(e, window, cx),
             _ => {}
@@ -1574,6 +1611,7 @@ impl Workbench {
 
     fn explorer_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
+        let mods = e.keystroke.modifiers;
         let rows = self.workspace.rows();
         if rows.is_empty() {
             return;
@@ -1589,14 +1627,22 @@ impl Workbench {
                     Some(i) => i.saturating_sub(1),
                     None => 0,
                 };
-                self.workspace.selected = Some(rows[idx].path.clone());
+                if mods.shift {
+                    self.extend_explorer_selection(&rows[idx].path);
+                } else {
+                    self.select_explorer_single(&rows[idx].path);
+                }
             }
             "Down" => {
                 let idx = match cur {
                     Some(i) => (i + 1).min(rows.len() - 1),
                     None => 0,
                 };
-                self.workspace.selected = Some(rows[idx].path.clone());
+                if mods.shift {
+                    self.extend_explorer_selection(&rows[idx].path);
+                } else {
+                    self.select_explorer_single(&rows[idx].path);
+                }
             }
             "Right" => {
                 if let Some(i) = cur {
@@ -1611,8 +1657,9 @@ impl Workbench {
                     if rows[i].is_dir && rows[i].expanded {
                         let p = rows[i].path.clone();
                         self.workspace.toggle_dir(&p);
+                        self.prune_explorer_selection_to_visible();
                     } else if let Some(parent) = rows[i].path.parent() {
-                        self.workspace.selected = Some(parent.to_path_buf());
+                        self.select_explorer_single(parent);
                     }
                 }
             }
@@ -1645,8 +1692,41 @@ impl Workbench {
                     self.focus = FocusArea::Editor;
                 }
             }
+            "Tab" | "ISO_Left_Tab" | "BackTab" => {
+                let fields: &[super::SearchField] = if self.search_replace_open {
+                    &[
+                        super::SearchField::Query,
+                        super::SearchField::Replace,
+                        super::SearchField::Include,
+                        super::SearchField::Exclude,
+                    ]
+                } else {
+                    &[
+                        super::SearchField::Query,
+                        super::SearchField::Include,
+                        super::SearchField::Exclude,
+                    ]
+                };
+                let backwards = key != "Tab" || mods.shift;
+                let idx = fields
+                    .iter()
+                    .position(|field| *field == self.search_field)
+                    .unwrap_or(0);
+                let next = if backwards {
+                    (idx + fields.len() - 1) % fields.len()
+                } else {
+                    (idx + 1) % fields.len()
+                };
+                self.search_field = fields[next];
+                cx.notify();
+                return;
+            }
             "Return" | "KP_Enter" => {
-                self.run_search(cx);
+                if mods.control && mods.alt {
+                    self.run_replace_all(cx);
+                } else {
+                    self.run_search(cx);
+                }
                 let _ = window;
             }
             "BackSpace" => {
@@ -1679,7 +1759,7 @@ impl Workbench {
                 }
             }
         }
-        if changed {
+        if changed && self.search_field != super::SearchField::Replace {
             if self.search_query.trim().is_empty() {
                 self.invalidate_search();
             } else {
@@ -1692,6 +1772,7 @@ impl Workbench {
     fn search_field_mut(&mut self) -> &mut String {
         match self.search_field {
             super::SearchField::Query => &mut self.search_query,
+            super::SearchField::Replace => &mut self.search_replace,
             super::SearchField::Include => &mut self.search_include,
             super::SearchField::Exclude => &mut self.search_exclude,
         }
@@ -1733,6 +1814,11 @@ impl Workbench {
         let case = self.find.case_sensitive;
         let whole_word = self.find.whole_word;
         let regex = self.find.regex;
+        let selection = if self.find.in_selection {
+            self.find.selection_range
+        } else {
+            None
+        };
         if query.is_empty() {
             return Rc::new(Vec::new());
         }
@@ -1745,6 +1831,7 @@ impl Workbench {
                 && cache.case_sensitive == case
                 && cache.whole_word == whole_word
                 && cache.regex == regex
+                && cache.selection == selection
                 && cache.query == query
             {
                 return cache.matches.clone();
@@ -1754,6 +1841,7 @@ impl Workbench {
             case_sensitive: case,
             whole_word,
             regex,
+            selection,
         };
         let matches = Rc::new(open.doc.find_all_with_options(&query, options, 2000));
         open.find_cache = Some(FindCache {
@@ -1762,9 +1850,33 @@ impl Workbench {
             case_sensitive: case,
             whole_word,
             regex,
+            selection,
             matches: matches.clone(),
         });
         matches
+    }
+
+    fn toggle_find_in_selection(&mut self) {
+        self.with_cursor_history(|this| {
+            if this.find.in_selection {
+                this.find.in_selection = false;
+                this.find.selection_range = None;
+            } else {
+                let Some((start, end)) = this.active_doc().and_then(|o| o.doc.selected_range())
+                else {
+                    this.status_message = Some("No selection to search in".to_string());
+                    return;
+                };
+                this.find.in_selection = true;
+                this.find.selection_range = Some((start, end));
+            }
+            this.find.index = 0;
+            this.jump_to_find(0);
+        });
+    }
+
+    fn toggle_find_preserve_case(&mut self) {
+        self.find.preserve_case = !self.find.preserve_case;
     }
 
     fn toggle_find_case(&mut self) {
@@ -1893,10 +2005,47 @@ impl Workbench {
         }
         let idx = self.find.index.min(matches.len() - 1);
         let m = matches[idx].clone();
-        let replacement = self.find.replace.clone();
+        let base = crate::model::document::normalize_newlines(&self.find.replace);
+        let replacement = if self.find.preserve_case {
+            let matched = self
+                .active_doc()
+                .map(|open| open.doc.slice(m.start, m.end))
+                .unwrap_or_default();
+            crate::model::document::preserve_case_replace(&matched, &base)
+        } else {
+            base
+        };
+        let old_sel_end = if self.find.in_selection {
+            self.find
+                .selection_range
+                .and_then(|(_, end)| self.active_doc().map(|open| open.doc.offset_of(end)))
+        } else {
+            None
+        };
+        let mut delta: isize = replacement.chars().count() as isize;
+        if let Some(open) = self.active_doc() {
+            let removed = open
+                .doc
+                .offset_of(m.end)
+                .saturating_sub(open.doc.offset_of(m.start));
+            delta -= removed as isize;
+        }
         if let Some(open) = self.active_doc_mut() {
             open.doc.apply_edit(m.start, m.end, &replacement);
             open.refresh_max_line_cols();
+        }
+        if let (Some((start, _)), Some(old_end)) = (self.find.selection_range, old_sel_end) {
+            let new_end = if delta >= 0 {
+                old_end.saturating_add(delta as usize)
+            } else {
+                old_end.saturating_sub((-delta) as usize)
+            };
+            if let Some(pos) = self
+                .active_doc()
+                .map(|open| open.doc.position_of_offset(new_end))
+            {
+                self.find.selection_range = Some((start, pos));
+            }
         }
         let after = self.find_matches();
         if after.is_empty() {
@@ -1919,18 +2068,64 @@ impl Workbench {
             self.status_message = Some("No results to replace".to_string());
             return;
         }
-        let replacement =
-            crate::model::document::normalize_newlines(&self.find.replace);
+        let base = crate::model::document::normalize_newlines(&self.find.replace);
+        let preserve_case = self.find.preserve_case;
+        let old_sel_end = if self.find.in_selection {
+            self.find
+                .selection_range
+                .and_then(|(_, end)| self.active_doc().map(|open| open.doc.offset_of(end)))
+        } else {
+            None
+        };
+        let mut total_delta: isize = 0;
+        let mut replacements: Vec<String> = Vec::with_capacity(matches.len());
+        {
+            let open = self.active_doc();
+            for m in matches.iter() {
+                let replacement = if preserve_case {
+                    let matched = open
+                        .map(|o| o.doc.slice(m.start, m.end))
+                        .unwrap_or_default();
+                    crate::model::document::preserve_case_replace(&matched, &base)
+                } else {
+                    base.clone()
+                };
+                if let Some(o) = open {
+                    let removed = o
+                        .doc
+                        .offset_of(m.end)
+                        .saturating_sub(o.doc.offset_of(m.start));
+                    total_delta += replacement.chars().count() as isize - removed as isize;
+                }
+                replacements.push(replacement);
+            }
+        }
         let count = matches.len();
-        let selection_after =
-            Selection::new(TextDocument::end_of_text(matches[0].start, &replacement));
+        let selection_after = Selection::new(TextDocument::end_of_text(
+            matches[0].start,
+            &replacements[0],
+        ));
         let edits: Vec<(Position, Position, &str)> = matches
             .iter()
-            .map(|m| (m.start, m.end, replacement.as_str()))
+            .zip(replacements.iter())
+            .map(|(m, replacement)| (m.start, m.end, replacement.as_str()))
             .collect();
         if let Some(open) = self.active_doc_mut() {
             open.doc.apply_edits_atomic(&edits, selection_after);
             open.refresh_max_line_cols();
+        }
+        if let (Some((start, _)), Some(old_end)) = (self.find.selection_range, old_sel_end) {
+            let new_end = if total_delta >= 0 {
+                old_end.saturating_add(total_delta as usize)
+            } else {
+                old_end.saturating_sub((-total_delta) as usize)
+            };
+            if let Some(pos) = self
+                .active_doc()
+                .map(|open| open.doc.position_of_offset(new_end))
+            {
+                self.find.selection_range = Some((start, pos));
+            }
         }
         let after = self.find_matches();
         if after.is_empty() {
@@ -1953,6 +2148,8 @@ impl Workbench {
                 "c" => self.toggle_find_case(),
                 "w" => self.toggle_find_whole_word(),
                 "r" => self.toggle_find_regex(),
+                "l" => self.toggle_find_in_selection(),
+                "p" => self.toggle_find_preserve_case(),
                 _ => {}
             }
             cx.notify();
@@ -2031,9 +2228,36 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        if self.split.is_some() && !self.settings_open && self.active_webview.is_none() {
+        let active_tab = if self.settings_open
+            || self.keybindings_open
+            || self.active_webview.is_some()
+        {
+            None
+        } else if let Some(split) = self.split.as_ref() {
+            self.active
+                .filter(|&idx| idx < self.docs.len())
+                .map(|idx| (split.active_group, idx))
+        } else {
+            self.active
+                .filter(|&idx| idx < self.docs.len())
+                .map(|idx| (0, idx))
+        };
+        if let Some(key) = active_tab {
+            if self.last_active_tab != Some(key) {
+                self.last_active_tab = Some(key);
+                self.tab_scroll_pending = Some(key);
+                self.tab_scroll_retry = 0;
+            }
+        } else {
+            self.last_active_tab = None;
+        }
+        if self.split.is_some()
+            && !self.settings_open
+            && !self.keybindings_open
+            && self.active_webview.is_none()
+        {
             let mut col = div().class("editor-col");
-            col = col.child(self.render_editor_groups(cx));
+            col = col.child(self.render_editor_groups(window, cx));
             if self.panel_shown() {
                 col = col.child(self.render_panel_resizer(cx));
                 col = col.child(self.render_panel(window, cx));
@@ -2042,10 +2266,18 @@ impl Workbench {
         }
         let mut col = div().class("editor-col");
         if self.tabs_visible() {
-            col = col.child(self.render_tabs(cx));
+            col = col.child(self.render_tabs(window, cx));
         }
         if self.settings_open {
             col = col.child(self.render_settings_view(cx));
+            if self.panel_shown() {
+                col = col.child(self.render_panel_resizer(cx));
+                col = col.child(self.render_panel(window, cx));
+            }
+            return col;
+        }
+        if self.keybindings_open {
+            col = col.child(self.render_keybindings_view(cx));
             if self.panel_shown() {
                 col = col.child(self.render_panel_resizer(cx));
                 col = col.child(self.render_panel(window, cx));
@@ -2078,7 +2310,7 @@ impl Workbench {
         col
     }
 
-    fn render_editor_groups(&mut self, cx: &mut Context<Self>) -> Div {
+    fn render_editor_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         // Move the layout out for the frame instead of cloning every group,
         // tab list, and weight vector. No synchronous render path reads
         // `self.split`; event listeners only read it after it is restored.
@@ -2090,6 +2322,7 @@ impl Workbench {
         let root = self.render_editor_layout_node(
             &split.layout,
             &split,
+            window,
             &mut horizontal_resizers,
             &mut vertical_resizers,
             cx,
@@ -2102,6 +2335,7 @@ impl Workbench {
         &mut self,
         node: &EditorLayout,
         split: &EditorSplit,
+        window: &mut Window,
         horizontal_resizers: &mut usize,
         vertical_resizers: &mut usize,
         cx: &mut Context<Self>,
@@ -2131,6 +2365,7 @@ impl Workbench {
                     left_peer,
                     top_peer,
                     tabs,
+                    window,
                     cx,
                 )
                 .style(css!("min-width: 0; min-height: 0;"))
@@ -2160,6 +2395,7 @@ impl Workbench {
                         .render_editor_layout_node(
                             child,
                             split,
+                            window,
                             horizontal_resizers,
                             vertical_resizers,
                             cx,
@@ -2262,6 +2498,7 @@ impl Workbench {
         left_peer: bool,
         top_peer: bool,
         tabs: &[usize],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut class = String::from("editor-group");
@@ -2285,9 +2522,9 @@ impl Workbench {
                 }),
             );
         if self.tabs_visible() {
-            pane = pane.child(self.render_group_tabs(group, tabs, idx, cx));
+            pane = pane.child(self.render_group_tabs(group, tabs, idx, window, cx));
         }
-        if self.breadcrumbs_visible() {
+        if self.breadcrumbs_visible_for(idx) {
             pane = pane.child(self.render_breadcrumbs_for(idx, cx));
         }
         if let Some(i) = idx {
@@ -2298,17 +2535,88 @@ impl Workbench {
         pane
     }
 
+    /// Reveal the active tab horizontally inside its group's scroll strip.
+    /// Uses the previous frame's bounds, so a newly added tab retries once
+    /// after it has been laid out.
+    fn reveal_pending_tab(
+        &mut self,
+        window: &mut Window,
+        group: usize,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((pending_group, doc)) = self.tab_scroll_pending else {
+            return;
+        };
+        if pending_group != group {
+            return;
+        }
+        let bar_id = format!("tabs-scroll-{group}");
+        let tab_id = if split {
+            format!("tab-{group}-{doc}")
+        } else {
+            format!("tab-{doc}")
+        };
+        let (Some(bar), Some(tab)) = (window.bounds_of(&bar_id), window.bounds_of(&tab_id))
+        else {
+            if self.tab_scroll_retry < 2 {
+                self.tab_scroll_retry += 1;
+                cx.notify();
+            } else {
+                self.tab_scroll_pending = None;
+                self.tab_scroll_retry = 0;
+            }
+            return;
+        };
+        let (current, _) = window.scroll_offset(&bar_id);
+        let bar_left = bar.origin.x;
+        let bar_right = bar_left + bar.size.width;
+        let tab_left = tab.origin.x;
+        let tab_right = tab_left + tab.size.width;
+        let target = if tab_left < bar_left {
+            current + (tab_left - bar_left)
+        } else if tab_right > bar_right {
+            current + (tab_right - bar_right)
+        } else {
+            current
+        }
+        .max(0.0);
+        if (target - current).abs() > 0.5 {
+            window.set_scroll_offset(&bar_id, target, 0.0);
+        }
+        self.tab_scroll_pending = None;
+        self.tab_scroll_retry = 0;
+    }
+
     fn render_group_tabs(
         &mut self,
         group: usize,
         tabs: &[usize],
         active_idx: Option<usize>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut bar = div().class("tabs-bar");
+        self.reveal_pending_tab(window, group, true, cx);
+        let drop_index = self.tab_drag.as_ref().and_then(|drag| {
+            (drag.active && drag.drop_group == Some(group))
+                .then_some(drag.drop_index)
+                .flatten()
+        });
+        let bar_class = if drop_index.is_some() {
+            "tabs-bar drop-target"
+        } else {
+            "tabs-bar"
+        };
+        let mut scroll = div()
+            .id(format!("tabs-scroll-{group}"))
+            .class("tabs-scroll");
+        let mut visual = 0usize;
         for &i in tabs {
             if i >= self.docs.len() {
                 continue;
+            }
+            if drop_index == Some(visual) {
+                scroll = scroll.child(div().class("tab-drop-marker"));
             }
             let active = active_idx == Some(i);
             let name = self.doc_display_name(i);
@@ -2321,10 +2629,11 @@ impl Workbench {
                 .class(class)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         this.focus_editor_group(group);
                         this.activate_doc(i);
+                        this.begin_tab_drag(group, i, e.position.x.0, e.position.y.0);
                         cx.notify();
                     }),
                 )
@@ -2362,10 +2671,17 @@ impl Workbench {
                     )
                     .child(icons::icon(icons::CLOSE)),
             );
-            bar = bar.child(tab);
+            scroll = scroll.child(tab);
+            visual += 1;
         }
-        bar = bar.child(div().class("tabs-spacer"));
-        bar.child(self.render_tab_actions(group, active_idx, cx))
+        if drop_index == Some(visual) {
+            scroll = scroll.child(div().class("tab-drop-marker"));
+        }
+        div()
+            .id(format!("tabs-bar-{group}"))
+            .class(bar_class)
+            .child(scroll)
+            .child(self.render_tab_actions(group, active_idx, cx))
     }
 
     fn render_tab_actions(
@@ -2504,12 +2820,29 @@ impl Workbench {
             }))
     }
 
-    fn render_tabs(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut bar = div().class("tabs-bar");
+    fn render_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let drop_index = self.tab_drag.as_ref().and_then(|drag| {
+            (drag.active && drag.drop_group == Some(0))
+                .then_some(drag.drop_index)
+                .flatten()
+        });
+        let bar_class = if drop_index.is_some() {
+            "tabs-bar drop-target"
+        } else {
+            "tabs-bar"
+        };
+        self.reveal_pending_tab(window, 0, false, cx);
+        let mut scroll = div().id("tabs-scroll-0").class("tabs-scroll");
         let settings_open = self.settings_open;
+        let keybindings_open = self.keybindings_open;
         let webview_active = self.active_webview.is_some();
+        let mut visual = 0usize;
         for i in 0..self.docs.len() {
-            let active = !settings_open && !webview_active && self.active == Some(i);
+            if drop_index == Some(visual) {
+                scroll = scroll.child(div().class("tab-drop-marker"));
+            }
+            let active =
+                !settings_open && !keybindings_open && !webview_active && self.active == Some(i);
             let name = self.doc_display_name(i);
             let dirty = self.docs[i].doc.dirty;
             let lang = self.docs[i].doc.language;
@@ -2520,10 +2853,13 @@ impl Workbench {
                 .class(class)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                         this.settings_open = false;
+                        this.keybindings_open = false;
+                        this.keybinding_recording = None;
                         this.active_webview = None;
                         this.activate_doc(i);
+                        this.begin_tab_drag(0, i, e.position.x.0, e.position.y.0);
                         cx.notify();
                     }),
                 )
@@ -2531,6 +2867,8 @@ impl Workbench {
                     move |this, e: &ContextMenuEvent, _, cx| {
                         cx.stop_propagation();
                         this.settings_open = false;
+                        this.keybindings_open = false;
+                        this.keybinding_recording = None;
                         this.active_webview = None;
                         this.activate_doc(i);
                         this.context_menu = Some(super::ContextMenuState {
@@ -2562,11 +2900,15 @@ impl Workbench {
                     )
                     .child(icons::icon(icons::CLOSE)),
             );
-            bar = bar.child(tab);
+            scroll = scroll.child(tab);
+            visual += 1;
+        }
+        if drop_index == Some(visual) {
+            scroll = scroll.child(div().class("tab-drop-marker"));
         }
         if settings_open {
             let class = if settings_open { "tab active" } else { "tab" };
-            bar = bar.child(
+            scroll = scroll.child(
                 div()
                     .id("tab-settings")
                     .class(class)
@@ -2596,18 +2938,49 @@ impl Workbench {
                     ),
             );
         }
+        if keybindings_open {
+            scroll = scroll.child(
+                div()
+                    .id("tab-keybindings")
+                    .class("tab active")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_keybindings_view(cx);
+                        }),
+                    )
+                    .child(div().class("tab-top"))
+                    .child(div().class("icon").child(icons::icon(icons::KEYBOARD)))
+                    .child(span().class("tab-name").child("Keyboard Shortcuts"))
+                    .child(
+                        div()
+                            .id("tab-close-keybindings")
+                            .class("tab-close")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_keybindings_view(cx);
+                                }),
+                            )
+                            .child(icons::icon(icons::CLOSE)),
+                    ),
+            );
+        }
         let webviews: Vec<(String, String)> = self
             .ext_webviews
             .values()
             .map(|panel| (panel.id.clone(), panel.title.clone()))
             .collect();
         for (panel_id, title) in webviews {
-            let active = !settings_open && self.active_webview.as_deref() == Some(panel_id.as_str());
+            let active = !settings_open
+                && !keybindings_open
+                && self.active_webview.as_deref() == Some(panel_id.as_str());
             let class = if active { "tab active" } else { "tab" };
             let pid_click = panel_id.clone();
             let pid_menu = panel_id.clone();
             let pid_close = panel_id.clone();
-            bar = bar.child(
+            scroll = scroll.child(
                 div()
                     .id(format!("tab-webview-{panel_id}"))
                     .class(class)
@@ -2655,13 +3028,16 @@ impl Workbench {
                     ),
             );
         }
-        bar = bar.child(div().class("tabs-spacer"));
-        let tab_doc = if settings_open || self.active_webview.is_some() {
+        let tab_doc = if settings_open || keybindings_open || self.active_webview.is_some() {
             None
         } else {
             self.active
         };
-        bar.child(self.render_tab_actions(0, tab_doc, cx))
+        div()
+            .id("tabs-bar-0")
+            .class(bar_class)
+            .child(scroll)
+            .child(self.render_tab_actions(0, tab_doc, cx))
     }
 
     fn scope_symbol_header(line: &str) -> Option<String> {
@@ -2869,7 +3245,8 @@ impl Workbench {
         let vp_w = self.geom.vp_w;
         let vp_h = self.geom.vp_h;
         let show_cursor = focused && matches!(self.focus, FocusArea::Editor | FocusArea::Find);
-        let line_numbers = self.settings.line_numbers;
+        let line_numbers =
+            self.doc_bool_setting(idx, "editor.lineNumbers", self.settings.line_numbers);
 
         let find_open = self.find.open;
         let find_focus = self.focus == FocusArea::Find;
@@ -2877,6 +3254,8 @@ impl Workbench {
         let find_case = self.find.case_sensitive;
         let find_whole_word = self.find.whole_word;
         let find_regex = self.find.regex;
+        let find_in_selection = self.find.in_selection;
+        let find_preserve_case = self.find.preserve_case;
         let find_index = self.find.index;
         let find_replace_open = self.find.replace_open;
         let find_replace = self.find.replace.clone();
@@ -2980,12 +3359,25 @@ impl Workbench {
             if find_count > 0 {
                 find_current = find_index.min(find_count - 1);
                 for (mi, m) in matches.iter().enumerate() {
-                    if m.start.line >= first_line && m.start.line <= last_line {
-                        find_by_line.entry(m.start.line).or_default().push((
-                            m.start.col,
-                            m.end.col,
-                            mi == find_current,
-                        ));
+                    if m.end.line < first_line || m.start.line > last_line {
+                        continue;
+                    }
+                    let line_start = m.start.line.max(first_line);
+                    let line_end = m.end.line.min(last_line);
+                    for line in line_start..=line_end {
+                        let sc = if line == m.start.line { m.start.col } else { 0 };
+                        let ec = if line == m.end.line {
+                            m.end.col
+                        } else {
+                            self.docs[idx].doc.line_len(line)
+                        };
+                        if ec <= sc {
+                            continue;
+                        }
+                        find_by_line
+                            .entry(line)
+                            .or_default()
+                            .push((sc, ec, mi == find_current));
                     }
                 }
             }
@@ -3498,6 +3890,9 @@ impl Workbench {
             let lens_shift_cells: usize = row_lenses.iter().map(code_lens_width).sum();
             let mut lens_x = text_left;
             for (lens_idx, lens) in row_lenses.iter().enumerate() {
+                if lens.command.is_empty() {
+                    continue;
+                }
                 let command = lens.command.clone();
                 let arguments = lens.arguments.clone();
                 let title = format!("▶ {}", lens.title);
@@ -3609,7 +4004,7 @@ impl Workbench {
                     let e = interval[1];
                     while hint_ptr < row_hints.len() && row_hints[hint_ptr].0 <= s {
                         let (_, idx, hint) = row_hints[hint_ptr];
-                        emit_inlay_hint(&mut spans, &mut disp, rv.row, idx, hint);
+                        emit_inlay_hint(&mut spans, &mut disp, rv.row, rv.line, idx, hint, cx);
                         hint_ptr += 1;
                     }
                     if e <= s {
@@ -3649,7 +4044,7 @@ impl Workbench {
                 }
                 while hint_ptr < row_hints.len() && row_hints[hint_ptr].0 <= end_byte {
                     let (_, idx, hint) = row_hints[hint_ptr];
-                    emit_inlay_hint(&mut spans, &mut disp, rv.row, idx, hint);
+                    emit_inlay_hint(&mut spans, &mut disp, rv.row, rv.line, idx, hint, cx);
                     hint_ptr += 1;
                 }
             }
@@ -4155,7 +4550,7 @@ impl Workbench {
         self.docs[idx].doc_highlights = doc_highlights;
         self.docs[idx].doc_links = doc_links;
         self.docs[idx].color_infos = color_infos;
-        if self.settings.minimap {
+        if self.doc_bool_setting(idx, "editor.minimap.enabled", self.settings.minimap) {
             let minimap = self.render_minimap(idx, group, cx);
             viewport = viewport.child(minimap);
         }
@@ -4200,6 +4595,16 @@ impl Workbench {
                 "find-toggle"
             };
             let regex_class = if find_regex {
+                "find-toggle on"
+            } else {
+                "find-toggle"
+            };
+            let selection_class = if find_in_selection {
+                "find-toggle on"
+            } else {
+                "find-toggle"
+            };
+            let preserve_case_class = if find_preserve_case {
                 "find-toggle on"
             } else {
                 "find-toggle"
@@ -4287,6 +4692,36 @@ impl Workbench {
                                     }),
                                 )
                                 .child(".*"),
+                        )
+                        .child(
+                            div()
+                                .id("find-toggle-selection")
+                                .class(selection_class)
+                                .title("Find in Selection")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_find_in_selection();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Sel"),
+                        )
+                        .child(
+                            div()
+                                .id("find-toggle-preserve-case")
+                                .class(preserve_case_class)
+                                .title("Preserve Case")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_find_preserve_case();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("AB"),
                         )
                         .child(
                             div()
@@ -4519,6 +4954,9 @@ mod tests {
             padding_left: true,
             padding_right: false,
             tooltip: String::new(),
+            text_edits: Vec::new(),
+            command: None,
+            data: None,
         };
         let hints = vec![hint];
         assert_eq!(inlay_shift_before(&hints, 0, 2), 0);

@@ -4328,12 +4328,16 @@ impl Workbench {
                     .filter(|text| !text.is_empty())
                     .unwrap_or_else(|| "Type a value and press Enter".to_string());
                 self.cancel_ext_ui_prompts();
+                let cursor = default.chars().count();
                 self.overlay = Overlay::Input(super::InputState {
                     title,
                     value: default,
+                    cursor,
+                    anchor: None,
                     placeholder,
                     purpose: InputPurpose::DebugLaunchInput,
                     password: input.password,
+                    validation_message: None,
                 });
                 self.focus = FocusArea::Input;
             }
@@ -4775,6 +4779,12 @@ impl Workbench {
                 root.join(path)
             }
         });
+        let problem_matchers = task
+            .problem_matchers
+            .iter()
+            .filter(|def| !def.name.is_empty())
+            .map(|def| def.name.clone())
+            .collect();
         crate::services::exthost::ExtTaskExecution {
             name: task.label,
             source: "tasks.json".to_string(),
@@ -4792,8 +4802,8 @@ impl Workbench {
             shell_path: task.shell_path.as_deref().map(sub),
             shell_args: task.shell_args.iter().map(|arg| sub(arg)).collect(),
             is_background: task.is_background,
-            problem_matchers: Vec::new(),
-            problem_matcher_defs: Vec::new(),
+            problem_matchers,
+            problem_matcher_defs: task.problem_matchers,
         }
     }
 

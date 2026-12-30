@@ -3,11 +3,32 @@
 ## CLI
 
 ```text
-bucode [PATH]                         Open a file or folder
-bucode --screenshot FILE [--state S]  Render a headless PNG
-bucode --version                      Print version
-bucode --help                         Show help
+bucode [PATH ...]                         Open files or a folder
+bucode --goto FILE:LINE[:COLUMN]          Open a file at a line/column
+bucode --diff FILE1 FILE2                 Compare two files
+bucode --merge PATH1 PATH2 BASE RESULT    Three-way merge into RESULT
+bucode -w, --wait                         Wait for opened files to close
+bucode -n, --new-window                   Force a new window
+bucode -r, --reuse-window                 Reuse an existing window
+bucode --user-data-dir DIR                User config/state directory
+bucode --extensions-dir DIR               Extension root directory
+bucode --disable-extensions               Disable all installed extensions
+bucode --disable-extension ID             Disable one extension for this session
+bucode --profile NAME                     Named profile under the user data dir
+bucode --status                           Print startup diagnostics
+bucode --screenshot FILE [--state S]      Render a headless PNG
+bucode --version                          Print version
+bucode --help                             Show help
 ```
+
+Multiple positional files open as tabs. `--user-data-dir` and `--profile`
+select where settings, keybindings, and session state are read/written;
+`--extensions-dir` overrides the extension root and `--disable-extensions` /
+`--disable-extension` suppress activation for this session without changing
+persisted extension state. `--diff`/`--merge`, `--wait`, `--new-window`, and
+`--reuse-window` are accepted for `code` command-line compatibility; the
+diff/merge editor and cross-process single-instance window handoff remain
+separate workbench items.
 
 Screenshot states include `editor`, `palette`, `quickopen`, `find`, `search`,
 `welcome`, `settings`, `extensions`, `scm`, `terminal`, `split`, and `debug`.

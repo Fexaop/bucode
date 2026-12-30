@@ -30,9 +30,47 @@ const SCREENSHOT_STATES: &[&str] = &[
     "chat",
 ];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GotoTarget {
+    pub path: PathBuf,
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based column number.
+    pub column: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffArgs {
+    pub left: PathBuf,
+    pub right: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeArgs {
+    pub path1: PathBuf,
+    pub path2: PathBuf,
+    pub base: PathBuf,
+    pub result: PathBuf,
+}
+
 #[derive(Debug, Default)]
 pub struct Cli {
     pub path: Option<PathBuf>,
+    /// Every positional path in command-line order.
+    pub paths: Vec<PathBuf>,
+    pub goto: bool,
+    pub goto_target: Option<GotoTarget>,
+    pub diff: Option<DiffArgs>,
+    pub merge: Option<MergeArgs>,
+    pub wait: bool,
+    pub new_window: bool,
+    pub reuse_window: bool,
+    pub user_data_dir: Option<PathBuf>,
+    pub extensions_dir: Option<PathBuf>,
+    pub disable_extensions: bool,
+    pub disabled_extensions: Vec<String>,
+    pub profile: Option<String>,
+    pub status: bool,
     pub screenshot: Option<PathBuf>,
     pub state: String,
     pub help: bool,
@@ -50,12 +88,69 @@ fn set_state(cli: &mut Cli, value: String) -> Result<(), String> {
     Ok(())
 }
 
-fn set_path(cli: &mut Cli, value: String) -> Result<(), String> {
-    if cli.path.is_some() {
-        return Err(format!("unexpected extra argument: {value}"));
+fn parse_goto_spec(spec: &str) -> Option<(PathBuf, usize, Option<usize>)> {
+    let (rest, last) = spec.rsplit_once(':')?;
+    let last: usize = last.parse().ok()?;
+    if last == 0 {
+        return None;
     }
-    cli.path = Some(PathBuf::from(value));
+    if let Some((path, line_text)) = rest.rsplit_once(':') {
+        if let Ok(line) = line_text.parse::<usize>() {
+            if line > 0 && !path.is_empty() {
+                return Some((PathBuf::from(path), line, Some(last)));
+            }
+        }
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    Some((PathBuf::from(rest), last, None))
+}
+
+fn push_path(cli: &mut Cli, raw: String) -> Result<(), String> {
+    let path = if cli.goto && cli.goto_target.is_none() {
+        let Some((path, line, column)) = parse_goto_spec(&raw) else {
+            return Err(format!(
+                "--goto requires a PATH:LINE[:COLUMN] argument, got '{raw}'"
+            ));
+        };
+        cli.goto_target = Some(GotoTarget {
+            path: path.clone(),
+            line,
+            column,
+        });
+        path
+    } else {
+        PathBuf::from(raw)
+    };
+    if cli.path.is_none() {
+        cli.path = Some(path.clone());
+    }
+    cli.paths.push(path);
     Ok(())
+}
+
+fn take_value<I>(args: &mut I, flag: &str, what: &str) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    let value = args
+        .next()
+        .ok_or_else(|| format!("{flag} requires a {what} argument"))?;
+    if value.is_empty() || value.starts_with('-') {
+        return Err(format!("{flag} requires a {what} argument"));
+    }
+    Ok(value)
+}
+
+fn resolve_dir(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    }
 }
 
 pub fn parse_cli_from<I, S>(args: I) -> Result<Cli, String>
@@ -71,7 +166,7 @@ where
     let mut positional_only = false;
     while let Some(arg) = args.next() {
         if positional_only {
-            set_path(&mut cli, arg)?;
+            push_path(&mut cli, arg)?;
             continue;
         }
         if arg == "--" {
@@ -80,20 +175,55 @@ where
         }
         match arg.as_str() {
             "--help" | "-h" => cli.help = true,
-            "--version" | "-V" => cli.version = true,
+            "--version" | "-V" | "-v" => cli.version = true,
+            "--wait" | "-w" => cli.wait = true,
+            "--new-window" | "-n" => cli.new_window = true,
+            "--reuse-window" | "-r" => cli.reuse_window = true,
+            "--goto" | "-g" => cli.goto = true,
+            "--disable-extensions" => cli.disable_extensions = true,
+            "--status" | "-s" => cli.status = true,
+            "--disable-extension" => {
+                let value = take_value(&mut args, "--disable-extension", "EXTENSION")?;
+                cli.disabled_extensions.push(value);
+            }
+            "--user-data-dir" => {
+                let value = take_value(&mut args, "--user-data-dir", "DIR")?;
+                cli.user_data_dir = Some(resolve_dir(PathBuf::from(value)));
+            }
+            "--extensions-dir" => {
+                let value = take_value(&mut args, "--extensions-dir", "DIR")?;
+                cli.extensions_dir = Some(resolve_dir(PathBuf::from(value)));
+            }
+            "--profile" | "--profiles" => {
+                let value = take_value(&mut args, "--profile", "NAME")?;
+                cli.profile = Some(value);
+            }
+            "--diff" | "-d" => {
+                let left = take_value(&mut args, "--diff", "FILE")?;
+                let right = take_value(&mut args, "--diff", "FILE")?;
+                cli.diff = Some(DiffArgs {
+                    left: PathBuf::from(left),
+                    right: PathBuf::from(right),
+                });
+            }
+            "--merge" | "-m" => {
+                let path1 = take_value(&mut args, "--merge", "PATH")?;
+                let path2 = take_value(&mut args, "--merge", "PATH")?;
+                let base = take_value(&mut args, "--merge", "BASE")?;
+                let result = take_value(&mut args, "--merge", "RESULT")?;
+                cli.merge = Some(MergeArgs {
+                    path1: PathBuf::from(path1),
+                    path2: PathBuf::from(path2),
+                    base: PathBuf::from(base),
+                    result: PathBuf::from(result),
+                });
+            }
             "--screenshot" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--screenshot requires a FILE argument".to_string())?;
-                if value.is_empty() || value.starts_with('-') {
-                    return Err("--screenshot requires a FILE argument".to_string());
-                }
+                let value = take_value(&mut args, "--screenshot", "FILE")?;
                 cli.screenshot = Some(PathBuf::from(value));
             }
             "--state" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--state requires a STATE argument".to_string())?;
+                let value = take_value(&mut args, "--state", "STATE")?;
                 set_state(&mut cli, value)?;
             }
             other if other.starts_with("--screenshot=") => {
@@ -107,10 +237,31 @@ where
                 let value = &other["--state=".len()..];
                 set_state(&mut cli, value.to_string())?;
             }
+            other if other.starts_with("--user-data-dir=") => {
+                let value = &other["--user-data-dir=".len()..];
+                if value.is_empty() {
+                    return Err("--user-data-dir requires a DIR argument".to_string());
+                }
+                cli.user_data_dir = Some(resolve_dir(PathBuf::from(value)));
+            }
+            other if other.starts_with("--extensions-dir=") => {
+                let value = &other["--extensions-dir=".len()..];
+                if value.is_empty() {
+                    return Err("--extensions-dir requires a DIR argument".to_string());
+                }
+                cli.extensions_dir = Some(resolve_dir(PathBuf::from(value)));
+            }
+            other if other.starts_with("--profile=") => {
+                let value = &other["--profile=".len()..];
+                if value.is_empty() {
+                    return Err("--profile requires a NAME argument".to_string());
+                }
+                cli.profile = Some(value.to_string());
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option {other}"));
             }
-            other => set_path(&mut cli, other.to_string())?,
+            other => push_path(&mut cli, other.to_string())?,
         }
     }
     Ok(cli)
@@ -132,7 +283,20 @@ pub fn print_help() {
         "{APP_NAME} {VERSION} — a native code editor built on BUI
 
 USAGE:
-    bucode [PATH]                 open a file or folder (default: current folder)
+    bucode [PATH ...]             open files or a folder (default: current folder)
+    bucode --goto FILE:LINE[:COL] open a file at a line and optional column
+    bucode --diff FILE1 FILE2     compare two files
+    bucode --merge PATH1 PATH2 BASE RESULT
+                                  three-way merge into RESULT
+    bucode --wait | -w            wait for the opened files to be closed
+    bucode --new-window | -n      force a new window
+    bucode --reuse-window | -r    reuse an existing window
+    bucode --user-data-dir DIR    store user config and state in DIR
+    bucode --extensions-dir DIR   load and install extensions from DIR
+    bucode --disable-extensions   disable all installed extensions
+    bucode --disable-extension ID disable one extension for this session
+    bucode --profile NAME         use a named profile under the user data dir
+    bucode --status               print startup diagnostics
     bucode --screenshot FILE [--state STATE] [PATH]
                                   render headlessly to a PNG
                                   states: editor, palette, quickopen, find, select, search, light, welcome,
@@ -198,6 +362,82 @@ fn initial_path(cli: &Cli) -> Option<PathBuf> {
     std::env::current_dir().ok()
 }
 
+fn effective_config_dir(cli: &Cli) -> Option<PathBuf> {
+    let base = cli
+        .user_data_dir
+        .clone()
+        .or_else(|| std::env::var("BUCODE_CONFIG_DIR").ok().map(PathBuf::from));
+    match (&base, &cli.profile) {
+        (Some(base), Some(profile)) => Some(base.join("profiles").join(sanitize_profile(profile))),
+        (Some(base), None) => Some(base.clone()),
+        (None, Some(profile)) => Some(
+            crate::model::settings::config_dir()
+                .join("profiles")
+                .join(sanitize_profile(profile)),
+        ),
+        (None, None) => None,
+    }
+}
+
+fn sanitize_profile(profile: &str) -> String {
+    let cleaned: String = profile
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn cli_startup_paths(cli: &Cli) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(diff) = &cli.diff {
+        paths.push(diff.left.clone());
+        paths.push(diff.right.clone());
+    } else if let Some(merge) = &cli.merge {
+        paths.push(merge.result.clone());
+    } else {
+        paths.extend(cli.paths.iter().cloned());
+    }
+    if let Some(target) = &cli.goto_target {
+        if paths.is_empty() {
+            paths.push(target.path.clone());
+        }
+    }
+    paths
+}
+
+fn print_status(cli: &Cli) {
+    let config = effective_config_dir(cli).unwrap_or_else(crate::model::settings::config_dir);
+    let extensions = cli
+        .extensions_dir
+        .clone()
+        .unwrap_or_else(|| config.join("extensions"));
+    println!("{APP_NAME} {VERSION}");
+    println!("user-data-dir: {}", config.display());
+    println!("extensions-dir: {}", extensions.display());
+    println!(
+        "extensions: {}",
+        if cli.disable_extensions {
+            "disabled"
+        } else {
+            "enabled"
+        }
+    );
+    if let Some(profile) = &cli.profile {
+        println!("profile: {profile}");
+    }
+}
+
 fn window_options(width: f32, height: f32) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -233,11 +473,38 @@ pub fn run() {
         screenshot_mode(&cli, &out);
         return;
     }
+    if cli.status {
+        print_status(&cli);
+        return;
+    }
     let initial = initial_path(&cli);
+    let config = effective_config_dir(&cli);
+    let startup = cli_startup_paths(&cli);
+    let goto = cli.goto_target.clone();
+    let extensions_dir = cli.extensions_dir.clone();
+    let disable_extensions = cli.disable_extensions;
+    let disabled_extensions = cli.disabled_extensions.clone();
     Application::new().run(move |cx| {
         let opts = window_options(1360.0, 860.0);
         let initial = initial.clone();
-        let _ = cx.open_window(opts, |_, cx| cx.new(|_| Workbench::new(initial.as_deref())));
+        let config = config.clone();
+        let startup = startup.clone();
+        let goto = goto.clone();
+        let extensions_dir = extensions_dir.clone();
+        let disabled_extensions = disabled_extensions.clone();
+        let _ = cx.open_window(opts, |_, cx| {
+            cx.new(|_| {
+                let mut wb = Workbench::new_with_config(initial.as_deref(), config);
+                wb.extensions_dir = extensions_dir;
+                wb.disable_extensions = disable_extensions;
+                wb.disabled_extensions_cli = disabled_extensions;
+                wb.open_startup_paths(&startup);
+                if let Some(target) = goto.as_ref() {
+                    wb.open_file_at(&target.path, target.line, target.column);
+                }
+                wb
+            })
+        });
     });
 }
 
@@ -267,8 +534,11 @@ fn write_png(
 fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
     let initial = initial_path(cli);
     let state = cli.state.clone();
-    let config = std::env::temp_dir().join(format!("bucode-screenshot-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&config);
+    let config = effective_config_dir(cli).unwrap_or_else(|| {
+        let config = std::env::temp_dir().join(format!("bucode-screenshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&config);
+        config
+    });
     if state == "light" {
         let user = config.join("User");
         let _ = std::fs::create_dir_all(&user);
@@ -277,11 +547,31 @@ fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
             "{\n    \"workbench.colorTheme\": \"Light Modern\"\n}\n",
         );
     }
+    let startup = cli_startup_paths(cli);
+    let goto = cli.goto_target.clone();
+    let extensions_dir = cli.extensions_dir.clone();
+    let disable_extensions = cli.disable_extensions;
+    let disabled_extensions = cli.disabled_extensions.clone();
     Application::headless().run(move |cx| {
         let opts = window_options(1440.0, 900.0);
+        let startup = startup.clone();
+        let goto = goto.clone();
+        let config = config.clone();
+        let extensions_dir = extensions_dir.clone();
+        let disabled_extensions = disabled_extensions.clone();
         let handle = cx
             .open_window(opts, |_, cx| {
-                cx.new(|_| Workbench::new_with_config(initial.as_deref(), Some(config)))
+                cx.new(|_| {
+                    let mut wb = Workbench::new_with_config(initial.as_deref(), Some(config));
+                    wb.extensions_dir = extensions_dir;
+                    wb.disable_extensions = disable_extensions;
+                    wb.disabled_extensions_cli = disabled_extensions;
+                    wb.open_startup_paths(&startup);
+                if let Some(target) = goto.as_ref() {
+                    wb.open_file_at(&target.path, target.line, target.column);
+                }
+                    wb
+                })
             })
             .unwrap();
         let w = handle.id;
@@ -768,6 +1058,7 @@ mod tests {
         assert_eq!(cli.screenshot, Some(PathBuf::from("out.png")));
         assert_eq!(cli.state, "palette");
         assert_eq!(cli.path, Some(PathBuf::from("src")));
+        assert_eq!(cli.paths, vec![PathBuf::from("src")]);
         assert!(!cli.help && !cli.version);
 
         let cli = parse(&["--screenshot=out.png", "--state=find", "--", "-dash"]).unwrap();
@@ -778,6 +1069,101 @@ mod tests {
         let cli = parse(&["--help", "--version"]).unwrap();
         assert!(cli.help && cli.version);
         assert_eq!(cli.state, "editor");
+
+        let cli = parse(&["a.rs", "b.rs", "c.rs"]).unwrap();
+        assert_eq!(cli.path, Some(PathBuf::from("a.rs")));
+        assert_eq!(
+            cli.paths,
+            vec![
+                PathBuf::from("a.rs"),
+                PathBuf::from("b.rs"),
+                PathBuf::from("c.rs")
+            ]
+        );
+    }
+
+    #[test]
+    fn cli_parses_code_compatible_workflow_flags() {
+        let cli = parse(&["--goto", "src/main.rs:12:4"]).unwrap();
+        assert!(cli.goto);
+        assert_eq!(
+            cli.goto_target,
+            Some(GotoTarget {
+                path: PathBuf::from("src/main.rs"),
+                line: 12,
+                column: Some(4),
+            })
+        );
+        assert_eq!(cli.path, Some(PathBuf::from("src/main.rs")));
+
+        let cli = parse(&["-g", "a.rs:3"]).unwrap();
+        assert_eq!(
+            cli.goto_target,
+            Some(GotoTarget {
+                path: PathBuf::from("a.rs"),
+                line: 3,
+                column: None,
+            })
+        );
+
+        let cli = parse(&["--diff", "old.rs", "new.rs", "-w", "-n"]).unwrap();
+        assert_eq!(
+            cli.diff,
+            Some(DiffArgs {
+                left: PathBuf::from("old.rs"),
+                right: PathBuf::from("new.rs"),
+            })
+        );
+        assert!(cli.wait && cli.new_window);
+
+        let cli = parse(&[
+            "--merge",
+            "a.rs",
+            "b.rs",
+            "base.rs",
+            "result.rs",
+            "--reuse-window",
+            "-r",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.merge,
+            Some(MergeArgs {
+                path1: PathBuf::from("a.rs"),
+                path2: PathBuf::from("b.rs"),
+                base: PathBuf::from("base.rs"),
+                result: PathBuf::from("result.rs"),
+            })
+        );
+        assert!(cli.reuse_window);
+
+        let cli = parse(&[
+            "--user-data-dir",
+            "/tmp/bucode-data",
+            "--extensions-dir=/tmp/bucode-ext",
+            "--disable-extensions",
+            "--disable-extension",
+            "acme.one",
+            "--profile",
+            "work",
+            "--status",
+        ])
+        .unwrap();
+        assert_eq!(cli.user_data_dir, Some(PathBuf::from("/tmp/bucode-data")));
+        assert_eq!(cli.extensions_dir, Some(PathBuf::from("/tmp/bucode-ext")));
+        assert!(cli.disable_extensions);
+        assert_eq!(cli.disabled_extensions, vec!["acme.one".to_string()]);
+        assert_eq!(cli.profile.as_deref(), Some("work"));
+        assert!(cli.status);
+    }
+
+    #[test]
+    fn cli_resolves_user_data_dir_and_profile_paths() {
+        let cli = parse(&["--user-data-dir", "/tmp/base", "--profile", "my work!"]).unwrap();
+        let dir = effective_config_dir(&cli).unwrap();
+        assert_eq!(dir, PathBuf::from("/tmp/base").join("profiles").join("my_work"));
+        assert_eq!(sanitize_profile("  "), "default");
+        assert_eq!(sanitize_profile("../bad"), "bad");
     }
 
     #[test]
@@ -788,6 +1174,10 @@ mod tests {
         assert!(parse(&["--state"]).unwrap_err().contains("STATE"));
         assert!(parse(&["--state", "bogus"]).unwrap_err().contains("unknown state"));
         assert!(parse(&["--nope"]).unwrap_err().contains("unknown option"));
-        assert!(parse(&["one", "two"]).unwrap_err().contains("unexpected extra argument"));
+        assert!(parse(&["--diff", "one"]).unwrap_err().contains("FILE"));
+        assert!(parse(&["--merge", "a", "b"]).unwrap_err().contains("--merge"));
+        assert!(parse(&["--goto", "no-line"]).unwrap_err().contains("PATH:LINE"));
+        assert!(parse(&["--user-data-dir"]).unwrap_err().contains("DIR"));
+        assert!(parse(&["--profile="]).unwrap_err().contains("NAME"));
     }
 }

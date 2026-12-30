@@ -3185,6 +3185,353 @@ fn panel_problems_output_and_terminal_end_to_end() {
 }
 
 #[test]
+fn output_channels_select_filter_timestamp_level_and_clear() {
+    let dir = temp_dir("output-channels");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("output-channels");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            wb.write_output_channel("WbOut", "wb one\nwb two\n");
+            wb.write_output_channel("Ext Log", "partial");
+            wb.write_output_channel("Ext Log", " done\n[error] boom\n");
+            wb.write_output_channel("Ext Log", "[info] ready\n");
+            wb.panel_visible = true;
+            wb.panel_tab = bucode::workbench::PanelTab::Output;
+            wb.select_output_channel("Ext Log");
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "panel-tab-output").is_some());
+        {
+            let wb = wb(&h, cx);
+            let names: Vec<&str> = wb
+                .output_channels
+                .iter()
+                .map(|channel| channel.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["Extension Host", "WbOut", "Ext Log"]);
+            assert_eq!(wb.active_output_channel_name(), "Ext Log");
+            assert_eq!(
+                wb.output_display_lines(),
+                vec!["partial done", "[error] boom", "[info] ready"]
+            );
+            // The legacy flat mirror remains populated for diagnostics/tests.
+            assert!(wb
+                .lsp_output
+                .iter()
+                .any(|line| line == "[Ext Log] partial done"));
+        }
+
+        // Open the channel picker from the panel header and select WbOut.
+        let header_click = |cx: &mut App, id: &str| {
+            let bounds = cx
+                .element_bounds(w, id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(
+                w,
+                bounds.origin.x + bounds.size.width / 2.0,
+                bounds.origin.y + bounds.size.height / 2.0,
+            );
+        };
+        header_click(cx, "panel-output-channel");
+        cx.draw(w);
+        assert!(wb(&h, cx).output_channel_menu_open);
+        let wb_idx = wb(&h, cx)
+            .output_channels
+            .iter()
+            .position(|channel| channel.name == "WbOut")
+            .unwrap();
+        let item = cx
+            .element_bounds(w, &format!("output-channel-{wb_idx}"))
+            .expect("WbOut channel menu row");
+        cx.simulate_click(
+            w,
+            item.origin.x + item.size.width / 2.0,
+            item.origin.y + item.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.output_channel_menu_open);
+            assert_eq!(wb.active_output_channel, "WbOut");
+            assert_eq!(wb.output_display_lines(), vec!["wb one", "wb two"]);
+        }
+
+        // The filter action opens the input overlay and narrows visible lines.
+        header_click(cx, "panel-output-filter");
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Input(state) if state.purpose == InputPurpose::OutputFilter
+        ));
+        type_str(cx, w, "two");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.output_filter, "two");
+            assert_eq!(wb.output_display_lines(), vec!["wb two"]);
+        }
+        assert!(cx.element_bounds(w, "output-filter-banner").is_some());
+
+        // Timestamp toggle prefixes rendered lines with UTC HH:MM:SS.
+        header_click(cx, "panel-output-timestamps");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.output_timestamps);
+            let lines = wb.output_display_lines();
+            assert_eq!(lines.len(), 1);
+            let (stamp, rest) = lines[0].split_once(' ').expect("timestamp prefix");
+            assert!(rest == "wb two");
+            assert_eq!(stamp.len(), 8);
+            assert_eq!(stamp.chars().filter(|c| *c == ':').count(), 2);
+        }
+
+        // Level filter cycles from All to Errors and hides non-error lines.
+        h.update(cx, |wb, _, cx| {
+            wb.select_output_channel("Ext Log");
+            wb.output_filter.clear();
+            wb.output_timestamps = false;
+            cx.notify();
+        });
+        cx.draw(w);
+        header_click(cx, "panel-output-level");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.output_level_filter,
+                bucode::workbench::OutputLevelFilter::Error
+            );
+            assert_eq!(wb.output_display_lines(), vec!["[error] boom"]);
+        }
+
+        // Clearing the active channel leaves other channel buffers intact.
+        header_click(cx, "panel-output-clear");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.active_output_channel_is_empty());
+            assert_eq!(wb.output_display_lines(), Vec::<String>::new());
+            let wbout = wb
+                .output_channels
+                .iter()
+                .find(|channel| channel.name == "WbOut")
+                .unwrap();
+            assert_eq!(wbout.entries.len(), 2);
+        }
+
+        // Full partial-write batching and bounded buffers are covered by the
+        // output module's unit tests; here verify a reveal/clear round trip.
+        h.update(cx, |wb, _, cx| {
+            wb.write_output_channel("Ext Log", "fresh line\n");
+            cx.notify();
+        });
+        cx.draw(w);
+        assert_eq!(
+            cx.element_bounds(w, "output-line-0").is_some(),
+            false,
+            "level filter should still hide the info line"
+        );
+        h.update(cx, |wb, _, cx| {
+            wb.output_level_filter = bucode::workbench::OutputLevelFilter::All;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "output-line-0").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn notification_center_history_filter_suppression_persistence_and_progress() {
+    let dir = temp_dir("notifications");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("notifications");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let mut info_id_slot = None;
+        h.update(cx, |wb, _, cx| {
+            let id = wb
+                .show_notification("info", "Saved layout", "Core")
+                .expect("visible notification");
+            info_id_slot = Some(id);
+            assert!(
+                wb.show_notification("warning", "Disk almost full", "Core")
+                    .is_some()
+            );
+            assert!(
+                wb.show_notification("error", "Build failed", "Core")
+                    .is_some()
+            );
+            wb.ext_progress.insert(
+                42,
+                bucode::workbench::ExtProgressState {
+                    title: "Indexing".into(),
+                    message: "scanning".into(),
+                    value: Some(0.5),
+                    cancellable: true,
+                    location: "notification".into(),
+                },
+            );
+            cx.notify();
+        });
+        let info_id = info_id_slot.expect("notification id");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.notification_center.records.len(), 3);
+            assert_eq!(wb.notification_center.unread, 3);
+            assert_eq!(wb.notifications.len(), 3);
+        }
+        assert!(cx.element_bounds(w, "progress-42").is_some());
+        assert!(cx.element_bounds(w, "progress-cancel-42").is_some());
+        assert!(cx.element_bounds(w, "status-progress-42").is_none());
+        assert!(cx.element_bounds(w, "status-notifications").is_some());
+
+        // The status bar bell opens the notification center and marks history
+        // read; every toast is mirrored into the center.
+        let click = |cx: &mut App, id: &str| {
+            let b = cx
+                .element_bounds(w, id)
+                .unwrap_or_else(|| panic!("missing element {id}"));
+            cx.simulate_click(
+                w,
+                b.origin.x + b.size.width / 2.0,
+                b.origin.y + b.size.height / 2.0,
+            );
+        };
+        click(cx, "status-notifications");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.notification_center.open);
+            assert_eq!(wb.notification_center.unread, 0);
+            assert!(wb.notification_center.records.iter().all(|r| r.read));
+        }
+        assert!(cx.element_bounds(w, "notification-center").is_some());
+        assert!(cx
+            .element_bounds(w, &format!("notification-center-{info_id}"))
+            .is_some());
+
+        // Severity filter cycles All -> Errors -> Warnings -> Info -> All.
+        click(cx, "notification-center-filter");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).notification_center.filter,
+            bucode::workbench::NotificationFilter::Errors
+        );
+        assert_eq!(
+            wb(&h, cx)
+                .notification_center
+                .visible_records()
+                .iter()
+                .map(|r| r.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Build failed"]
+        );
+        click(cx, "notification-center-filter");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx)
+                .notification_center
+                .visible_records()
+                .iter()
+                .map(|r| r.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Disk almost full"]
+        );
+        click(cx, "notification-center-filter");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx)
+                .notification_center
+                .visible_records()
+                .iter()
+                .map(|r| r.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Saved layout"]
+        );
+        click(cx, "notification-center-filter");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).notification_center.filter,
+            bucode::workbench::NotificationFilter::All
+        );
+
+        // "Don't Show Again" removes the history entry and toast, writes the
+        // persisted mute list, and suppresses future matching notifications.
+        click(cx, &format!("notification-center-{info_id}-mute"));
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.notification_is_suppressed("Core", "info", "Saved layout"));
+            assert!(wb
+                .notification_center
+                .records
+                .iter()
+                .all(|r| r.id != info_id));
+            assert!(wb
+                .notifications
+                .iter()
+                .all(|n| n.text != "Saved layout"));
+        }
+        let state_path = bucode::workbench::notifications_state_path(&cfg);
+        let state = std::fs::read_to_string(&state_path).expect("notification state file");
+        assert!(state.contains("Saved layout"));
+        h.update(cx, |wb, _, cx| {
+            assert!(wb
+                .show_notification("info", "Saved layout", "Core")
+                .is_none());
+            assert!(wb
+                .show_notification("info", "Still shown", "Core")
+                .is_some());
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx)
+            .notification_center
+            .records
+            .iter()
+            .any(|r| r.message == "Still shown"));
+
+        // Clear All empties history and active toasts.
+        click(cx, "notification-center-clear-all");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.notification_center.records.is_empty());
+            assert_eq!(wb.notification_center.unread, 0);
+            assert!(wb.notifications.is_empty());
+        }
+
+        // Progress notification toast hides via its own close control.
+        click(cx, "progress-close-42");
+        cx.draw(w);
+        assert!(wb(&h, cx).ext_progress.is_empty());
+        assert!(cx.element_bounds(w, "progress-42").is_none());
+
+        // Escape closes the center; reloading with the same config restores
+        // persisted suppression choices.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(!wb(&h, cx).notification_center.open);
+        let h2 = open_with_config(cx, Some(&file), &cfg);
+        assert!(wb(&h2, cx).notification_is_suppressed("Core", "info", "Saved layout"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn watcher_reloads_tree_and_external_file() {
     let dir = temp_dir("watch");
     let file = dir.join("a.txt");
@@ -5073,6 +5420,9 @@ exports.activate = function () {
                     padding_left: true,
                     padding_right: true,
                     tooltip: "Parameter hint".into(),
+                    text_edits: Vec::new(),
+                    command: None,
+                    data: None,
                 }
             );
             assert_eq!(
@@ -5085,6 +5435,9 @@ exports.activate = function () {
                     padding_left: true,
                     padding_right: false,
                     tooltip: "Inferred type".into(),
+                    text_edits: Vec::new(),
+                    command: None,
+                    data: None,
                 }
             );
         }
@@ -5229,6 +5582,7 @@ exports.activate = function () {
                     title: "Resolved alpha".into(),
                     command: "codelens.run".into(),
                     arguments: vec![serde_json::json!("resolved")],
+                    data: None,
                 }
             );
             assert_eq!(lenses[1].line, 0);
@@ -9016,6 +9370,110 @@ fn debugger_compound_prelaunch_task_runs_and_gates_launch() {
 }
 
 #[test]
+fn debugger_prelaunch_local_task_problem_matcher_emits_diagnostics() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-prelaunch-matcher");
+    let file = dir.join("main.rs");
+    std::fs::write(&file, "fn line_1() {}\nfn line_2() {}\n").unwrap();
+    let cfg = temp_config("debug-prelaunch-matcher");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let launch = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [{
+            "name": "Alpha",
+            "type": "mock",
+            "request": "launch",
+            "program": "${file}",
+            "preLaunchTask": "Compile",
+            "stopOnEntry": true
+        }]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&launch).unwrap(),
+    )
+    .unwrap();
+    let tasks = serde_json::json!({
+        "version": "2.0.0",
+        "tasks": [{
+            "label": "Compile",
+            "type": "shell",
+            "command": "printf 'main.rs:2:3: error: local matcher problem\\n'",
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": {
+                "owner": "local",
+                "source": "Local Matcher",
+                "fileLocation": ["relative", "${workspaceFolder}"],
+                "pattern": {
+                    "regexp": "^(.+):(\\d+):(\\d+): (error|warning): (.*)$",
+                    "file": 1,
+                    "line": 2,
+                    "column": 3,
+                    "severity": 4,
+                    "message": 5
+                }
+            }
+        }]
+    });
+    std::fs::write(
+        dir.join(".vscode/tasks.json"),
+        serde_json::to_string_pretty(&tasks).unwrap(),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let activity = cx.element_bounds(w, "activity-Run").expect("Run activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        let play = cx.element_bounds(w, "run-start").expect("config play");
+        cx.simulate_click(w, play.origin.x + 8.0, play.origin.y + 8.0);
+        cx.draw(w);
+        let launched = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb
+                    .diagnostics_for(&file)
+                    .iter()
+                    .any(|diag| diag.message == "local matcher problem")
+        });
+        assert!(
+            launched,
+            "local task matcher diagnostics missing: status={:?} visible={:?} diags={:?} terminal={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).panel_visible,
+            wb(&h, cx).diagnostics_for(&file),
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        let wb = wb(&h, cx);
+        let diags = wb.diagnostics_for(&file);
+        assert_eq!(diags.len(), 1, "diagnostics: {diags:?}");
+        let diag = &diags[0];
+        assert_eq!(diag.message, "local matcher problem");
+        assert_eq!(diag.severity_code(), 1);
+        assert_eq!(diag.source.as_deref(), Some("Local Matcher"));
+        assert_eq!(diag.range.start.line, 1);
+        assert_eq!(diag.range.start.character, 2);
+        assert_eq!(wb.workspace_diagnostic_counts(), (1, 0));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn debugger_compound_prelaunch_task_from_extension_provider() {
     use bucode::workbench::DebugStatus;
 
@@ -11325,6 +11783,56 @@ fn workspace_bucode_settings_override_vscode_and_user_settings() {
 }
 
 #[test]
+fn language_specific_settings_apply_to_matching_editors() {
+    let dir = temp_dir("lang-settings");
+    let rust_file = dir.join("a.rs");
+    let js_file = dir.join("b.js");
+    std::fs::write(&rust_file, "fn main() {}\n").unwrap();
+    std::fs::write(&js_file, "const x = 1;\n").unwrap();
+    let cfg = temp_config("lang-settings");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{
+            "editor.wordWrap": "off",
+            "[rust]": {
+                "editor.wordWrap": "on",
+                "editor.lineNumbers": "off",
+                "editor.minimap.enabled": false
+            }
+        }"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&rust_file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.doc_word_wrap(0), "Rust should wrap via [rust] override");
+            assert!(!wb.doc_bool_setting(0, "editor.lineNumbers", true));
+            assert!(!wb.doc_bool_setting(0, "editor.minimap.enabled", true));
+            assert!(wb.docs[0].wrap.is_some());
+        }
+        // Switching to a JavaScript editor uses the base settings.
+        let js = js_file.clone();
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&js);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let idx = wb.active.expect("js active");
+            assert!(!wb.doc_word_wrap(idx));
+            assert!(wb.doc_bool_setting(idx, "editor.lineNumbers", true));
+            assert!(wb.doc_bool_setting(idx, "editor.minimap.enabled", true));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn settings_view_opens_from_bottom_gear_has_scope_search_and_toggles() {
     let dir = temp_dir("settings-ui");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
@@ -11404,6 +11912,332 @@ fn settings_view_opens_from_bottom_gear_has_scope_search_and_toggles() {
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn settings_view_marks_modified_rows_and_resets_scope_values() {
+    let dir = temp_dir("settings-reset");
+    std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    let file = dir.join("a.txt");
+    let cfg = temp_config("settings-reset");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::create_dir_all(dir.join(".bucode")).unwrap();
+    // User uses an alias spelling; workspace uses the canonical key.
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "theme": "Light Modern", "editor.wordWrap": "on" }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".bucode/settings.json"),
+        r#"{ "editor.minimap.enabled": false }"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("preferences.open_settings_ui", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.settings.theme, Theme::Light);
+            assert!(wb.settings.word_wrap);
+            // Workspace override is active even while the UI shows User scope.
+            assert!(!wb.settings.minimap);
+        }
+        assert!(
+            cx.element_bounds(w, "settings-reset-workbench.colorTheme")
+                .is_some(),
+            "alias key should mark color theme modified in User scope"
+        );
+        assert!(cx
+            .element_bounds(w, "settings-reset-editor.wordWrap")
+            .is_some());
+        assert!(cx
+            .element_bounds(w, "settings-reset-editor.minimap.enabled")
+            .is_none());
+
+        // Reset removes the alias key without toggling the row itself.
+        let reset = cx
+            .element_bounds(w, "settings-reset-workbench.colorTheme")
+            .unwrap();
+        cx.simulate_click(w, reset.origin.x + 8.0, reset.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.settings.theme, Theme::Dark);
+            assert!(wb.settings.word_wrap);
+        }
+        let user_text = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(!user_text.contains("theme"), "{user_text}");
+        assert!(user_text.contains("editor.wordWrap"), "{user_text}");
+        assert!(cx
+            .element_bounds(w, "settings-reset-workbench.colorTheme")
+            .is_none());
+
+        // Workspace scope shows its own modified indicator and reset.
+        let scope = cx.element_bounds(w, "settings-scope-workspace").unwrap();
+        cx.simulate_click(w, scope.origin.x + 20.0, scope.origin.y + 10.0);
+        cx.draw(w);
+        assert!(cx
+            .element_bounds(w, "settings-reset-workbench.colorTheme")
+            .is_none());
+        assert!(cx
+            .element_bounds(w, "settings-reset-editor.minimap.enabled")
+            .is_some());
+        let reset = cx
+            .element_bounds(w, "settings-reset-editor.minimap.enabled")
+            .unwrap();
+        cx.simulate_click(w, reset.origin.x + 8.0, reset.origin.y + 8.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).settings.minimap);
+        let ws_text = std::fs::read_to_string(dir.join(".bucode/settings.json")).unwrap();
+        assert!(!ws_text.contains("editor.minimap.enabled"), "{ws_text}");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn keybindings_view_records_searches_conflicts_resets_and_closes() {
+    let dir = temp_dir("keybindings-ui");
+    std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    let file = dir.join("a.txt");
+    let cfg = temp_config("keybindings-ui");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.openGlobalKeybindings", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.keybindings_open);
+            assert!(!wb.settings_open);
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Keybindings);
+        }
+        assert!(cx.element_bounds(w, "tab-keybindings").is_some());
+        assert!(cx.element_bounds(w, "keybindings-page").is_some());
+        assert!(cx.element_bounds(w, "keybindings-search").is_some());
+        assert!(cx.element_bounds(w, "keybindings-list").is_some());
+        assert!(cx.element_bounds(w, "keybindings-row-file.save").is_some());
+        assert_eq!(
+            wb(&h, cx)
+                .keymap
+                .display_for("file.save")
+                .as_deref(),
+            Some("Ctrl+S")
+        );
+
+        // Search filters rows by command id and title.
+        let search = cx.element_bounds(w, "keybindings-search").unwrap();
+        cx.simulate_click(w, search.origin.x + 40.0, search.origin.y + 12.0);
+        cx.draw(w);
+        type_str(cx, w, "file.save");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).keybindings_query, "file.save");
+        assert!(cx.element_bounds(w, "keybindings-row-file.save").is_some());
+        assert!(cx.element_bounds(w, "keybindings-row-preferences.color_theme").is_none());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).keybindings_query, "");
+        assert!(wb(&h, cx).keybindings_open);
+
+        // Record a replacement chord (Ctrl+Shift+K overlaps Delete Line in the editor).
+        let key = cx.element_bounds(w, "keybindings-key-file.save").unwrap();
+        cx.simulate_click(w, key.origin.x + 10.0, key.origin.y + 10.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).keybinding_recording.is_some());
+        assert!(cx.element_bounds(w, "keybindings-recording-banner").is_some());
+        cx.simulate_key_with(w, "", "k", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let recording = wb.keybinding_recording.as_ref().expect("recording");
+            assert_eq!(recording.command, "file.save");
+            assert_eq!(recording.keys.len(), 1);
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(wb(&h, cx).keybinding_recording.is_none());
+        let text = std::fs::read_to_string(cfg.join("User/keybindings.json")).unwrap();
+        assert!(text.contains("\"command\": \"file.save\""), "{text}");
+        assert!(text.to_lowercase().contains("ctrl+shift+k"), "{text}");
+        {
+            let wb = wb(&h, cx);
+            let chord = bucode::model::keymap::Chord::parse("ctrl+shift+k").unwrap();
+            let editor_ctx = bucode::model::keymap::KeyContext {
+                editor_text_focus: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                wb.keymap.lookup(&[chord], &editor_ctx),
+                bucode::model::keymap::Lookup::Exact("file.save".into())
+            );
+        }
+        assert!(cx.element_bounds(w, "keybindings-reset-file.save").is_some());
+        assert!(cx.element_bounds(w, "keybindings-conflict-file.save").is_some());
+
+        // Reset removes the user override and restores the default binding.
+        let reset = cx.element_bounds(w, "keybindings-reset-file.save").unwrap();
+        cx.simulate_click(w, reset.origin.x + 8.0, reset.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let save = bucode::model::keymap::Chord::parse("ctrl+s").unwrap();
+            assert_eq!(
+                wb.keymap.lookup(&[save], &wb.key_context()),
+                bucode::model::keymap::Lookup::Exact("file.save".into())
+            );
+            let palette = bucode::model::keymap::Chord::parse("ctrl+shift+p").unwrap();
+            assert_eq!(
+                wb.keymap.lookup(&[palette], &wb.key_context()),
+                bucode::model::keymap::Lookup::Exact("view.command_palette".into())
+            );
+        }
+        assert!(cx.element_bounds(w, "keybindings-conflict-file.save").is_none());
+        assert!(cx.element_bounds(w, "keybindings-reset-file.save").is_none());
+        let text = std::fs::read_to_string(cfg.join("User/keybindings.json")).unwrap();
+        assert!(!text.contains("\"file.save\""), "{text}");
+
+        // Close the Keyboard Shortcuts tab.
+        let close = cx.element_bounds(w, "tab-close-keybindings").unwrap();
+        cx.simulate_click(w, close.origin.x + 5.0, close.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).keybindings_open);
+        assert!(cx.element_bounds(w, "keybindings-page").is_none());
+        assert!(cx.element_bounds(w, "tab-0").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn quick_input_cursor_selection_and_word_editing() {
+    let dir = temp_dir("quick-input-edit");
+    std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    let file = dir.join("a.txt");
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+
+        // Palette query supports cursor movement, selection replacement and
+        // Home/End/Delete editing.
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "abc");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Left");
+        cx.simulate_key(w, "", "Left");
+        cx.draw(w);
+        type_str(cx, w, "X");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Palette(state) => {
+                    assert_eq!(state.query, "aXbc");
+                    assert_eq!(state.cursor, 2);
+                    assert_eq!(state.anchor, None);
+                }
+                other => panic!("expected palette, got {other:?}"),
+            }
+        }
+
+        // Shift+Left selects backwards; typing replaces the selection.
+        cx.simulate_key_with(w, "", "Left", false, true);
+        cx.simulate_key_with(w, "", "Left", false, true);
+        cx.draw(w);
+        {
+            let Overlay::Palette(state) = &wb(&h, cx).overlay else {
+                panic!("palette closed");
+            };
+            assert_eq!(state.anchor, Some(2));
+            assert_eq!(state.cursor, 0);
+        }
+        type_str(cx, w, "Z");
+        cx.draw(w);
+        {
+            let Overlay::Palette(state) = &wb(&h, cx).overlay else {
+                panic!("palette closed");
+            };
+            assert_eq!(state.query, "Zbc");
+            assert_eq!(state.cursor, 1);
+        }
+        cx.simulate_key(w, "", "End");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Home");
+        cx.simulate_key(w, "", "Delete");
+        cx.draw(w);
+        {
+            let Overlay::Palette(state) = &wb(&h, cx).overlay else {
+                panic!("palette closed");
+            };
+            assert_eq!(state.query, "bc");
+            assert_eq!(state.cursor, 0);
+        }
+        // Ctrl+A selects all; Backspace clears the selection.
+        cx.simulate_key_with(w, "", "a", true, false);
+        cx.draw(w);
+        {
+            let Overlay::Palette(state) = &wb(&h, cx).overlay else {
+                panic!("palette closed");
+            };
+            assert_eq!(state.anchor, Some(0));
+            assert_eq!(state.cursor, 2);
+        }
+        cx.simulate_key(w, "", "BackSpace");
+        cx.draw(w);
+        {
+            let Overlay::Palette(state) = &wb(&h, cx).overlay else {
+                panic!("palette closed");
+            };
+            assert_eq!(state.query, "");
+            assert_eq!(state.cursor, 0);
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+
+        // Input prompts share the same editing behavior and clear validation
+        // messages after an edit.
+        h.update(cx, |wb, _, _| {
+            wb.overlay = Overlay::Input(bucode::workbench::InputState {
+                title: "Open File".to_string(),
+                value: "alpha beta".to_string(),
+                cursor: 10,
+                anchor: None,
+                placeholder: "Path".to_string(),
+                purpose: InputPurpose::OpenFile,
+                password: false,
+                validation_message: Some("Invalid path".to_string()),
+            });
+        });
+        cx.draw(w);
+        // Ctrl+Left moves to the start of "beta", Ctrl+Delete deletes it.
+        cx.simulate_key_with(w, "", "Left", true, false);
+        cx.draw(w);
+        {
+            let Overlay::Input(state) = &wb(&h, cx).overlay else {
+                panic!("input prompt closed");
+            };
+            assert_eq!(state.cursor, 6);
+        }
+        cx.simulate_key_with(w, "", "Delete", true, false);
+        cx.draw(w);
+        {
+            let Overlay::Input(state) = &wb(&h, cx).overlay else {
+                panic!("input prompt closed");
+            };
+            assert_eq!(state.value, "alpha ");
+            assert_eq!(state.validation_message, None);
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -11659,6 +12493,100 @@ fn workspace_search_regex_include_exclude_filters_and_errors() {
             wb(&h, cx).search_results
         );
         assert!(cx.element_bounds(w, "search-error").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn workspace_replace_all_updates_disk_and_reloads_clean_docs() {
+    use bucode::workbench::SearchField;
+
+    let dir = temp_dir("search-replace-all");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let rs = dir.join("src/a.rs");
+    let dirty_file = dir.join("dirty.txt");
+    std::fs::write(&rs, "foo Foo FOO\nfoobar foo\n").unwrap();
+    std::fs::write(&dirty_file, "foo\n").unwrap();
+    let rs = rs.canonicalize().unwrap();
+    let dirty_file = dirty_file.canonicalize().unwrap();
+    let cfg = temp_config("search-replace-all");
+    let timeout = std::time::Duration::from_secs(5);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&rs);
+            wb.load_file(&dirty_file);
+            wb.load_file(&rs);
+            let idx = wb
+                .docs
+                .iter()
+                .position(|open| open.doc.path.as_deref() == Some(dirty_file.as_path()))
+                .expect("dirty doc");
+            wb.docs[idx]
+                .doc
+                .apply_edit(Position::new(0, 0), Position::new(0, 0), "draft ");
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.replaceInFiles", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).search_field, SearchField::Replace);
+        assert!(wb(&h, cx).search_replace_open);
+        assert!(cx.element_bounds(w, "search-replace-box").is_some());
+        assert!(!wb(&h, cx).search_replacing);
+
+        let query_box = cx.element_bounds(w, "search-input-box").unwrap();
+        cx.simulate_click(w, query_box.origin.x + 20.0, query_box.origin.y + 10.0);
+        cx.draw(w);
+        type_str(cx, w, "foo");
+        cx.draw(w);
+        let replace_box = cx.element_bounds(w, "search-replace-box").unwrap();
+        cx.simulate_click(w, replace_box.origin.x + 20.0, replace_box.origin.y + 10.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).search_field, SearchField::Replace);
+        type_str(cx, w, "bar");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).search_replace, "bar");
+
+        let preserve = cx.element_bounds(w, "search-preserve-case").unwrap();
+        cx.simulate_click(w, preserve.origin.x + 4.0, preserve.origin.y + 4.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).search_preserve_case);
+        let replace_all = cx.element_bounds(w, "search-replace-all").unwrap();
+        cx.simulate_click(w, replace_all.origin.x + 4.0, replace_all.origin.y + 4.0);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            !wb.search_replacing && wb.search_searched && !wb.search_running
+        });
+        assert!(
+            got,
+            "replace did not finish: replacing={} searched={} running={} error={:?}",
+            wb(&h, cx).search_replacing,
+            wb(&h, cx).search_searched,
+            wb(&h, cx).search_running,
+            wb(&h, cx).search_error
+        );
+        assert_eq!(
+            std::fs::read_to_string(&rs).unwrap(),
+            "bar Bar BAR\nbarbar bar\n"
+        );
+        assert_eq!(std::fs::read_to_string(&dirty_file).unwrap(), "bar\n");
+        let clean = wb(&h, cx)
+            .docs
+            .iter()
+            .find(|open| open.doc.path.as_deref() == Some(rs.as_path()))
+            .unwrap();
+        assert_eq!(clean.doc.text(), "bar Bar BAR\nbarbar bar\n");
+        assert!(!clean.doc.dirty);
+        let dirty = wb(&h, cx)
+            .docs
+            .iter()
+            .find(|open| open.doc.path.as_deref() == Some(dirty_file.as_path()))
+            .unwrap();
+        assert_eq!(dirty.doc.text(), "draft foo\n");
+        assert!(dirty.doc.dirty);
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
@@ -12290,6 +13218,489 @@ fn split_editor_groups_tabs_focus_resize_and_close() {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
+#[test]
+fn move_editor_commands_change_groups_and_collapse_empty_source() {
+    let dir = temp_dir("move-editor-groups");
+    let a = dir.join("a.py");
+    let b = dir.join("b.py");
+    let c = dir.join("c.py");
+    std::fs::write(&a, "def a():\n    return 1\n").unwrap();
+    std::fs::write(&b, "def b():\n    return 2\n").unwrap();
+    std::fs::write(&c, "def c():\n    return 3\n").unwrap();
+    let cfg = temp_config("move-editor-groups");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+        // Open b.py and c.py into the single group; c.py is active.
+        for name in ["b.py", "c.py"] {
+            let row = cx
+                .element_bounds(w, &format!("tree-{name}"))
+                .unwrap_or_else(|| panic!("{name} row"));
+            cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+            cx.draw(w);
+        }
+        assert_eq!(wb(&h, cx).docs.len(), 3);
+        assert_eq!(wb(&h, cx).active, Some(2));
+
+        // Activate b.py (index 1) and move it into a new group via the VS Code
+        // alias. The source keeps a.py and c.py; the new group holds b.py.
+        let tab_b = cx.element_bounds(w, "tab-1").expect("b tab");
+        cx.simulate_click(w, tab_b.origin.x + 20.0, tab_b.origin.y + 12.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active, Some(1));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.moveEditorToNewGroup", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("split after move to new group");
+            assert_eq!(split.groups.len(), 2);
+            assert_eq!(split.active_group, 1);
+            assert_eq!(split.groups[0].tabs, vec![0, 2]);
+            assert_eq!(split.groups[1].tabs, vec![1]);
+            assert_eq!(wb.active, Some(1));
+            assert_eq!(
+                wb.docs[1].doc.path.as_deref().and_then(|p| p.file_name()),
+                Some(std::ffi::OsStr::new("b.py"))
+            );
+        }
+        assert!(cx.element_bounds(w, "tab-1-1").is_some());
+        assert!(cx.element_bounds(w, "tab-0-0").is_some());
+
+        // Move b.py to the previous group (the only other group). The empty
+        // source group collapses and the single-group tab order matches the
+        // resulting document order, with active remapped to b.py.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.moveEditorToPreviousGroup", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.split.is_none(), "empty source group should collapse");
+            assert_eq!(wb.docs.len(), 3);
+            let names: Vec<_> = wb
+                .docs
+                .iter()
+                .map(|o| {
+                    o.doc
+                        .path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect();
+            assert_eq!(names, vec!["a.py", "c.py", "b.py"]);
+            let active = wb.active.expect("active doc after collapse");
+            assert_eq!(
+                wb.docs[active]
+                    .doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name()),
+                Some(std::ffi::OsStr::new("b.py"))
+            );
+        }
+        assert!(cx.element_bounds(w, "tab-2").is_some());
+
+        // From a single group, Move into Next Group creates a split just like
+        // Move into New Group.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("view.move_editor_to_next_group", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("split after next-group move");
+            assert_eq!(split.groups.len(), 2);
+            assert_eq!(split.active_group, 1);
+            let active = wb.active.expect("active doc");
+            assert_eq!(
+                wb.docs[active]
+                    .doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name()),
+                Some(std::ffi::OsStr::new("b.py"))
+            );
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn explorer_open_to_side_opens_file_in_new_group_without_duplicating_docs() {
+    let dir = temp_dir("explorer-open-side");
+    let a = dir.join("a.py");
+    let b = dir.join("b.py");
+    std::fs::write(&a, "def a():\n    return 1\n").unwrap();
+    std::fs::write(&b, "def b():\n    return 2\n").unwrap();
+    let cfg = temp_config("explorer-open-side");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+
+        // Explorer context menu exposes Open to the Side and executes it
+        // through VS Code's command id.
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(b.clone());
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: b.clone(),
+                    is_dir: false,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        let item = cx
+            .element_bounds(w, "context-menu-explorer.open_to_side")
+            .expect("explorer context menu Open to the Side");
+        cx.simulate_click(
+            w,
+            item.origin.x + 10.0,
+            item.origin.y + item.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.active, Some(1));
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Editor);
+            let split = wb.split.as_ref().expect("open to side creates a split");
+            assert_eq!(split.groups.len(), 2);
+            assert_eq!(split.active_group, 1);
+            assert_eq!(split.groups[0].tabs, vec![0]);
+            assert_eq!(split.groups[1].tabs, vec![1]);
+            assert_eq!(wb.docs[1].doc.path.as_deref(), Some(b.as_path()));
+        }
+        assert!(cx.element_bounds(w, "editor-group-0").is_some());
+        assert!(cx.element_bounds(w, "editor-group-1").is_some());
+
+        // Running the VS Code alias while focused in the editor opens the
+        // active file to the side in another group, reusing its document.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.openToSide", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2, "existing doc must not be duplicated");
+            let split = wb.split.as_ref().unwrap();
+            assert_eq!(split.groups.len(), 3);
+            assert_eq!(split.active_group, 2);
+            assert_eq!(split.groups[2].tabs, vec![1]);
+            assert_eq!(wb.active, Some(1));
+        }
+
+        // Selecting a folder reports a status message instead of opening a
+        // phantom editor or splitting further.
+        h.update(cx, |wb, _, _| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(dir.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.open_to_side", window, cx);
+        });
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.split.as_ref().unwrap().groups.len(), 3);
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Folders cannot be opened")),
+                "status={:?}",
+                wb.status_message
+            );
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn reveal_in_os_exposes_context_actions_and_rejects_missing_paths() {
+    let dir = temp_dir("reveal-os");
+    let root = dir.canonicalize().unwrap();
+    let file = root.join("a.txt");
+    std::fs::write(&file, "a\n").unwrap();
+    let missing = root.join("missing.txt");
+    let cfg = temp_config("reveal-os");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&file);
+        });
+        cx.draw(w);
+
+        // Explorer context menu exposes Reveal in OS; clicking it for a
+        // missing path reports an error without spawning a file manager.
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(missing.clone());
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: missing.clone(),
+                    is_dir: false,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        let item = cx
+            .element_bounds(w, "context-menu-explorer.reveal_in_os")
+            .expect("explorer context menu Reveal in OS");
+        cx.simulate_click(
+            w,
+            item.origin.x + 10.0,
+            item.origin.y + item.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.context_menu.is_none());
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Cannot reveal") && m.contains("missing.txt")),
+                "status={:?}",
+                wb.status_message
+            );
+        }
+
+        // Editor tab context menu also carries the action, and the VS Code
+        // alias resolves through the command dispatch path. Remove the file
+        // from disk first so the test never launches the host file manager.
+        std::fs::remove_file(&file).unwrap();
+        h.update(cx, |wb, window, cx| {
+            wb.workspace.selected = Some(missing.clone());
+            wb.focus = bucode::workbench::FocusArea::Editor;
+            wb.execute_command("revealFileInOS", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Cannot reveal") && m.contains("a.txt")),
+                "status={:?}",
+                wb.status_message
+            );
+        }
+        h.update(cx, |wb, _, cx| {
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::EditorTab {
+                    group: 0,
+                    doc: 0,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.reveal_in_os")
+            .is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn tab_drag_reorders_single_group_and_moves_between_groups() {
+    let dir = temp_dir("tab-drag");
+    let a = dir.join("a.py");
+    let b = dir.join("b.py");
+    let c = dir.join("c.py");
+    let d = dir.join("d.py");
+    std::fs::write(&a, "def a():\n    return 1\n").unwrap();
+    std::fs::write(&b, "def b():\n    return 2\n").unwrap();
+    std::fs::write(&c, "def c():\n    return 3\n").unwrap();
+    std::fs::write(&d, "def d():\n    return 4\n").unwrap();
+    let cfg = temp_config("tab-drag");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+        for name in ["b.py", "c.py"] {
+            let row = cx
+                .element_bounds(w, &format!("tree-{name}"))
+                .unwrap_or_else(|| panic!("{name} row"));
+            cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+            cx.draw(w);
+        }
+        let doc_names = |cx: &App| -> Vec<String> {
+            wb(&h, cx)
+                .docs
+                .iter()
+                .map(|o| {
+                    o.doc
+                        .path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect()
+        };
+        assert_eq!(doc_names(cx), vec!["a.py", "b.py", "c.py"]);
+
+        // Drag a.py (tab-0) past c.py (tab-2) within the single group.
+        let tab_a = cx.element_bounds(w, "tab-0").unwrap();
+        let tab_c = cx.element_bounds(w, "tab-2").unwrap();
+        let from = (tab_a.origin.x + tab_a.size.width / 2.0, tab_a.origin.y + 12.0);
+        let to = (tab_c.origin.x + tab_c.size.width - 4.0, tab_c.origin.y + 12.0);
+        cx.simulate_drag(w, from, to);
+        cx.draw(w);
+        assert_eq!(doc_names(cx), vec!["b.py", "c.py", "a.py"]);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.tab_drag.is_none());
+            let active = wb.active.expect("active after drag");
+            assert_eq!(
+                wb.docs[active]
+                    .doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name()),
+                Some(std::ffi::OsStr::new("a.py"))
+            );
+        }
+
+        // Drag a.py (now tab-2) back before b.py (tab-0).
+        let tab_a = cx.element_bounds(w, "tab-2").unwrap();
+        let tab_b = cx.element_bounds(w, "tab-0").unwrap();
+        let from = (tab_a.origin.x + tab_a.size.width / 2.0, tab_a.origin.y + 12.0);
+        let to = (tab_b.origin.x + 4.0, tab_b.origin.y + 12.0);
+        cx.simulate_drag(w, from, to);
+        cx.draw(w);
+        assert_eq!(doc_names(cx), vec!["a.py", "b.py", "c.py"]);
+
+        // Split right (duplicating the active a.py into group 1), then open
+        // d.py in the secondary group so it has a second tab.
+        cx.simulate_key_with(w, "\\", "\\", true, false);
+        cx.draw(w);
+        let row_d = cx.element_bounds(w, "tree-d.py").expect("d.py row");
+        cx.simulate_click(w, row_d.origin.x + 40.0, row_d.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().unwrap();
+            assert_eq!(split.groups.len(), 2);
+            assert_eq!(split.groups[1].tabs, vec![0, 3]);
+        }
+
+        // Drag the duplicated a.py from group 1 into group 0 between b.py and
+        // c.py. Group 1 keeps d.py so the split remains open, and group 0
+        // moves its existing a.py tab rather than duplicating it.
+        let tab_a_split = cx.element_bounds(w, "tab-1-0").expect("a tab in group 1");
+        let tab_b = cx.element_bounds(w, "tab-0-1").expect("b tab in group 0");
+        let from = (
+            tab_a_split.origin.x + tab_a_split.size.width / 2.0,
+            tab_a_split.origin.y + 12.0,
+        );
+        let to = (
+            tab_b.origin.x + tab_b.size.width - 3.0,
+            tab_b.origin.y + 12.0,
+        );
+        cx.simulate_drag(w, from, to);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("still split");
+            assert_eq!(split.groups.len(), 2);
+            assert_eq!(split.groups[0].tabs, vec![1, 0, 2]);
+            assert_eq!(split.groups[1].tabs, vec![3]);
+            assert_eq!(wb.active, Some(0));
+            assert_eq!(split.active_group, 0);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn tab_overflow_scrolls_and_reveals_the_active_tab() {
+    let dir = temp_dir("tab-overflow");
+    let cfg = temp_config("tab-overflow");
+    let mut paths = Vec::new();
+    for i in 0..24 {
+        let p = dir.join(format!("file-{i:02}.txt"));
+        std::fs::write(&p, format!("file {i}\n")).unwrap();
+        paths.push(p);
+    }
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&paths[0]), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            for p in paths.iter().skip(1) {
+                wb.load_file(p);
+            }
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.draw(w);
+        let scroll = cx
+            .element_bounds(w, "tabs-scroll-0")
+            .expect("tab scroll container");
+        let active = cx
+            .element_bounds(w, "tab-23")
+            .expect("last active tab");
+        assert!(
+            active.origin.x >= scroll.origin.x - 0.5
+                && active.origin.x + active.size.width <= scroll.origin.x + scroll.size.width + 0.5,
+            "active tab should be scrolled into view: tab={active:?} bar={scroll:?}"
+        );
+        let first = cx.element_bounds(w, "tab-0").expect("first tab");
+        let first_before = first.origin.x;
+
+        // Wheel over the tab strip scrolls it horizontally.
+        cx.simulate_scroll(
+            w,
+            scroll.origin.x + scroll.size.width * 0.5,
+            scroll.origin.y + scroll.size.height * 0.5,
+            -8,
+        );
+        cx.draw(w);
+        let first = cx.element_bounds(w, "tab-0").expect("first tab");
+        assert!(
+            first.origin.x < first_before - 1.0,
+            "wheel should scroll leftwards: before={first_before}, after={}",
+            first.origin.x
+        );
+
+        // Activating the first document reveals it again.
+        h.update(cx, |wb, _, cx| {
+            wb.activate_doc(0);
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.draw(w);
+        let scroll = cx.element_bounds(w, "tabs-scroll-0").unwrap();
+        let first = cx.element_bounds(w, "tab-0").unwrap();
+        assert!(
+            first.origin.x >= scroll.origin.x - 0.5
+                && first.origin.x + first.size.width <= scroll.origin.x + scroll.size.width + 0.5,
+            "activated tab should be revealed: tab={first:?} bar={scroll:?}"
+        );
+        assert!(wb(&h, cx).tab_scroll_pending.is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
 
 #[test]
 fn supports_more_than_two_editor_groups_with_focus_resize_close_and_remap() {
@@ -19944,6 +21355,139 @@ fn find_widget_whole_word_and_regex_toggles() {
 }
 
 #[test]
+fn find_in_selection_and_preserve_case_replace() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("find-parity");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "foo Foo FOO\nfoo\nfoo\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+
+        // Selecting the first two lines then enabling Find in Selection limits
+        // matching to the captured range.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_selection(
+                Position::new(0, 0),
+                Position::new(1, 3),
+            );
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "f", true, false);
+        cx.draw(w);
+        let b = cx
+            .element_bounds(w, "find-toggle-selection")
+            .expect("selection toggle");
+        cx.simulate_click(w, b.origin.x + 4.0, b.origin.y + 4.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).find.in_selection);
+        assert_eq!(
+            wb(&h, cx).find.selection_range,
+            Some((Position::new(0, 0), Position::new(1, 3)))
+        );
+        type_str(cx, w, "foo");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 3))
+        );
+        // Stepping visits the third in-selection match then wraps, skipping
+        // the final line outside the captured range.
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::between(Position::new(0, 4), Position::new(0, 7))
+        );
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::between(Position::new(0, 8), Position::new(0, 11))
+        );
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::between(Position::new(1, 0), Position::new(1, 3))
+        );
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 3))
+        );
+        // Toggle selection off and replace all with preserve case enabled.
+        let b = cx
+            .element_bounds(w, "find-toggle-selection")
+            .expect("selection toggle");
+        cx.simulate_click(w, b.origin.x + 4.0, b.origin.y + 4.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).find.in_selection);
+
+        // Open the replace row from the existing case-insensitive "foo" query.
+        let b = cx
+            .element_bounds(w, "find-toggle-replace")
+            .expect("replace toggle");
+        cx.simulate_click(w, b.origin.x + 4.0, b.origin.y + 4.0);
+        cx.draw(w);
+        type_str(cx, w, "bar");
+        cx.draw(w);
+        let b = cx
+            .element_bounds(w, "find-toggle-preserve-case")
+            .expect("preserve case toggle");
+        cx.simulate_click(w, b.origin.x + 4.0, b.origin.y + 4.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).find.preserve_case);
+        let b = cx
+            .element_bounds(w, "find-replace-all")
+            .expect("replace all button");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "bar Bar BAR\nbar\nbar\n");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multiline_regex_find_and_command_aliases() {
+    let dir = temp_dir("find-multiline");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "start\nmiddle\nend\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("actions.find", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).find.open);
+        assert!(!wb(&h, cx).find.replace_open);
+        h.update(cx, |wb, _, _| {
+            wb.find.query = r"start\nmiddle".to_string();
+            wb.find.regex = true;
+            wb.find.index = 0;
+        });
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            bucode::model::document::Selection::between(
+                Position::new(0, 0),
+                Position::new(1, 6)
+            )
+        );
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.startFindReplaceAction", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).find.replace_open);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn replace_all_is_a_single_undo_step() {
     let dir = temp_dir("replace-all-undo");
     let file = dir.join("sample.txt");
@@ -20002,7 +21546,7 @@ fn expand_and_shrink_selection_use_local_smart_select_without_lsp() {
 
         let mut expand = |expected: Selection| {
             h.update(cx, |wb, window, cx| {
-                wb.execute_command("editor.expand_selection_range", window, cx);
+                wb.execute_command("editor.action.smartSelect.expand", window, cx);
             });
             cx.draw(w);
             assert_eq!(wb(&h, cx).docs[0].doc.selection, expected);
@@ -20014,7 +21558,7 @@ fn expand_and_shrink_selection_use_local_smart_select_without_lsp() {
         expand(Selection::between(Position::new(0, 0), Position::new(1, 6)));
         // Expanding past the full document is a no-op.
         h.update(cx, |wb, window, cx| {
-            wb.execute_command("editor.expand_selection_range", window, cx);
+            wb.execute_command("editor.action.smartSelect.expand", window, cx);
         });
         cx.draw(w);
         assert_eq!(
@@ -20024,7 +21568,7 @@ fn expand_and_shrink_selection_use_local_smart_select_without_lsp() {
 
         let mut shrink = |expected: Selection| {
             h.update(cx, |wb, window, cx| {
-                wb.execute_command("editor.shrink_selection_range", window, cx);
+                wb.execute_command("editor.action.smartSelect.shrink", window, cx);
             });
             cx.draw(w);
             assert_eq!(wb(&h, cx).docs[0].doc.selection, expected);
@@ -20034,7 +21578,7 @@ fn expand_and_shrink_selection_use_local_smart_select_without_lsp() {
         shrink(Selection::between(Position::new(0, 3), Position::new(0, 6)));
         // Shrinking past the word restores the starting cursor.
         h.update(cx, |wb, window, cx| {
-            wb.execute_command("editor.shrink_selection_range", window, cx);
+            wb.execute_command("editor.action.smartSelect.shrink", window, cx);
         });
         cx.draw(w);
         {
@@ -20736,6 +22280,2014 @@ exports.activate = function () {
             right_low.origin.x + right_low.size.width <= 1281.0,
             "status bar overflowed: {:?}",
             right_low
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn key_context_tracks_workbench_visibility_and_editor_state() {
+    let dir = temp_dir("context-keys");
+    let file = dir.join("main.rs");
+    std::fs::write(&file, "let a = 1;\nlet b = 2;\n").unwrap();
+    let file = file.canonicalize().unwrap();
+    let cfg = temp_config("context-keys");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            wb.new_untitled();
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let ctx = wb.key_context();
+            assert!(ctx.editor_is_open);
+            assert!(ctx.resource_is_untitled);
+            assert!(ctx.eval("editorIsOpen && resourceIsUntitled"));
+            assert!(ctx.eval("resourceScheme == untitled"));
+            assert!(!ctx.resource_is_dirty);
+            assert!(!ctx.has_multiple_selections);
+            assert!(ctx.explorer_viewlet_visible);
+            assert!(ctx.eval("explorerViewletVisible && sideBarVisible"));
+            assert!(ctx.eval("activityBarVisible && statusBarVisible"));
+            assert!(ctx.terminal_process_supported);
+            assert!(!ctx.terminal_is_open);
+        }
+
+        h.update(cx, |wb, _, cx| {
+            let idx = wb.active.expect("active untitled");
+            wb.docs[idx].doc.apply_edit(
+                Position::new(0, 0),
+                Position::new(0, 0),
+                "draft",
+            );
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let ctx = wb(&h, cx).key_context();
+            assert!(ctx.resource_is_dirty);
+            assert!(ctx.eval("resourceIsDirty"));
+        }
+
+        h.update(cx, |wb, _, cx| {
+            wb.load_file(&file);
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let ctx = wb(&h, cx).key_context();
+            assert!(ctx.editor_is_open);
+            assert!(!ctx.resource_is_untitled);
+            assert!(ctx.eval("resourceScheme == file && editorLangId == rust"));
+            assert_eq!(ctx.resource_filename, "main.rs");
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).key_context().has_multiple_selections);
+        assert!(wb(&h, cx).key_context().eval("editorHasMultipleSelections"));
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("view.search", window, cx);
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let ctx = wb(&h, cx).key_context();
+            assert!(ctx.search_viewlet_visible);
+            assert!(!ctx.explorer_viewlet_visible);
+            assert!(ctx.search_input_focus);
+            assert!(ctx.eval("searchViewletVisible && searchInputFocus"));
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("view.replace", window, cx);
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let ctx = wb(&h, cx).key_context();
+            assert!(ctx.search_viewlet_visible);
+            assert!(ctx.replace_active);
+            assert!(ctx.replace_input_focus);
+            assert!(!ctx.search_input_focus);
+            assert!(ctx.eval("replaceActive && replaceInputFocus && !searchInputFocus"));
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("view.problems", window, cx);
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let ctx = wb(&h, cx).key_context();
+            assert!(ctx.panel_visible);
+            assert!(ctx.eval("panelVisible"));
+            assert!(!ctx.terminal_is_open);
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("go.to_line", window, cx);
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let ctx = wb(&h, cx).key_context();
+            assert!(ctx.quick_input_visible);
+            assert!(ctx.input_box_visible);
+            assert!(!ctx.quick_pick_visible);
+            assert!(ctx.rename_input_visible == false);
+            assert!(ctx.eval("inQuickOpen && inputBoxVisible && !quickPickVisible"));
+        }
+
+        // Extension context keys still override built-in values.
+        h.update(cx, |wb, _, cx| {
+            wb.ext_context_keys
+                .insert("customFlag".to_string(), serde_json::json!(true));
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).key_context().eval("customFlag"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn explorer_cut_copy_paste_and_incremental_naming() {
+    let dir = temp_dir("explorer-clipboard");
+    let root = dir.canonicalize().unwrap();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let a = src.join("a.txt");
+    let b = src.join("b.txt");
+    let top = root.join("top.txt");
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+    std::fs::write(&top, "top\n").unwrap();
+    let cfg = temp_config("explorer-clipboard");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&a);
+        });
+        cx.draw(w);
+
+        // Right-clicking the workspace root hides Cut/Copy; Paste is hidden
+        // until something is on the Explorer clipboard.
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(root.clone());
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: root.clone(),
+                    is_dir: true,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.cut")
+            .is_none());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.copy")
+            .is_none());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.rename")
+            .is_none());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.delete")
+            .is_none());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .is_none());
+
+        // A file exposes Cut/Copy but not Paste yet; clicking Copy populates the
+        // workbench Explorer clipboard and the fileCopied context key.
+        h.update(cx, |wb, _, cx| {
+            wb.workspace.selected = Some(a.clone());
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: a.clone(),
+                    is_dir: false,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        let copy_item = cx
+            .element_bounds(w, "context-menu-explorer.copy")
+            .expect("explorer context menu Copy");
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.cut")
+            .is_some());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .is_none());
+        cx.simulate_click(
+            w,
+            copy_item.origin.x + 10.0,
+            copy_item.origin.y + copy_item.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.context_menu.is_none());
+            let clipboard = wb.explorer_clipboard.as_ref().expect("clipboard set");
+            assert_eq!(clipboard.paths, vec![a.clone()]);
+            assert!(!clipboard.cut);
+            assert!(wb.key_context().eval("fileCopied"));
+            assert!(!wb.key_context().eval("explorerResourceCut"));
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Copied") && m.contains("a.txt")),
+                "status={:?}",
+                wb.status_message
+            );
+        }
+
+        // The root exposes Paste (but not Cut/Copy) when a copy is on the
+        // clipboard; pasting into the source's own folder increments the name.
+        h.update(cx, |wb, _, cx| {
+            wb.workspace.selected = Some(root.clone());
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: root.clone(),
+                    is_dir: true,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.cut")
+            .is_none());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.copy")
+            .is_none());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .is_some());
+
+        h.update(cx, |wb, _, cx| {
+            wb.workspace.selected = Some(src.clone());
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: src.clone(),
+                    is_dir: true,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        let paste_item = cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .expect("explorer context menu Paste");
+        cx.simulate_click(
+            w,
+            paste_item.origin.x + 10.0,
+            paste_item.origin.y + paste_item.size.height / 2.0,
+        );
+        cx.draw(w);
+        let first_copy = src.join("a copy.txt");
+        assert_eq!(std::fs::read_to_string(&first_copy).unwrap(), "a\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.context_menu.is_none());
+            assert_eq!(wb.workspace.selected.as_deref(), Some(first_copy.as_path()));
+            // Copy keeps the clipboard available for repeated pastes.
+            assert!(wb
+                .explorer_clipboard
+                .as_ref()
+                .is_some_and(|c| !c.cut && c.paths == vec![a.clone()]));
+            assert!(wb.key_context().eval("fileCopied"));
+        }
+
+        // The VS Code alias pastes again into the same folder, producing the
+        // next incremental name.
+        h.update(cx, |wb, _, _| {
+            wb.workspace.selected = Some(src.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("filesExplorer.paste", window, cx);
+        });
+        cx.draw(w);
+        let second_copy = src.join("a copy 2.txt");
+        assert_eq!(std::fs::read_to_string(&second_copy).unwrap(), "a\n");
+        assert_eq!(
+            wb(&h, cx).workspace.selected.as_deref(),
+            Some(second_copy.as_path())
+        );
+
+        // Cut sets explorerResourceCut for that resource and cancelCut clears
+        // the clipboard.
+        h.update(cx, |wb, _, _| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(b.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("filesExplorer.cut", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb
+                .explorer_clipboard
+                .as_ref()
+                .is_some_and(|c| c.cut && c.paths == vec![b.clone()]));
+            let ctx = wb.key_context();
+            assert!(ctx.eval("explorerResourceCut"));
+            assert!(ctx.eval("fileCopied"));
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("filesExplorer.cancelCut", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).explorer_clipboard.is_none());
+        assert!(!wb(&h, cx).key_context().eval("fileCopied"));
+
+        // Copying a file while another file is selected pastes into the
+        // selected file's parent directory.
+        h.update(cx, |wb, _, _| {
+            wb.workspace.selected = Some(top.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.copy", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            wb.workspace.selected = Some(b.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.paste", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(src.join("top.txt")).unwrap(), "top\n");
+        assert!(top.exists(), "copy must leave the source in place");
+
+        // Cutting an open file into the root moves it on disk, rebases the
+        // open document path and clears the cut clipboard.
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&a);
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(a.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.cut", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            wb.workspace.selected = Some(root.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.paste", window, cx);
+        });
+        cx.draw(w);
+        let moved = root.join("a.txt");
+        assert!(!a.exists());
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), "a\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.explorer_clipboard.is_none());
+            assert!(wb
+                .docs
+                .iter()
+                .any(|open| open.doc.path.as_deref() == Some(moved.as_path())));
+            assert_eq!(wb.workspace.selected.as_deref(), Some(moved.as_path()));
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Moved") && m.contains("a.txt")),
+                "status={:?}",
+                wb.status_message
+            );
+        }
+
+        // Cutting a colliding name into another folder uses incremental naming
+        // instead of overwriting the existing file.
+        std::fs::write(&a, "new\n").unwrap();
+        h.update(cx, |wb, _, _| {
+            wb.workspace.selected = Some(moved.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.cut", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            wb.workspace.selected = Some(src.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.paste", window, cx);
+        });
+        cx.draw(w);
+        let collision = src.join("a copy 3.txt");
+        assert!(!moved.exists());
+        assert_eq!(std::fs::read_to_string(&collision).unwrap(), "a\n");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "new\n");
+        assert!(wb(&h, cx).explorer_clipboard.is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn explorer_multi_select_actions_follow_vscode_flows() {
+    let dir = temp_dir("explorer-multiselect");
+    let root = dir.canonicalize().unwrap();
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    let c = root.join("c.txt");
+    let sub = root.join("sub");
+    let d = sub.join("d.txt");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+    std::fs::write(&c, "c\n").unwrap();
+    std::fs::write(&d, "d\n").unwrap();
+    let cfg = temp_config("explorer-multiselect");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        cx.draw(w);
+
+        let tree_point = |cx: &mut App, id: &str| {
+            let bounds = cx
+                .element_bounds(w, id)
+                .unwrap_or_else(|| panic!("missing explorer row {id}"));
+            (
+                bounds.origin.x + 40.0,
+                bounds.origin.y + 10.0,
+            )
+        };
+
+        // Plain click selects one row and opens the file. Opening a file adds
+        // an Open Editors row, so recompute row bounds after each layout change.
+        let (bx, by) = tree_point(cx, "tree-b.txt");
+        cx.simulate_click(w, bx, by);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(b.as_path()));
+            assert_eq!(wb.explorer_selected_paths(), vec![b.clone()]);
+            assert_eq!(wb.explorer_selection_anchor.as_deref(), Some(b.as_path()));
+            assert!(wb.explorer_is_selected(&b));
+            assert!(!wb.explorer_is_selected(&a));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(b.as_path())
+            );
+        }
+
+        // Ctrl-click toggles membership without opening; the clicked row
+        // becomes primary and anchor.
+        let (ax, ay) = tree_point(cx, "tree-a.txt");
+        let (bx, by) = tree_point(cx, "tree-b.txt");
+        cx.simulate_click_with(w, ax, ay, true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.explorer_selected_paths(), vec![a.clone(), b.clone()]);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(a.as_path()));
+            assert_eq!(wb.explorer_selection_anchor.as_deref(), Some(a.as_path()));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(b.as_path())
+            );
+        }
+        cx.simulate_click_with(w, bx, by, true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.explorer_selected_paths(), vec![a.clone()]);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(a.as_path()));
+            assert_eq!(wb.explorer_selection_anchor.as_deref(), Some(b.as_path()));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(b.as_path())
+            );
+        }
+        cx.simulate_click_with(w, bx, by, true, false);
+        cx.draw(w);
+        cx.simulate_click_with(w, ax, ay, true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.explorer_selected_paths(), vec![b.clone()]);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(b.as_path()));
+            assert_eq!(wb.explorer_selection_anchor.as_deref(), Some(a.as_path()));
+        }
+
+        // Plain click resets the anchor; Shift+Down extends from it without
+        // opening the file under the new primary selection.
+        cx.simulate_click(w, ax, ay);
+        cx.draw(w);
+        h.update(cx, |wb, _, _| wb.focus = bucode::workbench::FocusArea::Explorer);
+        cx.simulate_key_with(w, "", "Down", false, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.explorer_selected_paths(), vec![a.clone(), b.clone()]);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(b.as_path()));
+            assert_eq!(wb.explorer_selection_anchor.as_deref(), Some(a.as_path()));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(a.as_path())
+            );
+        }
+
+        // Build a three-file selection, then right-click a non-primary
+        // selected row: selection survives and focus moves to the clicked row.
+        let (ax, ay) = tree_point(cx, "tree-a.txt");
+        let (bx, by) = tree_point(cx, "tree-b.txt");
+        let (cx_pos, cy) = tree_point(cx, "tree-c.txt");
+        cx.simulate_click(w, ax, ay);
+        cx.draw(w);
+        cx.simulate_click_with(w, bx, by, true, false);
+        cx.draw(w);
+        cx.simulate_click_with(w, cx_pos, cy, true, false);
+        cx.draw(w);
+        cx.simulate_button(w, bx, by, MouseButton::Right);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(b.as_path()));
+            assert_eq!(
+                wb.explorer_selected_paths(),
+                vec![a.clone(), b.clone(), c.clone()]
+            );
+            assert!(matches!(
+                wb.context_menu.as_ref().map(|menu| &menu.target),
+                Some(bucode::workbench::ContextMenuTarget::Explorer {
+                    path,
+                    is_dir: false
+                }) if path == &b
+            ));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(a.as_path())
+            );
+        }
+
+        // Copy acts on all selected rows in visible-tree order.
+        let copy_item = cx
+            .element_bounds(w, "context-menu-explorer.copy")
+            .expect("multi-selection context Copy");
+        cx.simulate_click(
+            w,
+            copy_item.origin.x + 10.0,
+            copy_item.origin.y + copy_item.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.context_menu.is_none());
+            let clipboard = wb.explorer_clipboard.as_ref().expect("clipboard");
+            assert!(!clipboard.cut);
+            assert_eq!(clipboard.paths, vec![a.clone(), b.clone(), c.clone()]);
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Copied 3 items")));
+        }
+
+        // With fileCopied set, Paste is still hidden on files and shown on
+        // folders.
+        let (bx, by) = tree_point(cx, "tree-b.txt");
+        cx.simulate_button(w, bx, by, MouseButton::Right);
+        cx.draw(w);
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .is_none());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        let (sx, sy) = tree_point(cx, "tree-sub");
+        cx.simulate_button(w, sx, sy, MouseButton::Right);
+        cx.draw(w);
+        for id in [
+            "context-menu-explorer.cut",
+            "context-menu-explorer.copy",
+            "context-menu-explorer.rename",
+            "context-menu-explorer.delete",
+            "context-menu-explorer.paste",
+        ] {
+            assert!(
+                cx.element_bounds(w, id).is_some(),
+                "expected {id} on folder context menu"
+            );
+        }
+        let paste_item = cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .expect("folder context Paste");
+        cx.simulate_click(
+            w,
+            paste_item.origin.x + 10.0,
+            paste_item.origin.y + paste_item.size.height / 2.0,
+        );
+        cx.draw(w);
+        let sub_a = sub.join("a.txt");
+        let sub_b = sub.join("b.txt");
+        let sub_c = sub.join("c.txt");
+        assert_eq!(std::fs::read_to_string(&sub_a).unwrap(), "a\n");
+        assert_eq!(std::fs::read_to_string(&sub_b).unwrap(), "b\n");
+        assert_eq!(std::fs::read_to_string(&sub_c).unwrap(), "c\n");
+        assert!(a.exists() && b.exists() && c.exists());
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(sub_c.as_path()));
+            assert_eq!(
+                wb.explorer_selected_paths(),
+                vec![sub_a.clone(), sub_b.clone(), sub_c.clone()]
+            );
+            assert_eq!(
+                wb.explorer_selection_anchor.as_deref(),
+                Some(sub_c.as_path())
+            );
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Pasted 3 items")));
+        }
+
+        // Multi-delete lists the selected files in VS Code's confirmation copy;
+        // Escape cancels and Return deletes them and closes affected editors.
+        h.update(cx, |wb, _, _| wb.load_file(&sub_a));
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.delete", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Confirm(state) => {
+                    assert_eq!(
+                        state.message,
+                        "Are you sure you want to permanently delete the following 3 files?"
+                    );
+                    assert!(matches!(
+                        &state.action,
+                        bucode::workbench::ConfirmAction::DeletePaths { paths }
+                            if paths == &vec![sub_a.clone(), sub_b.clone(), sub_c.clone()]
+                    ));
+                }
+                other => panic!("expected multi-delete confirmation, got {other:?}"),
+            }
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+        assert!(sub_a.exists() && sub_b.exists() && sub_c.exists());
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.delete", window, cx);
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(!sub_a.exists() && !sub_b.exists() && !sub_c.exists());
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert!(!wb
+                .docs
+                .iter()
+                .any(|open| open
+                    .doc
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with(&sub))));
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Deleted 3 files")));
+        }
+
+        // Multi-cut moves both files in one command, rebases their open
+        // documents and selects the moved entries.
+        let (ax, ay) = tree_point(cx, "tree-a.txt");
+        cx.simulate_click(w, ax, ay);
+        cx.draw(w);
+        let (bx, by) = tree_point(cx, "tree-b.txt");
+        cx.simulate_click_with(w, bx, by, true, false);
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.cut", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let clipboard = wb.explorer_clipboard.as_ref().expect("cut clipboard");
+            assert!(clipboard.cut);
+            assert_eq!(clipboard.paths, vec![a.clone(), b.clone()]);
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Cut 2 items")));
+        }
+        let (sx, sy) = tree_point(cx, "tree-sub");
+        cx.simulate_button(w, sx, sy, MouseButton::Right);
+        cx.draw(w);
+        let paste_item = cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .expect("cut paste menu item");
+        cx.simulate_click(
+            w,
+            paste_item.origin.x + 10.0,
+            paste_item.origin.y + paste_item.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert!(!a.exists() && !b.exists());
+        assert_eq!(std::fs::read_to_string(&sub_a).unwrap(), "a\n");
+        assert_eq!(std::fs::read_to_string(&sub_b).unwrap(), "b\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.explorer_clipboard.is_none());
+            assert!(wb
+                .docs
+                .iter()
+                .any(|open| open.doc.path.as_deref() == Some(sub_a.as_path())));
+            assert!(wb
+                .docs
+                .iter()
+                .any(|open| open.doc.path.as_deref() == Some(sub_b.as_path())));
+            assert!(!wb
+                .docs
+                .iter()
+                .any(|open| open.doc.path.as_deref() == Some(a.as_path())));
+            assert_eq!(wb.workspace.selected.as_deref(), Some(sub_b.as_path()));
+            assert_eq!(
+                wb.explorer_selected_paths(),
+                vec![sub_a.clone(), sub_b.clone()]
+            );
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Moved 2 items")));
+        }
+        assert!(d.exists());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn explorer_drag_drop_moves_and_copies_between_folders() {
+    let dir = temp_dir("explorer-drag");
+    let root = dir.canonicalize().unwrap();
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    let c = root.join("c.txt");
+    let d = root.join("d.txt");
+    for (path, text) in [(&a, "a\n"), (&b, "b\n"), (&c, "c\n"), (&d, "d\n")] {
+        std::fs::write(path, text).unwrap();
+    }
+    let cfg = temp_config("explorer-drag");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        cx.draw(w);
+
+        let row_point = |cx: &mut App, id: &str| {
+            let bounds = cx
+                .element_bounds(w, id)
+                .unwrap_or_else(|| panic!("missing explorer row {id}"));
+            (bounds.origin.x + 40.0, bounds.origin.y + 10.0)
+        };
+
+        // Drag a.txt onto the sub folder: the drag activates after the press
+        // and moves the file on release, revealing the destination folder.
+        let from = row_point(cx, "tree-a.txt");
+        cx.simulate_press(w, from.0, from.1);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let drag = wb.explorer_drag.as_ref().expect("drag candidate");
+            assert!(!drag.active);
+            assert_eq!(drag.sources, vec![a.clone()]);
+        }
+        let to = row_point(cx, "tree-sub");
+        cx.simulate_mouse_move(w, to.0, to.1);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let drag = wb.explorer_drag.as_ref().expect("active drag");
+            assert!(drag.active);
+            assert_eq!(drag.drop_target.as_deref(), Some(sub.as_path()));
+        }
+        assert!(cx.element_bounds(w, "tree-sub").is_some());
+        cx.simulate_release(w, to.0, to.1);
+        cx.draw(w);
+        let sub_a = sub.join("a.txt");
+        assert!(!a.exists());
+        assert_eq!(std::fs::read_to_string(&sub_a).unwrap(), "a\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.explorer_drag.is_none());
+            assert_eq!(wb.workspace.selected.as_deref(), Some(sub_a.as_path()));
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Moved") && message.contains("sub/a.txt")));
+        }
+
+        // A drop with copy modifier leaves the source in place and creates a
+        // copy in the destination folder.
+        let from = row_point(cx, "tree-b.txt");
+        cx.simulate_press(w, from.0, from.1);
+        cx.draw(w);
+        let to = row_point(cx, "tree-sub");
+        cx.simulate_mouse_move(w, to.0, to.1);
+        cx.draw(w);
+        h.update(cx, |wb, _, cx| {
+            wb.explorer_drag
+                .as_mut()
+                .expect("drag active")
+                .copy = true;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_release(w, to.0, to.1);
+        cx.draw(w);
+        let sub_b = sub.join("b.txt");
+        assert!(b.exists(), "copy must keep the source");
+        assert_eq!(std::fs::read_to_string(&sub_b).unwrap(), "b\n");
+        assert!(wb(&h, cx)
+            .status_message
+            .as_deref()
+            .is_some_and(|message| message.contains("Copied") && message.contains("sub/b.txt")));
+
+        // Ctrl-click extends the selection; dragging one selected row moves
+        // every selected entry into the target folder.
+        let (cx_pos, cy) = row_point(cx, "tree-c.txt");
+        cx.simulate_click(w, cx_pos, cy);
+        cx.draw(w);
+        let (dx, dy) = row_point(cx, "tree-d.txt");
+        cx.simulate_click_with(w, dx, dy, true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).explorer_selected_paths(), vec![c.clone(), d.clone()]);
+        let from = row_point(cx, "tree-c.txt");
+        cx.simulate_press(w, from.0, from.1);
+        cx.draw(w);
+        let to = row_point(cx, "tree-sub");
+        cx.simulate_mouse_move(w, to.0, to.1);
+        cx.draw(w);
+        cx.simulate_release(w, to.0, to.1);
+        cx.draw(w);
+        assert!(!c.exists() && !d.exists());
+        assert!(sub.join("c.txt").exists() && sub.join("d.txt").exists());
+        assert!(wb(&h, cx)
+            .status_message
+            .as_deref()
+            .is_some_and(|message| message.contains("Moved 2 items")));
+
+        // Dropping onto the workspace root header moves a nested file back to
+        // the root.
+        let from = row_point(cx, "tree-sub/a.txt");
+        cx.simulate_press(w, from.0, from.1);
+        cx.draw(w);
+        let to = row_point(cx, "explorer-root-header");
+        cx.simulate_mouse_move(w, to.0, to.1);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let drag = wb.explorer_drag.as_ref().expect("root drop drag");
+            assert_eq!(drag.drop_target.as_deref(), Some(root.as_path()));
+        }
+        cx.simulate_release(w, to.0, to.1);
+        cx.draw(w);
+        assert!(a.exists());
+        assert!(!sub_a.exists());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn active_file_duplicate_and_rename_follow_vscode_flows() {
+    let dir = temp_dir("active-file-ops");
+    let root = dir.canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let main = root.join("src/main.rs");
+    let existing = root.join("src/existing.rs");
+    std::fs::write(&main, "fn main() {}\n").unwrap();
+    std::fs::write(&existing, "old content\n").unwrap();
+    std::fs::write(root.join("src/other.txt"), "other\n").unwrap();
+    let cfg = temp_config("active-file-ops");
+    let outside_dir = temp_dir("active-file-outside");
+    let outside = outside_dir.join("outside.txt");
+    std::fs::write(&outside, "outside\n").unwrap();
+
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        let set_input = |cx: &mut App, h: &WindowHandle<Workbench>, value: &str| {
+            let len = match &wb(h, cx).overlay {
+                Overlay::Input(state) => state.value.chars().count(),
+                _ => 0,
+            };
+            for _ in 0..len {
+                cx.simulate_key(w, "", "BackSpace");
+            }
+            type_str(cx, w, value);
+        };
+
+        // No active editor file: the command reports an error instead of
+        // opening an input prompt.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.files.action.duplicateActiveFile", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("must contain a file resource")));
+        }
+
+        // Duplicate uses the workspace-relative path and VS Code input copy.
+        h.update(cx, |wb, _, _| wb.load_file(&main));
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.files.action.duplicateActiveFile", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => {
+                    assert_eq!(state.purpose, InputPurpose::DuplicateActiveFile);
+                    assert_eq!(state.title, "Duplicate...");
+                    assert_eq!(state.value, "src/main.rs");
+                    assert_eq!(state.placeholder, "Enter the new file path");
+                }
+                other => panic!("expected duplicate input, got {other:?}"),
+            }
+        }
+
+        // Invalid paths keep the prompt open with a validation message.
+        set_input(cx, &h, "../escape.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => {
+                    assert_eq!(state.purpose, InputPurpose::DuplicateActiveFile);
+                    assert_eq!(state.value, "../escape.rs");
+                    assert_eq!(
+                        state.validation_message.as_deref(),
+                        Some("The name is not valid as a file or folder name.")
+                    );
+                }
+                other => panic!("expected duplicate input after validation error, got {other:?}"),
+            }
+        }
+        assert!(!root.join("../escape.rs").exists());
+
+        // The duplicate path must differ from the source.
+        set_input(cx, &h, "src/main.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => assert_eq!(
+                    state.validation_message.as_deref(),
+                    Some("The duplicate path must be different from the original.")
+                ),
+                other => panic!("expected duplicate input, got {other:?}"),
+            }
+        }
+
+        // A valid duplicate creates the file, opens it, reveals and selects it.
+        set_input(cx, &h, "src/copy.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let copy = root.join("src/copy.rs");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "fn main() {}\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(copy.as_path())
+            );
+            assert_eq!(wb.workspace.selected.as_deref(), Some(copy.as_path()));
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Duplicated") && m.contains("src/copy.rs")));
+        }
+
+        // Duplicating onto an existing file asks to replace; Cancel returns to
+        // the input with the same path, while Replace overwrites the file.
+        h.update(cx, |wb, _, _| wb.load_file(&main));
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.duplicate", window, cx);
+        });
+        cx.draw(w);
+        set_input(cx, &h, "src/existing.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Confirm(state) => {
+                    assert!(matches!(
+                        state.action,
+                        bucode::workbench::ConfirmAction::DuplicateActiveFile { .. }
+                    ));
+                    assert!(state.message.contains("existing.rs"));
+                    assert!(state.message.contains("replace"));
+                }
+                other => panic!("expected replace confirm, got {other:?}"),
+            }
+        }
+        let cancel = cx
+            .element_bounds(w, "confirm-cancel")
+            .expect("confirm Cancel");
+        cx.simulate_click(
+            w,
+            cancel.origin.x + 8.0,
+            cancel.origin.y + cancel.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "old content\n"
+        );
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => {
+                    assert_eq!(state.purpose, InputPurpose::DuplicateActiveFile);
+                    assert_eq!(state.value, "src/existing.rs");
+                }
+                other => panic!("expected duplicate input after cancel, got {other:?}"),
+            }
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let confirm = cx
+            .element_bounds(w, "confirm-replace")
+            .expect("confirm Replace");
+        cx.simulate_click(
+            w,
+            confirm.origin.x + 8.0,
+            confirm.origin.y + confirm.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "fn main() {}\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(existing.as_path())
+            );
+            assert_eq!(wb.active_doc().unwrap().doc.text(), "fn main() {}\n");
+        }
+
+        // Nested paths create intermediate folders.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.duplicate", window, cx);
+        });
+        cx.draw(w);
+        set_input(cx, &h, "nested/deep/copy2.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let nested = root.join("nested/deep/copy2.rs");
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "fn main() {}\n");
+
+        // Rename prefills the relative path, rejects existing targets, is a
+        // no-op for the same path, and rebases the open document on success.
+        h.update(cx, |wb, _, _| wb.load_file(&main));
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.files.action.renameActiveFile", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => {
+                    assert_eq!(state.purpose, InputPurpose::RenameActiveFile);
+                    assert_eq!(state.title, "Rename...");
+                    assert_eq!(state.value, "src/main.rs");
+                    assert_eq!(state.placeholder, "Enter the new file path");
+                }
+                other => panic!("expected rename input, got {other:?}"),
+            }
+        }
+        set_input(cx, &h, "src/existing.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => {
+                    assert_eq!(state.purpose, InputPurpose::RenameActiveFile);
+                    assert_eq!(
+                        state.validation_message.as_deref(),
+                        Some("A file or folder with this path already exists.")
+                    );
+                }
+                other => panic!("expected rename input, got {other:?}"),
+            }
+        }
+        assert!(main.exists());
+
+        set_input(cx, &h, "src/main.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+        assert!(main.exists());
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.rename", window, cx);
+        });
+        cx.draw(w);
+        set_input(cx, &h, "src/renamed.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let renamed = root.join("src/renamed.rs");
+        assert!(!main.exists());
+        assert_eq!(std::fs::read_to_string(&renamed).unwrap(), "fn main() {}\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(renamed.as_path())
+            );
+            assert_eq!(wb.workspace.selected.as_deref(), Some(renamed.as_path()));
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Renamed") && m.contains("src/renamed.rs")));
+        }
+
+        // A file outside the workspace folder uses its parent as the base and
+        // falls back to direct filesystem copy/move.
+        h.update(cx, |wb, _, _| wb.load_file(&outside));
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.duplicate", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => assert_eq!(state.value, "outside.txt"),
+                other => panic!("expected external duplicate input, got {other:?}"),
+            }
+        }
+        set_input(cx, &h, "outside-copy.txt");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let outside_copy = outside_dir.join("outside-copy.txt");
+        assert_eq!(
+            std::fs::read_to_string(&outside_copy).unwrap(),
+            "outside\n"
+        );
+        assert_eq!(
+            wb(&h, cx)
+                .active_doc()
+                .and_then(|open| open.doc.path.as_deref()),
+            Some(outside_copy.as_path())
+        );
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.rename", window, cx);
+        });
+        cx.draw(w);
+        set_input(cx, &h, "outside-moved.txt");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let outside_moved = outside_dir.join("outside-moved.txt");
+        assert!(!outside_copy.exists());
+        assert_eq!(
+            std::fs::read_to_string(&outside_moved).unwrap(),
+            "outside\n"
+        );
+        assert_eq!(
+            wb(&h, cx)
+                .active_doc()
+                .and_then(|open| open.doc.path.as_deref()),
+            Some(outside_moved.as_path())
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+    let _ = std::fs::remove_dir_all(&outside_dir);
+}
+
+#[test]
+fn cli_startup_paths_open_multiple_files_and_goto_position() {
+    let dir = temp_dir("cli-startup");
+    let a = dir.join("a.rs");
+    let b = dir.join("b.rs");
+    let c = dir.join("c.rs");
+    let source: String = (1..=20)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&a, &source).unwrap();
+    std::fs::write(&b, "fn b() {}\n").unwrap();
+    std::fs::write(&c, "fn c() {}\n").unwrap();
+    let cfg = temp_config("cli-startup");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+        let _ = h.update(cx, |wb, _, cx| {
+            wb.open_startup_paths(&[a.clone(), b.clone(), c.clone()]);
+            wb.open_file_at(&a, 12, Some(4));
+            cx.notify();
+        });
+        cx.draw(w);
+        let wb = wb(&h, cx);
+        assert_eq!(wb.docs.len(), 3, "docs: {:?}", wb.docs.iter().map(|d| d.doc.path.clone()).collect::<Vec<_>>());
+        assert_eq!(wb.active_doc().and_then(|d| d.doc.path.clone()), Some(a.canonicalize().unwrap()));
+        assert_eq!(wb.active_doc().unwrap().doc.cursor(), Position::new(11, 3));
+        assert!(wb.active_doc().unwrap().scroll_y >= 0.0);
+    });
+}
+
+#[test]
+fn lsp_folding_ranges_apply_and_refresh_after_edits() {
+    let dir = temp_dir("lsp-fold");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "def foo():\n    a = 1\n    b = 2\n").unwrap();
+    let cfg = temp_config("lsp-fold");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].provider_fold_ranges == vec![(0, 2)]
+        });
+        assert!(
+            got,
+            "LSP folding ranges did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.foldable_at_line(0));
+            let idx = wb.active.unwrap();
+            assert_eq!(wb.docs[idx].provider_fold_ranges_version, Some(wb.docs[idx].doc.version));
+        }
+        h.update(cx, |wb, _, cx| {
+            wb.toggle_fold_at(0);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let idx = wb.active.unwrap();
+            assert!(wb.docs[idx].folds.contains(&0));
+        }
+
+        // Insert a new body line; the refreshed folding range must cover it.
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(2, 9), false);
+            wb.docs[0].doc.insert_text("\n    c = 3");
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let refreshed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].provider_fold_ranges == vec![(0, 3)]
+                && wb.docs[0].provider_fold_ranges_version == Some(wb.docs[0].doc.version)
+        });
+        assert!(refreshed, "folding ranges did not refresh for the new version");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lsp_semantic_tokens_overlay_and_refresh_for_new_versions() {
+    let dir = temp_dir("lsp-sem");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "def alpha():\n    value = \"hello\"\n    total = 42\n").unwrap();
+    let cfg = temp_config("lsp-sem");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0]
+                .semantic_tokens
+                .as_ref()
+                .is_some_and(|(v, spans)| *v == wb.docs[0].doc.version && !spans.is_empty())
+        });
+        assert!(
+            got,
+            "LSP semantic tokens did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let (_, spans) = wb.docs[0].semantic_tokens.as_ref().unwrap();
+            assert!(spans.iter().any(|s| {
+                s.line == 0
+                    && s.start == 0
+                    && s.end == 3
+                    && s.kind == bucode::model::syntax::TokenKind::Keyword
+            }));
+            assert!(spans.iter().any(|s| {
+                s.line == 1
+                    && s.start == 4
+                    && s.end == 9
+                    && s.kind == bucode::model::syntax::TokenKind::Variable
+            }));
+            assert!(spans.iter().any(|s| {
+                s.line == 1
+                    && s.start == 12
+                    && s.end == 19
+                    && s.kind == bucode::model::syntax::TokenKind::String
+            }));
+        }
+
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(3, 0), false);
+            wb.docs[0].doc.insert_text("item = 99");
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let refreshed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0]
+                .semantic_tokens
+                .as_ref()
+                .is_some_and(|(v, spans)| {
+                    *v == wb.docs[0].doc.version
+                        && spans.iter().any(|s| {
+                            s.line == 3
+                                && s.start == 0
+                                && s.end == 4
+                                && s.kind == bucode::model::syntax::TokenKind::Variable
+                        })
+                })
+        });
+        assert!(refreshed, "semantic tokens did not refresh for the new version");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lsp_inlay_hints_and_code_lenses_apply_and_refresh() {
+    let dir = temp_dir("lsp-inlay-lens");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "let value = 1\nfn demo() {\n    let other = 2\n}\n").unwrap();
+    let cfg = temp_config("lsp-inlay-lens");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            let v = wb.docs[0].doc.version;
+            wb.docs[0]
+                .inlay_hints
+                .as_ref()
+                .is_some_and(|(hv, hints)| *hv == v && hints.len() == 2)
+                && wb.docs[0]
+                    .code_lenses
+                    .as_ref()
+                    .is_some_and(|(lv, lenses)| *lv == v && lenses.len() == 1)
+        });
+        assert!(
+            got,
+            "direct LSP inlay hints/code lenses did not arrive; status={:?} hints={:?} lenses={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].inlay_hints,
+            wb(&h, cx).docs[0].code_lenses
+        );
+        {
+            let wb = wb(&h, cx);
+            let (_, hints) = wb.docs[0].inlay_hints.as_ref().unwrap();
+            assert_eq!(hints[0].line, 0);
+            assert_eq!(hints[0].col, 13);
+            assert_eq!(hints[0].label, ": i32");
+            assert_eq!(hints[0].kind, Some(1));
+            assert!(hints[0].padding_left);
+            assert!(hints[0].padding_right);
+            assert_eq!(hints[0].tooltip, "Inferred type");
+            assert_eq!(hints[1].line, 2);
+            assert_eq!(hints[1].col, 17);
+            let (_, lenses) = wb.docs[0].code_lenses.as_ref().unwrap();
+            assert_eq!(lenses[0].line, 1);
+            assert_eq!(lenses[0].col, 3);
+            assert_eq!(lenses[0].title, "Run demo");
+            assert_eq!(lenses[0].command, "mock.run");
+            assert_eq!(lenses[0].arguments, vec![serde_json::json!("lens"), serde_json::json!("demo")]);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inlay-hint-0-0").is_some());
+        assert!(cx.element_bounds(w, "code-lens-1-0").is_some());
+
+        let lens = cx.element_bounds(w, "code-lens-1-0").unwrap();
+        cx.simulate_click(w, lens.origin.x + 8.0, lens.origin.y + 8.0);
+        cx.draw(w);
+        let ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("command:mock.run") && line.contains("lens"))
+        });
+        assert!(
+            ran,
+            "direct LSP code lens command did not execute: {:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(4, 0), false);
+            wb.docs[0].doc.insert_text("let third = 3\n");
+            cx.notify();
+        })
+        .unwrap();
+        let new_version = wb(&h, cx).docs[0].doc.version;
+        cx.draw(w);
+        let refreshed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0]
+                .inlay_hints
+                .as_ref()
+                .is_some_and(|(v, hints)| *v == new_version && hints.len() == 3)
+                && wb.docs[0]
+                    .code_lenses
+                    .as_ref()
+                    .is_some_and(|(v, lenses)| *v == new_version && lenses.len() == 1)
+        });
+        assert!(
+            refreshed,
+            "direct LSP inlay hints/code lenses did not refresh: version={} hints={:?}",
+            new_version, wb(&h, cx).docs[0].inlay_hints
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lsp_code_action_resolve_applies_resolved_edit() {
+    let dir = temp_dir("lsp-code-action-resolve");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "resolve_me = 1\n").unwrap();
+    let cfg = temp_config("lsp-code-action-resolve");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_clients
+                .get(&bucode::model::syntax::Language::Python)
+                .is_some_and(|client| client.capabilities().code_action_resolve)
+        });
+        assert!(
+            ready,
+            "mock LSP did not advertise codeActionProvider.resolveProvider; status={:?}",
+            wb(&h, cx).status_message
+        );
+
+        cx.simulate_key_with(w, "", ".", true, false);
+        cx.draw(w);
+        let actions_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(s) if s.mode == PaletteMode::CodeActions && s.items.len() >= 3)
+        });
+        assert!(
+            actions_open,
+            "code actions palette did not include unresolved action; status={:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let Overlay::Palette(state) = &wb.overlay else {
+                panic!("expected palette");
+            };
+            assert_eq!(state.items[2].label, "Resolve Replacement");
+            assert!(state.items[2].detail.contains("quickfix"));
+        }
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let resolved = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "RESOLVED = 1\n"
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains(r#"code-action-resolve:{"id": "resolve-replacement"}"#))
+        });
+        assert!(
+            resolved,
+            "codeAction/resolve did not apply; status={:?} text={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.text(),
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Applied code action: Resolve Replacement"),
+            "status={:?}",
+            wb(&h, cx).status_message
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lsp_server_refresh_requests_repoll_document_features() {
+    let dir = temp_dir("lsp-refresh");
+    let file = dir.join("sample.py");
+    std::fs::write(
+        &file,
+        "let value = 1\ndef alpha():\n    let other = 2\nfn refresh() {\n}\n",
+    )
+    .unwrap();
+    let cfg = temp_config("lsp-refresh");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            let v = wb.docs[0].doc.version;
+            wb.docs[0].provider_fold_ranges == vec![(1, 2)]
+                && wb.docs[0]
+                    .inlay_hints
+                    .as_ref()
+                    .is_some_and(|(hv, hints)| *hv == v && hints.len() == 2)
+                && wb.docs[0]
+                    .code_lenses
+                    .as_ref()
+                    .is_some_and(|(lv, lenses)| *lv == v && lenses.len() == 1)
+                && wb.docs[0]
+                    .semantic_tokens
+                    .as_ref()
+                    .is_some_and(|(sv, spans)| *sv == v && !spans.is_empty())
+        });
+        assert!(
+            got,
+            "initial document features did not arrive; status={:?}",
+            wb(&h, cx).status_message
+        );
+        let version_before = wb(&h, cx).docs[0].doc.version;
+
+        cx.draw(w);
+        let lens = cx.element_bounds(w, "code-lens-3-0").unwrap();
+        cx.simulate_click(w, lens.origin.x + 8.0, lens.origin.y + 8.0);
+        cx.draw(w);
+        let refreshed = pump_until(cx, w, &h, timeout, |wb| {
+            let output = &wb.lsp_output;
+            ["910", "911", "912", "913"].iter().all(|id| {
+                output
+                    .iter()
+                    .any(|line| line.starts_with(&format!("refresh-reply:{id}:")))
+            }) && output
+                .iter()
+                .filter(|line| *line == "request:textDocument/inlayHint")
+                .count()
+                >= 2
+                && output
+                    .iter()
+                    .filter(|line| *line == "request:textDocument/codeLens")
+                    .count()
+                    >= 2
+                && output
+                    .iter()
+                    .filter(|line| *line == "request:textDocument/semanticTokens/full")
+                    .count()
+                    >= 2
+                && output
+                    .iter()
+                    .filter(|line| *line == "request:textDocument/foldingRange")
+                    .count()
+                    >= 2
+        });
+        assert!(
+            refreshed,
+            "refresh requests did not repoll features; output={:?} status={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+        assert_eq!(wb(&h, cx).docs[0].doc.version, version_before);
+        let v = wb(&h, cx).docs[0].doc.version;
+        assert!(wb(&h, cx).docs[0]
+            .inlay_hints
+            .as_ref()
+            .is_some_and(|(hv, hints)| *hv == v && hints.len() == 2));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lsp_inlay_hint_actions_apply_edits_and_resolve() {
+    let dir = temp_dir("lsp-inlay-actions");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "hint_resolve = 2\nhint_fix = 1\n").unwrap();
+    let cfg = temp_config("lsp-inlay-actions");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            let v = wb.docs[0].doc.version;
+            wb.docs[0]
+                .inlay_hints
+                .as_ref()
+                .is_some_and(|(hv, hints)| *hv == v && hints.len() == 2)
+        });
+        assert!(
+            got,
+            "direct LSP inlay hints did not arrive; status={:?} hints={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].inlay_hints
+        );
+        {
+            let wb = wb(&h, cx);
+            let (_, hints) = wb.docs[0].inlay_hints.as_ref().unwrap();
+            assert!(hints[0].text_edits.is_empty());
+            assert_eq!(hints[0].data, Some(serde_json::json!({"id": "resolve-hint"})));
+            assert_eq!(hints[1].text_edits.len(), 1);
+            assert_eq!(hints[1].text_edits[0].new_text, "HINT_FIXED");
+        }
+        cx.draw(w);
+        let hint = cx.element_bounds(w, "inlay-hint-0-0").unwrap();
+        cx.simulate_click(w, hint.origin.x + 8.0, hint.origin.y + 8.0);
+        cx.draw(w);
+        let resolved = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "HINT_RESOLVED = 2\nhint_fix = 1\n"
+                && wb.lsp_output
+                    .iter()
+                    .any(|line| line.contains("inlay-hint-resolve:{\"id\": \"resolve-hint\"}"))
+        });
+        assert!(
+            resolved,
+            "inlayHint/resolve did not apply; status={:?} text={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.text(),
+            wb(&h, cx).lsp_output
+        );
+        let refreshed = pump_until(cx, w, &h, timeout, |wb| {
+            let v = wb.docs[0].doc.version;
+            wb.docs[0]
+                .inlay_hints
+                .as_ref()
+                .is_some_and(|(hv, hints)| *hv == v && hints.len() == 1 && hints[0].line == 1)
+        });
+        assert!(
+            refreshed,
+            "inlay hints did not refresh after resolve; status={:?} hints={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].inlay_hints
+        );
+        cx.draw(w);
+        let hint = cx.element_bounds(w, "inlay-hint-1-0").unwrap();
+        cx.simulate_click(w, hint.origin.x + 8.0, hint.origin.y + 8.0);
+        cx.draw(w);
+        let edited = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "HINT_RESOLVED = 2\nHINT_FIXED = 1\n"
+        });
+        assert!(
+            edited,
+            "inlay hint text edit did not apply; status={:?} text={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.text()
+        );
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Applied inlay hint: : fix"),
+            "status={:?}",
+            wb(&h, cx).status_message
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lsp_code_lens_resolve_fills_in_command() {
+    let dir = temp_dir("lsp-code-lens-resolve");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "fn resolve_me() {\n}\n").unwrap();
+    let cfg = temp_config("lsp-code-lens-resolve");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let resolved = pump_until(cx, w, &h, timeout, |wb| {
+            let v = wb.docs[0].doc.version;
+            wb.docs[0].code_lenses.as_ref().is_some_and(|(lv, lenses)| {
+                *lv == v
+                    && lenses.len() == 1
+                    && lenses[0].command == "mock.run"
+                    && lenses[0].title == "Resolved lens resolve_me"
+            }) && wb
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("code-lens-resolve:{\"name\": \"resolve_me\"}"))
+        });
+        assert!(
+            resolved,
+            "codeLens/resolve did not fill in the lens; status={:?} lenses={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].code_lenses,
+            wb(&h, cx).lsp_output
+        );
+        cx.draw(w);
+        let lens = cx.element_bounds(w, "code-lens-0-0").unwrap();
+        cx.simulate_click(w, lens.origin.x + 8.0, lens.origin.y + 8.0);
+        cx.draw(w);
+        let ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("command:mock.run") && line.contains("lens-resolved"))
+        });
+        assert!(
+            ran,
+            "resolved code lens command did not run: {:?}",
+            wb(&h, cx).lsp_output
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lsp_document_highlights_and_links_render_and_open_target() {
+    let dir = temp_dir("lsp-highlight-link");
+    let file = dir.join("sample.py");
+    let linked = dir.join("linked.py");
+    std::fs::write(&file, "see LINK now\nhighlight_me = 1\nvalue = highlight_me\n").unwrap();
+    std::fs::write(&linked, "linked = True\n").unwrap();
+    let cfg = temp_config("lsp-highlight-link");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc_highlights.len() == 2
+                && wb.docs[0].doc_links.len() == 1
+                && wb.docs[0]
+                    .doc_links
+                    .first()
+                    .and_then(|link| link.path.as_ref())
+                    .is_some_and(|path| path == &linked.canonicalize().unwrap())
+        });
+        assert!(
+            got,
+            "document highlights/links did not arrive; status={:?} highlights={:?} links={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc_highlights,
+            wb(&h, cx).docs[0].doc_links
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "doc-highlight-0").is_some());
+        assert!(cx.element_bounds(w, "doc-link-0").is_some());
+        let (x, y) = point_for(&h, cx, 0, 5);
+        cx.simulate_click_with(w, x, y, true, false);
+        cx.draw(w);
+        let opened = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs.len() == 2
+                && wb
+                    .active_doc()
+                    .and_then(|open| open.doc.path.as_ref())
+                    .is_some_and(|path| path.ends_with("linked.py"))
+        });
+        assert!(
+            opened,
+            "document link did not open target; status={:?} docs={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx)
+                .docs
+                .iter()
+                .map(|open| open.doc.path.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Opened link: linked.py"),
+            "status={:?}",
+            wb(&h, cx).status_message
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lsp_selection_range_provider_expands_and_shrinks() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("lsp-selection-range");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "outer inner word\nsecond\n").unwrap();
+    let cfg = temp_config("lsp-selection-range");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_clients
+                .get(&bucode::model::syntax::Language::Python)
+                .is_some()
+        });
+        assert!(ready, "mock LSP did not start");
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 8), false);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let mut expand = |expected: Selection| {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("editor.action.smartSelect.expand", window, cx);
+            });
+            cx.draw(w);
+            let ok = pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].doc.selection == expected
+            });
+            assert!(
+                ok,
+                "selection did not expand via provider; expected={expected:?} got={:?} status={:?}",
+                wb(&h, cx).docs[0].doc.selection,
+                wb(&h, cx).status_message
+            );
+        };
+        expand(Selection::between(Position::new(0, 6), Position::new(0, 11)));
+        expand(Selection::between(Position::new(0, 0), Position::new(0, 16)));
+        expand(Selection::between(Position::new(0, 0), Position::new(2, 0)));
+        let shrunk = {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("editor.action.smartSelect.shrink", window, cx);
+            });
+            cx.draw(w);
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].doc.selection
+                    == Selection::between(Position::new(0, 0), Position::new(0, 16))
+            })
+        };
+        assert!(
+            shrunk,
+            "selection did not shrink via provider; status={:?} selection={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.selection
         );
     });
     let _ = std::fs::remove_dir_all(&dir);

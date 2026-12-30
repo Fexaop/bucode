@@ -10,13 +10,21 @@ const MAX_DEBUG_VARIABLE_ROWS: usize = 512;
 
 use crate::model::document::Position;
 use crate::model::syntax::Language;
-use crate::model::workspace::SearchOptions;
+use crate::model::workspace::{ReplaceSummary, SearchOptions};
 
 use super::icons;
 use super::{
-    ContextMenuState, ContextMenuTarget, FocusArea, SearchJob, SearchScheduler, SidebarView,
-    Workbench,
+    ContextMenuState, ContextMenuTarget, FocusArea, ReplaceJob, ReplaceScheduler, SearchJob,
+    SearchScheduler, SidebarView, Workbench,
 };
+
+fn parse_search_patterns(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
 
 /// A small colored file badge (or a generic document icon).
 pub(super) fn classic_file_icon(lang: Language) -> Div {
@@ -266,7 +274,6 @@ impl Workbench {
         let root_name = self.workspace.root_name.clone();
         let root_path = self.workspace.root.clone().unwrap_or_default();
         let rows = self.workspace.rows_shared();
-        let selected = self.workspace.selected.clone();
         let mut body = div().class("sidebar-body").id("explorer-scroll");
 
         // Open Editors (like VS Code's Explorer top section).
@@ -326,8 +333,7 @@ impl Workbench {
                 row_el = row_el.on_context_menu(cx.listener(
                     move |this, e: &ContextMenuEvent, _, cx| {
                         cx.stop_propagation();
-                        this.focus = FocusArea::Explorer;
-                        this.workspace.selected = Some(ctx_path.clone());
+                        this.select_explorer_single(&ctx_path);
                         this.context_menu = Some(ContextMenuState {
                             x: e.position.x.0,
                             y: e.position.y.0,
@@ -349,9 +355,24 @@ impl Workbench {
             body = body.child(row_el);
         }
 
+        let root_drag_over = self
+            .explorer_drag
+            .as_ref()
+            .is_some_and(|drag| {
+                drag.active
+                    && drag
+                        .drop_target
+                        .as_deref()
+                        .is_some_and(|target| target == root_path.as_path())
+            });
         body = body.child(
             div()
-                .class("section-header explorer-root-header")
+                .id("explorer-root-header")
+                .class(if root_drag_over {
+                    "section-header explorer-root-header drag-over"
+                } else {
+                    "section-header explorer-root-header"
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -362,8 +383,7 @@ impl Workbench {
                 .on_context_menu(cx.listener(
                     move |this, e: &ContextMenuEvent, _, cx| {
                         cx.stop_propagation();
-                        this.focus = FocusArea::Explorer;
-                        this.workspace.selected = Some(root_path.clone());
+                        this.select_explorer_single(&root_path);
                         this.context_menu = Some(ContextMenuState {
                             x: e.position.x.0,
                             y: e.position.y.0,
@@ -387,16 +407,33 @@ impl Workbench {
         for row in rows.iter() {
             let path = row.path.clone();
             let is_dir = row.is_dir;
-            let is_selected = selected.as_deref() == Some(row.path.as_path());
-            let class = if is_selected {
-                "tree-row selected"
-            } else {
-                "tree-row"
-            };
+            let is_selected = self.explorer_is_selected(row.path.as_path());
+            let dragging = self.explorer_drag.as_ref().is_some_and(|drag| {
+                drag.active && drag.sources.iter().any(|source| source == &path)
+            });
+            let drag_over = self.explorer_drag.as_ref().is_some_and(|drag| {
+                drag.active
+                    && drag
+                        .drop_target
+                        .as_deref()
+                        .is_some_and(|target| target == path.as_path())
+            });
+            let mut class = String::from("tree-row");
+            if is_selected {
+                class.push_str(" selected");
+            }
+            if dragging {
+                class.push_str(" dragging");
+            }
+            if drag_over {
+                class.push_str(" drag-over");
+            }
             let pad = 8.0 + row.depth as f32 * 12.0;
             let id = format!("tree-{}", self.rel_path(&path));
             let lang = Language::from_path(&path);
             let ctx_path = path.clone();
+            let drag_path = path.clone();
+            let click_path = path.clone();
 
             let mut row_el = div()
                 .id(id)
@@ -404,30 +441,32 @@ impl Workbench {
                 .pl(px(pad))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.focus = FocusArea::Explorer;
-                        if is_dir {
-                            this.workspace.toggle_dir(&path);
-                        } else {
-                            this.load_file(&path);
-                        }
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        this.select_explorer_row(&drag_path, e.modifiers);
+                        this.begin_explorer_drag(&drag_path, e.position.x.0, e.position.y.0);
                         cx.notify();
                     }),
                 )
+                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    if this.explorer_drag_suppress_click {
+                        this.explorer_drag_suppress_click = false;
+                        return;
+                    }
+                    if e.down.modifiers.control || e.down.modifiers.shift {
+                        return;
+                    }
+                    this.activate_explorer_row(&click_path, is_dir);
+                    cx.notify();
+                }))
                 .on_context_menu(cx.listener(
                     move |this, e: &ContextMenuEvent, _, cx| {
                         cx.stop_propagation();
-                        this.focus = FocusArea::Explorer;
-                        this.workspace.selected = Some(ctx_path.clone());
-                        this.context_menu = Some(ContextMenuState {
-                            x: e.position.x.0,
-                            y: e.position.y.0,
-                            target: ContextMenuTarget::Explorer {
-                                path: ctx_path.clone(),
-                                is_dir,
-                            },
-                            submenus: Vec::new(),
-                        });
+                        this.open_explorer_context(
+                            ctx_path.clone(),
+                            is_dir,
+                            e.position.x.0,
+                            e.position.y.0,
+                        );
                         cx.notify();
                     },
                 ));
@@ -1533,6 +1572,7 @@ impl Workbench {
     fn render_search_body(&mut self, cx: &mut Context<Self>) -> Div {
         let focused = self.focus == FocusArea::Search;
         let query_focused = focused && self.search_field == super::SearchField::Query;
+        let replace_focused = focused && self.search_field == super::SearchField::Replace;
         let include_focused = focused && self.search_field == super::SearchField::Include;
         let exclude_focused = focused && self.search_field == super::SearchField::Exclude;
         let box_class = if query_focused {
@@ -1566,10 +1606,49 @@ impl Workbench {
             )
             .child(input);
 
+        let replace_box = if self.search_replace_open {
+            let replace_class = if replace_focused {
+                "search-box search-replace-box focus"
+            } else {
+                "search-box search-replace-box"
+            };
+            let mut replace_input = span().class(if self.search_replace.is_empty() {
+                "search-input placeholder"
+            } else {
+                "search-input"
+            });
+            if self.search_replace.is_empty() {
+                replace_input = replace_input.child("Replace");
+            } else {
+                replace_input = replace_input.child(self.search_replace.clone());
+            }
+            if replace_focused {
+                replace_input = replace_input.child(span().class("caret").child(""));
+            }
+            Some(
+                div()
+                    .id("search-replace-box")
+                    .class(replace_class)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.focus = FocusArea::Search;
+                            this.search_field = super::SearchField::Replace;
+                            cx.notify();
+                        }),
+                    )
+                    .child(replace_input),
+            )
+        } else {
+            None
+        };
+
         let has_query = !self.search_query.trim().is_empty();
         let case_on = self.search_case_sensitive;
         let word_on = self.search_whole_word;
         let regex_on = self.search_regex;
+        let preserve_case_on = self.search_preserve_case;
+        let replace_open = self.search_replace_open;
         let options = div()
             .class("search-options")
             .child(
@@ -1623,7 +1702,61 @@ impl Workbench {
                         cx.notify();
                     }))
                     .child(".*"),
+            )
+            .child(
+                div()
+                    .id("search-replace-toggle")
+                    .class(if replace_open {
+                        "search-option active"
+                    } else {
+                        "search-option"
+                    })
+                    .title("Toggle Replace")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.search_replace_open = !this.search_replace_open;
+                        if !this.search_replace_open
+                            && this.search_field == super::SearchField::Replace
+                        {
+                            this.search_field = super::SearchField::Query;
+                        }
+                        cx.notify();
+                    }))
+                    .child("Replace"),
+            )
+            .child(
+                div()
+                    .id("search-preserve-case")
+                    .class(if preserve_case_on {
+                        "search-option active"
+                    } else {
+                        "search-option"
+                    })
+                    .title("Preserve Case")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.search_preserve_case = !this.search_preserve_case;
+                        cx.notify();
+                    }))
+                    .child("AB"),
             );
+        let options = if replace_open {
+            options.child(
+                div()
+                    .id("search-replace-all")
+                    .class(if self.search_replacing {
+                        "search-option search-replace-all disabled"
+                    } else {
+                        "search-option search-replace-all"
+                    })
+                    .title("Replace All (Ctrl+Alt+Enter)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.run_replace_all(cx);
+                        cx.notify();
+                    }))
+                    .child("Replace All"),
+            )
+        } else {
+            options
+        };
 
         let include_class = if include_focused {
             "search-box search-filter-box focus"
@@ -1692,10 +1825,21 @@ impl Workbench {
         let mut body = div()
             .class("sidebar-body")
             .id("search-scroll")
-            .child(box_el)
-            .child(options)
-            .child(filters);
+            .child(box_el);
+        if let Some(replace_box) = replace_box {
+            body = body.child(replace_box);
+        }
+        body = body.child(options).child(filters);
 
+        if self.search_replacing {
+            body = body.child(
+                div()
+                    .id("search-replacing")
+                    .class("sidebar-empty")
+                    .child("Replacing..."),
+            );
+            return body;
+        }
         if self.search_running {
             body = body.child(div().class("sidebar-empty").child("Searching..."));
             return body;
@@ -1839,38 +1983,14 @@ impl Workbench {
         self.search_running = true;
         self.search_error = None;
         let excludes = self.settings.search_exclude.clone();
-        let parse_patterns = |text: &str| -> Vec<String> {
-            text.split(',')
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .map(str::to_string)
-                .collect()
-        };
         let options = SearchOptions {
             case_sensitive: self.search_case_sensitive,
             whole_word: self.search_whole_word,
             regex: self.search_regex,
-            include: parse_patterns(&self.search_include),
-            exclude: parse_patterns(&self.search_exclude),
+            include: parse_search_patterns(&self.search_include),
+            exclude: parse_search_patterns(&self.search_exclude),
         };
-        let file_generation = self.workspace.file_index_generation;
-        let files: Arc<Vec<PathBuf>> = match &self.search_files_cache {
-            Some((cached_generation, files)) if *cached_generation == file_generation => {
-                Arc::clone(files)
-            }
-            _ => {
-                let files: Arc<Vec<PathBuf>> = Arc::new(
-                    self.workspace
-                        .file_index
-                        .iter()
-                        .take(20_000)
-                        .cloned()
-                        .collect(),
-                );
-                self.search_files_cache = Some((file_generation, Arc::clone(&files)));
-                files
-            }
-        };
+        let files = self.search_files_snapshot();
         if self.search_scheduler.is_none() {
             let (tx, rx) = std::sync::mpsc::channel();
             let sender = cx.ui_sender();
@@ -1909,6 +2029,184 @@ impl Workbench {
             }
             self.search_running = false;
             self.search_error = Some("Search worker stopped".into());
+        }
+    }
+
+    fn search_files_snapshot(&mut self) -> Arc<Vec<PathBuf>> {
+        let file_generation = self.workspace.file_index_generation;
+        match &self.search_files_cache {
+            Some((cached_generation, files)) if *cached_generation == file_generation => {
+                Arc::clone(files)
+            }
+            _ => {
+                let files: Arc<Vec<PathBuf>> = Arc::new(
+                    self.workspace
+                        .file_index
+                        .iter()
+                        .take(20_000)
+                        .cloned()
+                        .collect(),
+                );
+                self.search_files_cache = Some((file_generation, Arc::clone(&files)));
+                files
+            }
+        }
+    }
+
+    /// Replace all workspace matches on a background worker. Any in-flight
+    /// search is cancelled so stale hits cannot overwrite the refreshed list.
+    pub(crate) fn run_replace_all(&mut self, cx: &mut Context<Self>) {
+        if self.search_replacing {
+            return;
+        }
+        let query = self.search_query.clone();
+        if query.trim().is_empty() {
+            self.status_message = Some("Nothing to replace".into());
+            return;
+        }
+        let Some(root) = self.workspace.root.clone() else {
+            self.status_message = Some("No workspace folder".into());
+            return;
+        };
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search_token
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.search_running = false;
+        self.search_replace_generation = self.search_replace_generation.wrapping_add(1);
+        let generation = self.search_replace_generation;
+        let token = self
+            .search_replace_token
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let excludes = self.settings.search_exclude.clone();
+        let options = SearchOptions {
+            case_sensitive: self.search_case_sensitive,
+            whole_word: self.search_whole_word,
+            regex: self.search_regex,
+            include: parse_search_patterns(&self.search_include),
+            exclude: parse_search_patterns(&self.search_exclude),
+        };
+        let files = self.search_files_snapshot();
+        if self.search_replace_scheduler.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let sender = cx.ui_sender();
+            let weak = cx.weak_entity();
+            let shared_token = self.search_replace_token.clone();
+            match std::thread::Builder::new()
+                .name("bucode-replace".into())
+                .spawn(move || super::replace_worker(rx, sender, weak, shared_token))
+            {
+                Ok(handle) => {
+                    self.search_replace_scheduler =
+                        Some(ReplaceScheduler::new(tx, handle));
+                }
+                Err(error) => {
+                    self.search_replacing = false;
+                    self.search_error = Some(format!("Replace worker failed: {error}"));
+                    return;
+                }
+            }
+        }
+        self.search_replacing = true;
+        self.search_error = None;
+        let job = ReplaceJob {
+            root,
+            files,
+            query,
+            replacement: self.search_replace.clone(),
+            excludes,
+            options,
+            preserve_case: self.search_preserve_case,
+            token,
+            generation,
+        };
+        let sent = self
+            .search_replace_scheduler
+            .as_ref()
+            .is_some_and(|scheduler| scheduler.schedule(job));
+        if !sent {
+            if let Some(mut scheduler) = self.search_replace_scheduler.take() {
+                scheduler.shutdown();
+            }
+            self.search_replacing = false;
+            self.search_error = Some("Replace worker stopped".into());
+        }
+    }
+
+    /// Apply a completed workspace replace: reload clean open documents from
+    /// disk, warn on dirty buffers, report the count, and refresh results.
+    pub(crate) fn finish_replace_all(
+        &mut self,
+        result: Result<ReplaceSummary, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_replacing = false;
+        match result {
+            Err(error) => {
+                self.search_error = Some(error.clone());
+                self.search_searched = true;
+                self.status_message = Some(error);
+            }
+            Ok(summary) => {
+                let changed = summary.changed_files;
+                let mut warning = None;
+                for idx in 0..self.docs.len() {
+                    if self.docs[idx].restore_token.is_some() {
+                        continue;
+                    }
+                    let Some(path) = self.docs[idx].doc.path.clone() else {
+                        continue;
+                    };
+                    let key = Self::diag_key(&path);
+                    if !changed
+                        .iter()
+                        .any(|changed_path| changed_path == &path || Self::diag_key(changed_path) == key)
+                    {
+                        continue;
+                    }
+                    if self.docs[idx].doc.dirty {
+                        warning = Some(format!(
+                            "{} changed on disk; keeping unsaved buffer",
+                            self.docs[idx].doc.name()
+                        ));
+                        continue;
+                    }
+                    match self.docs[idx].doc.revert_from_disk() {
+                        Ok(true) => {
+                            self.docs[idx].reset_caches_after_reload();
+                            let lang = self.docs[idx].doc.language;
+                            self.lsp_did_close(&path, lang);
+                            self.lsp_did_open(idx);
+                            self.find.index = 0;
+                            self.ensure_cursor_visible();
+                            self.schedule_session_save();
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            warning = Some(format!("Reload failed: {error}"));
+                        }
+                    }
+                }
+                let files = changed.len();
+                let count = summary.replacements;
+                if let Some(first_error) = summary.errors.first() {
+                    self.search_error = Some(format!("Replace failed: {first_error}"));
+                    self.search_searched = true;
+                    self.status_message = Some(format!("Replace failed: {first_error}"));
+                } else {
+                    self.status_message = Some(match warning {
+                        Some(warning) => warning,
+                        None => format!(
+                            "Replaced {count} occurrence{} across {files} file{}",
+                            if count == 1 { "" } else { "s" },
+                            if files == 1 { "" } else { "s" }
+                        ),
+                    });
+                    if !self.search_query.trim().is_empty() && self.workspace.root.is_some() {
+                        self.run_search(cx);
+                    }
+                }
+            }
         }
     }
 }
