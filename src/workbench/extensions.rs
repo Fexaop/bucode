@@ -6931,29 +6931,18 @@ impl Workbench {
         container
     }
 
-    fn render_ext_welcome(&mut self, view_id: &str, cx: &mut Context<Self>) -> Option<Div> {
-        let mut ctx = self.key_context();
-        ctx.extra
-            .insert("view".to_string(), serde_json::json!(view_id));
-        let mut contents: Vec<(String, String)> = Vec::new();
-        for ext in self.extensions.iter().filter(|ext| extension_is_available(ext)) {
-            for welcome in &ext.view_welcomes {
-                if welcome.view.trim() != view_id {
-                    continue;
-                }
-                let when = welcome.when.as_deref().map(str::trim).unwrap_or("");
-                if !when.is_empty() && !ctx.eval(when) {
-                    continue;
-                }
-                if !welcome.contents.trim().is_empty() {
-                    contents.push((ext.id.clone(), welcome.contents.clone()));
-                }
-            }
-        }
+    pub(super) fn render_ext_welcome(
+        &mut self,
+        view_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let contents = self.welcome_content_blocks(view_id);
         if contents.is_empty() {
             return None;
         }
-        let mut wrap = div().class("ext-welcome");
+        let mut wrap = div()
+            .id(format!("ext-welcome-{view_id}"))
+            .class("ext-welcome");
         let mut lines_rendered = 0usize;
         'outer: for (ext_id, block) in contents {
             for raw_line in block.lines() {
@@ -6964,21 +6953,22 @@ impl Workbench {
                 if line.is_empty() {
                     continue;
                 }
+                let line_index = lines_rendered;
                 lines_rendered += 1;
                 let mut row = div().class("ext-welcome-line");
-                for segment in parse_welcome_line(line) {
+                for (segment_index, segment) in
+                    parse_welcome_line(line).into_iter().enumerate()
+                {
                     match segment {
                         WelcomeSegment::Text(text) => {
                             row = row.child(span().class("ext-welcome-text").child(text));
                         }
                         WelcomeSegment::Icon(name) => {
-                            if let Some(icon) =
-                                icons::extension_named_icon(
-                                    &self.ext_custom_icons,
-                                    Some(ext_id.as_str()),
-                                    &name,
-                                )
-                            {
+                            if let Some(icon) = icons::extension_named_icon(
+                                &self.ext_custom_icons,
+                                Some(ext_id.as_str()),
+                                &name,
+                            ) {
                                 row = row.child(icon.class("ext-welcome-icon"));
                             } else {
                                 row = row.child(
@@ -6992,6 +6982,9 @@ impl Workbench {
                             let cmd = command.clone();
                             row = row.child(
                                 div()
+                                    .id(format!(
+                                        "ext-welcome-link-{view_id}-{line_index}-{segment_index}"
+                                    ))
                                     .class("ext-welcome-link")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
@@ -7004,6 +6997,9 @@ impl Workbench {
                             let target = url.clone();
                             row = row.child(
                                 div()
+                                    .id(format!(
+                                        "ext-welcome-link-{view_id}-{line_index}-{segment_index}"
+                                    ))
                                     .class("ext-welcome-link")
                                     .title(url)
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -7023,6 +7019,61 @@ impl Workbench {
             }
         }
         Some(wrap)
+    }
+
+    /// Visible `viewsWelcome` blocks for a rendered view surface, in
+    /// contribution order. Targets resolve through VS Code's
+    /// `ViewIdentifierMap` aliases. Surfaces bucode does not render (the
+    /// Testing view and built-in `remote`/`test` container views) are skipped
+    /// here rather than dropped from extension manifests.
+    fn welcome_content_blocks(&self, view_id: &str) -> Vec<(String, String)> {
+        if !self.welcome_view_rendered(view_id) {
+            return Vec::new();
+        }
+        let mut ctx = self.key_context();
+        ctx.extra
+            .insert("view".to_string(), serde_json::json!(view_id));
+        let mut contents: Vec<(String, String)> = Vec::new();
+        for ext in self.extensions.iter().filter(|ext| extension_is_available(ext)) {
+            for welcome in &ext.view_welcomes {
+                if canonical_welcome_view_id(&welcome.view) != view_id {
+                    continue;
+                }
+                let when = welcome.when.as_deref().map(str::trim).unwrap_or("");
+                if !when.is_empty() && !ctx.eval(when) {
+                    continue;
+                }
+                if !welcome.contents.trim().is_empty() {
+                    contents.push((ext.id.clone(), welcome.contents.clone()));
+                }
+            }
+        }
+        contents
+    }
+
+    /// Whether this workbench draws a welcome surface for the canonical view
+    /// ID. The built-in debug, explorer empty view, and SCM views render;
+    /// Testing has no view, and contributed views in the built-in
+    /// `remote`/`test` containers are never rendered.
+    fn welcome_view_rendered(&self, view_id: &str) -> bool {
+        match view_id {
+            "workbench.debug.welcome"
+            | "workbench.explorer.emptyView"
+            | "workbench.scm" => true,
+            "workbench.view.testing" => false,
+            _ => self
+                .ext_views
+                .iter()
+                .find(|view| view.id == view_id)
+                .is_some_and(|view| match view.container.as_str() {
+                    "remote" | "test" => false,
+                    "explorer" | "scm" | "debug" => true,
+                    container => self
+                        .ext_view_containers
+                        .iter()
+                        .any(|candidate| candidate.id == container),
+                }),
+        }
     }
 
     /// Initial collapsed state for a contributed view. VS Code collapses all
@@ -7986,6 +8037,18 @@ impl Workbench {
         );
         self.show_global_webview(&panel_id);
         true
+    }
+}
+
+/// VS Code's `ViewIdentifierMap`: `viewsWelcome.view` aliases for built-in
+/// viewlet IDs mapped to their canonical view IDs.
+fn canonical_welcome_view_id(view: &str) -> &str {
+    match view.trim() {
+        "explorer" => "workbench.explorer.emptyView",
+        "debug" => "workbench.debug.welcome",
+        "scm" => "workbench.scm",
+        "testing" => "workbench.view.testing",
+        other => other,
     }
 }
 
@@ -10636,6 +10699,110 @@ mod tests {
             rebase_path_through_effects(Path::new("/ws/gone/a.rs"), &effects),
             None
         );
+    }
+
+    #[test]
+    fn canonical_welcome_view_ids_follow_vscode_aliases() {
+        assert_eq!(
+            canonical_welcome_view_id("explorer"),
+            "workbench.explorer.emptyView"
+        );
+        assert_eq!(
+            canonical_welcome_view_id(" debug "),
+            "workbench.debug.welcome"
+        );
+        assert_eq!(canonical_welcome_view_id("scm"), "workbench.scm");
+        assert_eq!(
+            canonical_welcome_view_id("testing"),
+            "workbench.view.testing"
+        );
+        assert_eq!(canonical_welcome_view_id(" acme.view "), "acme.view");
+        assert_eq!(canonical_welcome_view_id(""), "");
+    }
+
+    #[test]
+    fn welcome_blocks_resolve_aliases_filter_when_and_skip_unrendered_surfaces() {
+        use crate::services::exthost::ViewWelcomeContribution;
+
+        let (mut wb, cfg) = test_workbench("welcome-blocks");
+        let mut container = container_fixture("acme.side", "Acme Side");
+        container.location = "activitybar".to_string();
+        let welcome = |view: &str, contents: &str, when: Option<&str>| ViewWelcomeContribution {
+            view: view.to_string(),
+            contents: contents.to_string(),
+            when: when.map(str::to_string),
+            extension: Some("acme.welcome".to_string()),
+        };
+        let mut ext = extension_fixture(
+            "acme.welcome",
+            vec![container],
+            vec![
+                view_fixture("acme.sideView", "acme.side"),
+                view_fixture("acme.remoteView", "remote"),
+                view_fixture("acme.testView", "test"),
+            ],
+        );
+        ext.view_welcomes = vec![
+            welcome(
+                "debug",
+                "Debug ready",
+                Some("demo.ready && !virtualWorkspace"),
+            ),
+            welcome(
+                "workbench.debug.welcome",
+                "Debug gated",
+                Some("!demo.ready"),
+            ),
+            welcome(
+                "debug",
+                "Debug view context",
+                Some("view == 'workbench.debug.welcome'"),
+            ),
+            welcome("testing", "Testing target", Some("shellExecutionSupported")),
+            welcome("acme.sideView", "Side welcome", None),
+            welcome("acme.remoteView", "Remote target", None),
+            welcome("acme.testView", "Test container target", None),
+        ];
+        wb.on_exthost_ready(vec![ext], Vec::new());
+        wb.ext_context_keys
+            .insert("demo.ready".to_string(), json!(true));
+
+        assert_eq!(
+            wb.welcome_content_blocks("workbench.debug.welcome"),
+            vec![
+                ("acme.welcome".to_string(), "Debug ready".to_string()),
+                (
+                    "acme.welcome".to_string(),
+                    "Debug view context".to_string()
+                ),
+            ]
+        );
+        assert!(wb.welcome_content_blocks("workbench.view.testing").is_empty());
+        assert!(wb.welcome_content_blocks("acme.remoteView").is_empty());
+        assert!(wb.welcome_content_blocks("acme.testView").is_empty());
+        assert!(wb.welcome_content_blocks("unknown.view").is_empty());
+        assert_eq!(
+            wb.welcome_content_blocks("acme.sideView"),
+            vec![(
+                "acme.welcome".to_string(),
+                "Side welcome".to_string()
+            )]
+        );
+
+        wb.ext_context_keys
+            .insert("demo.ready".to_string(), json!(false));
+        assert_eq!(
+            wb.welcome_content_blocks("workbench.debug.welcome"),
+            vec![
+                ("acme.welcome".to_string(), "Debug gated".to_string()),
+                (
+                    "acme.welcome".to_string(),
+                    "Debug view context".to_string()
+                ),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 
     #[test]

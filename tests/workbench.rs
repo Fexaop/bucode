@@ -27282,3 +27282,150 @@ fn merge_editor_navigates_resolves_compares_base_and_completes() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn extension_welcome_renders_debug_alias_and_runs_command_link_args() {
+    let dir = temp_dir("ext-welcome");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "print('hi')\n").unwrap();
+    let cfg = temp_config("ext-welcome");
+    let ext_dir = cfg.join("extensions").join("welcome-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "welcome-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "displayName": "Welcome Demo",
+            "main": "./extension.js",
+            "activationEvents": ["onStartupFinished"],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.welcomeArgs", "title": "Welcome Args" }
+                ],
+                "viewsWelcome": [
+                    {
+                        "view": "debug",
+                        "when": "!demo.welcomeReady",
+                        "contents": "[Hidden debug](command:demo.welcomeArgs?%5B%22hidden%22%5D)"
+                    },
+                    {
+                        "view": "debug",
+                        "when": "demo.welcomeReady && !virtualWorkspace",
+                        "contents": "[Show automatic Python configurations](command:demo.welcomeArgs?%5B%22debugpy%22%5D)"
+                    },
+                    {
+                        "view": "workbench.debug.welcome",
+                        "when": "view == 'workbench.debug.welcome'",
+                        "contents": "[Direct debug target](command:demo.welcomeArgs?%5B%22direct%22%5D)"
+                    },
+                    {
+                        "view": "testing",
+                        "when": "shellExecutionSupported",
+                        "contents": "[Testing hidden](command:demo.welcomeArgs?%5B%22testing%22%5D)"
+                    },
+                    {
+                        "view": "demo.remoteView",
+                        "contents": "[Remote hidden](command:demo.welcomeArgs?%5B%22remote%22%5D)"
+                    }
+                ],
+                "views": {
+                    "remote": [
+                        { "id": "demo.remoteView", "name": "Remote View" }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = async function (context) {
+  context.subscriptions.push(vscode.commands.registerCommand('demo.welcomeArgs', function (arg) {
+    vscode.window.showInformationMessage('welcome-args:' + JSON.stringify(arg));
+  }));
+  await vscode.commands.executeCommand('setContext', 'demo.welcomeReady', true);
+};
+exports.deactivate = function () {};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_context_keys
+                    .get("demo.welcomeReady")
+                    .is_some_and(|value| value == &serde_json::Value::Bool(true))
+                && wb.ext_views.iter().any(|view| view.id == "demo.remoteView")
+        });
+        assert!(
+            ready,
+            "extension host did not expose welcome fixture (ready={}, keys={:?}, views={:?})",
+            wb(&h, cx).exthost_ready,
+            wb(&h, cx).ext_context_keys,
+            wb(&h, cx).ext_views
+        );
+
+        let activity = cx
+            .element_bounds(w, "activity-Run")
+            .expect("Run activity item");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::Run);
+        assert!(cx.element_bounds(w, "run-start").is_some());
+        assert!(cx.element_bounds(w, "run-add-config").is_some());
+        assert!(
+            cx.element_bounds(w, "ext-welcome-workbench.debug.welcome")
+                .is_some(),
+            "debug welcome wrapper should render in the Run and Debug empty state"
+        );
+        let alias_link = cx
+            .element_bounds(w, "ext-welcome-link-workbench.debug.welcome-0-0")
+            .expect("debug alias welcome link");
+        assert!(
+            cx.element_bounds(w, "ext-welcome-link-workbench.debug.welcome-1-0")
+                .is_some(),
+            "direct workbench.debug.welcome target should also render"
+        );
+        assert!(
+            cx.element_bounds(w, "ext-welcome-link-workbench.debug.welcome-2-0")
+                .is_none(),
+            "when-gated, Testing, and remote-container welcomes must not render"
+        );
+
+        cx.simulate_click(
+            w,
+            alias_link.origin.x + 5.0,
+            alias_link.origin.y + 5.0,
+        );
+        cx.draw(w);
+        let ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("welcome-args:\"debugpy\""))
+        });
+        assert!(
+            ran,
+            "welcome command link did not pass decoded ?args; output={:?} status={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+        assert!(
+            !wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("welcome-args:\"hidden\"")),
+            "when-false welcome entry executed"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

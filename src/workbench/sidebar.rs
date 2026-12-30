@@ -564,6 +564,9 @@ impl Workbench {
                     }))
                     .child("Add Configuration..."),
             );
+            if let Some(welcome) = self.render_ext_welcome("workbench.debug.welcome", cx) {
+                empty = empty.child(welcome);
+            }
             let ext_views = self.render_ext_container_views("debug", cx);
             return body.child(empty).child(ext_views);
         }

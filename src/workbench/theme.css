@@ -4080,6 +4080,10 @@ html, body {
   padding: 18px 16px;
 }
 
+.run-empty .ext-welcome {
+  padding: 0;
+}
+
 .run-hero-title {
   font-size: 13px;
   font-weight: 600;
