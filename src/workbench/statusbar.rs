@@ -11,7 +11,11 @@ use super::{ExtStatusItem, FocusArea, Workbench};
 
 const STATUS_MESSAGE_MAX_CHARS: usize = 120;
 const STATUS_TOOLTIP_MAX_CHARS: usize = 1024;
+/// Maximum characters rendered from one status item label.
 const STATUS_ITEM_TEXT_MAX_CHARS: usize = 512;
+/// Extension status items are kept intact a little longer so state-tracker
+/// items expose their full state, while rendering stays capped above.
+const STATUS_ITEM_STORED_TEXT_MAX_CHARS: usize = 1024;
 const STATUS_ITEM_ICON_LIMIT: usize = 32;
 const COMMAND_ERROR_SUMMARY_MAX_CHARS: usize = 180;
 const COMMAND_ERROR_LOG_MAX_LINES: usize = 16;
@@ -71,7 +75,7 @@ pub(super) fn bound_status_message(raw: &str, max_chars: usize) -> (String, bool
 /// Bound untrusted extension status-bar text before storing it.
 pub(super) fn bound_status_item_text(raw: &str) -> String {
     let trimmed = raw.trim();
-    let (bounded, _) = truncate_chars(trimmed, STATUS_ITEM_TEXT_MAX_CHARS);
+    let (bounded, _) = truncate_chars(trimmed, STATUS_ITEM_STORED_TEXT_MAX_CHARS);
     bounded
 }
 
@@ -313,6 +317,13 @@ pub(super) fn status_item_colors(item: &ExtStatusItem) -> (String, String) {
         }
         classes.push_str(class);
     };
+    if item.color.is_none() {
+        match item.severity {
+            1 => push_class("status-color-warning"),
+            2 => push_class("status-color-error"),
+            _ => {}
+        }
+    }
     if let Some(fg) = item.color.as_deref() {
         if let Some(hex) = safe_hex_color(fg) {
             style.push_str("color: ");
@@ -625,6 +636,9 @@ impl Workbench {
             el = el.title(tip);
         }
         let mut label = div().class("status-label");
+        if item.busy {
+            label = label.child(icons::icon_class(icons::SYNC, "codicon-modifier-spin"));
+        }
         for part in parts {
             match part {
                 StatusTextPart::Text(text) => {
@@ -813,6 +827,20 @@ mod tests {
         let tip = status_item_tooltip(&item).unwrap();
         assert_eq!(tip.chars().count(), STATUS_TOOLTIP_MAX_CHARS);
         assert!(tip.ends_with('…'));
+
+        // Stored extension text allows longer state dumps, but rendering still
+        // caps the visible label independently.
+        let stored = bound_status_item_text(&huge);
+        assert_eq!(stored.chars().count(), STATUS_ITEM_STORED_TEXT_MAX_CHARS);
+        assert!(stored.ends_with('…'));
+        let rendered: usize = parse_status_text(&huge)
+            .iter()
+            .map(|part| match part {
+                StatusTextPart::Text(text) => text.chars().count(),
+                StatusTextPart::Icon { .. } => 0,
+            })
+            .sum();
+        assert_eq!(rendered, STATUS_ITEM_TEXT_MAX_CHARS);
     }
 
     #[test]
@@ -857,6 +885,18 @@ mod tests {
         let (classes, style) = status_item_colors(&item);
         assert_eq!(style, "");
         assert!(classes.contains("status-bg-warning"));
+        assert!(!classes.contains("status-color"));
+
+        let mut warning = ExtStatusItem {
+            severity: 1,
+            ..Default::default()
+        };
+        assert!(status_item_colors(&warning).0.contains("status-color-warning"));
+        warning.severity = 2;
+        assert!(status_item_colors(&warning).0.contains("status-color-error"));
+        warning.color = Some("#abcdef".into());
+        let (classes, style) = status_item_colors(&warning);
+        assert!(style.contains("color: #abcdef;"));
         assert!(!classes.contains("status-color"));
     }
 }

@@ -55,7 +55,9 @@ use crate::model::document::{
 };
 use crate::model::extension_state::ExtensionState;
 use crate::model::git::GitStatus;
-use crate::model::keymap::{Chord, ExtensionKeybinding, KeyContext, Keymap, parse_sequence};
+use crate::model::keymap::{
+    Chord, DebugContextState, ExtensionKeybinding, KeyContext, Keymap, parse_sequence,
+};
 use crate::model::debug::normalize_debug_path;
 use crate::model::session::{
     PersistedDataBreakpoint, PersistedExceptionFilter, PersistedFunctionBreakpoint,
@@ -2175,6 +2177,10 @@ pub struct ExtStatusItem {
     pub background_color: Option<String>,
     /// Accessible name (`StatusBarItem.name`).
     pub name: String,
+    /// Language status severity: 0 information, 1 warning, 2 error.
+    pub severity: i32,
+    /// Language status busy indicator.
+    pub busy: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2608,11 +2614,15 @@ pub struct Workbench {
     pub ext_sidebar_container: String,
     pub ext_panel_container: Option<String>,
     pub ext_secondary_container: Option<String>,
+    /// Last explicitly focused contributed view. Built-in viewlets and
+    /// visibility are resolved dynamically in `resolve_focused_view`.
+    pub focused_view: Option<String>,
     /// View-title overflow (`...`) menu when opened.
     pub ext_view_menu: Option<ExtViewMenuState>,
-    /// Builtin or extension command queued by extension UI (welcome links,
-    /// view actions) to run on the next frame where `Window` is available.
-    pub(super) pending_view_command: Option<String>,
+    /// Builtin or extension command (with optional command-URI arguments)
+    /// queued by extension UI (welcome links, view actions) to run on the next
+    /// frame where `Window` is available.
+    pub(super) pending_view_command: Option<(String, Vec<Value>)>,
     /// Dynamic context keys set by extensions through `setContext`.
     pub ext_context_keys: HashMap<String, Value>,
     pub ext_progress: BTreeMap<i64, ExtProgressState>,
@@ -2927,6 +2937,7 @@ impl Workbench {
             ext_sidebar_container: String::new(),
             ext_panel_container: None,
             ext_secondary_container: None,
+            focused_view: None,
             pending_view_command: None,
             ext_view_menu: None,
             ext_context_keys: HashMap::new(),
@@ -3389,10 +3400,30 @@ impl Workbench {
     /// Internal fallible file load used by Go Back / Go Forward so a missing
     /// target can be pruned without leaving a dangling history stop.
     fn load_file_checked(&mut self, path: &Path) -> bool {
+        self.load_file_with_view_type(path, None)
+    }
+
+    /// Load a file with an optional explicit editor view type from
+    /// `vscode.openWith`. `None` uses the default editor association,
+    /// `"default"` forces the built-in text editor, and any other id opens
+    /// that contributed custom editor.
+    pub(super) fn load_file_with_view_type(
+        &mut self,
+        path: &Path,
+        view_type: Option<&str>,
+    ) -> bool {
         self.sync_navigation_location(navigation::NavReason::Normal);
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if self.open_custom_editor_for_path(&path) {
-            return true;
+        match view_type.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(requested) if requested.eq_ignore_ascii_case("default") => {}
+            Some(requested) => {
+                return self.open_custom_editor_for_view_type(&path, requested);
+            }
+            None => {
+                if self.open_custom_editor_for_path(&path) {
+                    return true;
+                }
+            }
         }
         if let Some(i) = self
             .docs
@@ -5180,6 +5211,7 @@ impl Workbench {
     /// `activate_explorer_row`) so press+drag does not mutate the tree layout.
     pub(crate) fn select_explorer_row(&mut self, path: &Path, mods: Modifiers) {
         self.focus = FocusArea::Explorer;
+        self.focused_view = None;
         if mods.shift {
             self.extend_explorer_selection(path);
             return;
@@ -5216,6 +5248,7 @@ impl Workbench {
     /// Open a file or toggle a folder on a plain Explorer click release.
     pub(crate) fn activate_explorer_row(&mut self, path: &Path, is_dir: bool) {
         self.focus = FocusArea::Explorer;
+        self.focused_view = None;
         self.select_explorer_single(path);
         if is_dir {
             self.workspace.toggle_dir(path);
@@ -5236,6 +5269,7 @@ impl Workbench {
         y: f32,
     ) {
         self.focus = FocusArea::Explorer;
+        self.focused_view = None;
         let extended_primary = match self.workspace.selected.as_deref() {
             Some(primary) => self.explorer_selection.iter().any(|p| p == primary),
             None => !self.explorer_selection.is_empty(),
@@ -6475,10 +6509,26 @@ impl Workbench {
     // ---- commands ---------------------------------------------------------
 
     pub fn execute_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.with_cursor_history(|this| this.execute_command_inner(id, window, cx));
+        self.execute_command_with_args(id, &[], window, cx);
     }
 
-    fn execute_command_inner(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn execute_command_with_args(
+        &mut self,
+        id: &str,
+        args: &[Value],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_cursor_history(|this| this.execute_command_inner(id, args, window, cx));
+    }
+
+    fn execute_command_inner(
+        &mut self,
+        id: &str,
+        args: &[Value],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = None;
         self.editor_tab_menu = None;
         self.context_menu = None;
@@ -7052,23 +7102,27 @@ impl Workbench {
             "view.explorer" => {
                 self.sidebar = SidebarView::Explorer;
                 self.sidebar_visible = true;
+                self.focused_view = None;
             }
             "view.source_control" => {
                 self.sidebar = SidebarView::SourceControl;
                 self.sidebar_visible = true;
                 self.focus = FocusArea::Explorer;
+                self.focused_view = None;
                 self.refresh_git(cx);
             }
             "view.search" => {
                 self.sidebar = SidebarView::Search;
                 self.sidebar_visible = true;
                 self.focus = FocusArea::Search;
+                self.focused_view = None;
                 self.search_field = SearchField::Query;
             }
             "view.replace" => {
                 self.sidebar = SidebarView::Search;
                 self.sidebar_visible = true;
                 self.focus = FocusArea::Search;
+                self.focused_view = None;
                 self.search_replace_open = true;
                 self.search_field = SearchField::Replace;
             }
@@ -7076,6 +7130,7 @@ impl Workbench {
                 self.sidebar = SidebarView::Extensions;
                 self.sidebar_visible = true;
                 self.focus = FocusArea::ExtensionsSearch;
+                self.focused_view = None;
             }
             "extensions.install_vsix" => {
                 self.sidebar = SidebarView::Extensions;
@@ -7086,6 +7141,7 @@ impl Workbench {
                 self.sidebar = SidebarView::Run;
                 self.sidebar_visible = true;
                 self.focus = FocusArea::Explorer;
+                self.focused_view = None;
                 self.reload_debug_configs();
             }
             "debug.select_configuration" => self.debug_open_config_palette(),
@@ -7191,6 +7247,19 @@ impl Workbench {
             "preferences.open_settings_ui" | "preferences.settings" => {
                 self.open_settings_view(cx);
             }
+            "workbench.action.openSettings" => {
+                self.settings_query =
+                    settings::open_settings_query_arg(args).unwrap_or_default();
+                self.open_settings_view(cx);
+            }
+            "workbench.action.debug.selectandstart" => {
+                let debug_type = args
+                    .first()
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                self.debug_select_and_start(debug_type);
+            }
             "preferences.open_workspace_settings" => {
                 if let Some(root) = self.workspace.root.clone() {
                     let path = crate::model::settings::workspace_settings_path(&root);
@@ -7232,7 +7301,7 @@ impl Workbench {
             }
             _ => {
                 if self.exthost_ready && self.exthost.is_some() {
-                    self.run_extension_command(id, cx);
+                    self.run_extension_command_with_args(id, args.to_vec(), cx);
                 } else {
                     self.status_message = Some(format!("Unknown command: {id}"));
                 }
@@ -8279,6 +8348,59 @@ impl Workbench {
 
     // ---- settings / keymap -------------------------------------------------
 
+    /// Resolve VS Code's debug context keys from the active debug session.
+    /// A selected compound child takes precedence while it is active; when it
+    /// is not, fall back to the active primary session and then any active
+    /// compound child.
+    fn debug_context_keys(&self) -> (bool, DebugContextState, Option<String>) {
+        let active_status = |status: DebugStatus| {
+            matches!(
+                status,
+                DebugStatus::Starting | DebugStatus::Running | DebugStatus::Paused
+            )
+        };
+        if !self.debug.is_active() {
+            return (false, DebugContextState::Inactive, None);
+        }
+        let selected = self
+            .debug
+            .selected_session
+            .and_then(|index| self.debug.compound_children.get(index))
+            .filter(|child| active_status(child.status));
+        let (status, debug_type) = if let Some(child) = selected {
+            (child.status, Some(child.kind.as_str()))
+        } else if active_status(self.debug.status) {
+            (
+                self.debug.status,
+                self.debug.session_type.as_deref().or_else(|| {
+                    self.debug
+                        .active_config
+                        .as_ref()
+                        .map(|config| config.kind.as_str())
+                }),
+            )
+        } else if let Some(child) = self
+            .debug
+            .compound_children
+            .iter()
+            .find(|child| active_status(child.status))
+        {
+            (child.status, Some(child.kind.as_str()))
+        } else {
+            return (false, DebugContextState::Inactive, None);
+        };
+        let state = match status {
+            DebugStatus::Starting => DebugContextState::Initializing,
+            DebugStatus::Running => DebugContextState::Running,
+            DebugStatus::Paused => DebugContextState::Stopped,
+            DebugStatus::Idle | DebugStatus::Terminated => DebugContextState::Inactive,
+        };
+        let debug_type = debug_type
+            .filter(|kind| !kind.is_empty())
+            .map(str::to_string);
+        (true, state, debug_type)
+    }
+
     pub fn key_context(&self) -> KeyContext {
         let focus = self.focus;
         let active = self.active_doc();
@@ -8382,22 +8504,17 @@ impl Workbench {
                 })
             ),
         );
-        extra.insert(
-            "debugState".to_string(),
-            serde_json::json!(if !self.debug.is_active() {
-                "inactive"
-            } else if self.debug.selected_is_paused() {
-                "stopped"
-            } else {
-                "running"
-            }),
-        );
         if let Some(session_type) = self.debug.session_type.as_deref() {
             extra.insert(
                 "debugConfigurationType".to_string(),
                 serde_json::json!(session_type),
             );
         }
+        // `debugState`/`inDebugMode`/`debugType` resolve from typed KeyContext
+        // fields below so compound sessions and the initializing state are
+        // represented faithfully and extension `setContext` overrides still
+        // take precedence in `KeyContext::lookup_opt`.
+        let (in_debug_mode, debug_state, debug_type) = self.debug_context_keys();
         let sidebar_shown = self.sidebar_shown();
         let explorer_viewlet_visible = sidebar_shown && self.sidebar == SidebarView::Explorer;
         let search_viewlet_visible = sidebar_shown && self.sidebar == SidebarView::Search;
@@ -8433,7 +8550,6 @@ impl Workbench {
             focus == FocusArea::Search && self.search_field == SearchField::Query;
         let replace_input_focus = (focus == FocusArea::Find && self.find.focus_replace)
             || (focus == FocusArea::Search && self.search_field == SearchField::Replace);
-        let in_debug_mode = self.debug.is_active();
         let debug_paused = in_debug_mode && self.debug.selected_is_paused();
         KeyContext {
             editor_text_focus: focus == FocusArea::Editor,
@@ -8495,10 +8611,13 @@ impl Workbench {
             panel_maximized: self.panel_maximized,
             in_zen_mode: self.zen_mode,
             in_debug_mode,
+            debug_state,
+            debug_type,
             debug_paused,
             debug_console_focus: focus == FocusArea::DebugConsole,
             diff_editor_focus: focus == FocusArea::Diff,
             merge_editor_focus: focus == FocusArea::Merge,
+            focused_view: self.resolve_focused_view(),
             resource_language: language,
             resource_scheme: scheme,
             resource_filename: filename,
@@ -8507,6 +8626,78 @@ impl Workbench {
             resource_path: path_str,
             extra,
         }
+    }
+
+    /// Resolve `focusedView` for the current focus area and sidebar/panel
+    /// selection. Explicitly focused contributed views win only while their
+    /// container is the one currently on screen; built-in viewlets fall back
+    /// to their primary view ID.
+    fn resolve_focused_view(&self) -> Option<String> {
+        let explicit_in = |container: &str| {
+            self.focused_view.as_deref().filter(|id| {
+                !id.is_empty()
+                    && self
+                        .ext_views
+                        .iter()
+                        .any(|view| view.id == *id && view.container == container)
+            })
+        };
+        let first_view_in = |container: &str| {
+            self.ext_views
+                .iter()
+                .find(|view| {
+                    view.container == container
+                        && matches!(view.kind.as_str(), "tree" | "webview")
+                })
+                .map(|view| view.id.clone())
+        };
+        if self.focus == FocusArea::ScmInput {
+            return (self.sidebar_visible && self.sidebar == SidebarView::SourceControl)
+                .then(|| "workbench.scm".to_string());
+        }
+        let sidebar_view_focus = matches!(
+            self.focus,
+            FocusArea::Explorer | FocusArea::Search | FocusArea::ExtensionsSearch
+        );
+        if sidebar_view_focus && self.sidebar_visible {
+            let container = match self.sidebar {
+                SidebarView::Explorer => Some("explorer"),
+                SidebarView::SourceControl => Some("scm"),
+                SidebarView::Run => Some("debug"),
+                SidebarView::ExtensionView => Some(self.ext_sidebar_container.as_str()),
+                _ => None,
+            };
+            if let Some(container) = container {
+                if let Some(id) = explicit_in(container) {
+                    return Some(id.to_string());
+                }
+                if let Some(id) = first_view_in(container) {
+                    if self.sidebar == SidebarView::ExtensionView {
+                        return Some(id);
+                    }
+                }
+            }
+            return match self.sidebar {
+                SidebarView::Explorer => Some("workbench.explorer.fileView".to_string()),
+                SidebarView::Search => Some("workbench.search".to_string()),
+                SidebarView::SourceControl => Some("workbench.scm".to_string()),
+                SidebarView::Run => Some("workbench.debug.welcome".to_string()),
+                SidebarView::Extensions => Some("workbench.extensions.search".to_string()),
+                SidebarView::ExtensionView => None,
+                _ => None,
+            };
+        }
+        if self.focus == FocusArea::Chat && self.chat_sidebar_visible {
+            if let Some(container) = self.ext_secondary_container.as_deref() {
+                if let Some(id) = explicit_in(container) {
+                    return Some(id.to_string());
+                }
+                if let Some(id) = first_view_in(container) {
+                    return Some(id);
+                }
+            }
+        }
+        None
     }
 
     /// Context used for menu items attached to a concrete Explorer resource.
@@ -9794,8 +9985,8 @@ impl Render for Workbench {
             }
         }
         self.flush_ext_clipboard(window);
-        if let Some(command) = self.pending_view_command.take() {
-            self.execute_command(&command, window, cx);
+        if let Some((command, args)) = self.pending_view_command.take() {
+            self.execute_command_with_args(&command, &args, window, cx);
         }
         self.sync_inline_completion_activity();
         self.flush_inline_completion_request();
@@ -10435,6 +10626,101 @@ mod tests {
                 assert!(wb.lsp_clients.is_empty());
             }
         });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn key_context_exposes_focused_view_for_builtin_viewlets() {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "bucode-wb-focused-view-{}-{id}",
+            std::process::id()
+        ));
+        let cfg = base.join("cfg");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let mut wb = Workbench::new_with_config(None, Some(cfg));
+        wb.sidebar_visible = true;
+        wb.sidebar = SidebarView::Explorer;
+        wb.focus = FocusArea::Explorer;
+        let ctx = wb.key_context();
+        assert_eq!(
+            ctx.focused_view.as_deref(),
+            Some("workbench.explorer.fileView")
+        );
+        assert!(ctx.eval("focusedView == workbench.explorer.fileView"));
+
+        wb.sidebar = SidebarView::SourceControl;
+        assert_eq!(wb.key_context().focused_view.as_deref(), Some("workbench.scm"));
+        wb.sidebar = SidebarView::Run;
+        assert_eq!(
+            wb.key_context().focused_view.as_deref(),
+            Some("workbench.debug.welcome")
+        );
+        wb.sidebar_visible = false;
+        assert_eq!(wb.key_context().focused_view, None);
+        assert!(wb.key_context().eval("!focusedView"));
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn key_context_exposes_debug_and_capability_keys() {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "bucode-wb-context-{}-{id}",
+            std::process::id()
+        ));
+        let cfg = base.join("cfg");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let mut wb = Workbench::new_with_config(None, Some(cfg));
+
+        let ctx = wb.key_context();
+        assert!(ctx.eval("!inDebugMode"));
+        assert!(ctx.eval("debugState == inactive"));
+        assert!(ctx.eval("!debugType"));
+        assert!(ctx.eval(
+            "shellExecutionSupported && processExecutionSupported && customExecutionSupported"
+        ));
+        assert!(ctx.eval("!notebookEditorFocused"));
+        // Built-in debug/capability keys are resolved from fields/constants
+        // rather than inserted into the cloned extension context map.
+        assert!(ctx.extra.get("inDebugMode").is_none());
+        assert!(ctx.extra.get("debugState").is_none());
+        assert!(ctx.extra.get("debugType").is_none());
+        assert!(ctx.extra.get("shellExecutionSupported").is_none());
+
+        wb.debug.status = DebugStatus::Starting;
+        wb.debug.session_type = Some("node".into());
+        let ctx = wb.key_context();
+        assert!(ctx.eval("inDebugMode"));
+        assert!(ctx.eval("debugState == initializing"));
+        assert!(ctx.eval("debugType == node"));
+
+        wb.debug.status = DebugStatus::Running;
+        let ctx = wb.key_context();
+        assert!(ctx.eval("inDebugMode"));
+        assert!(ctx.eval("debugState == running"));
+        assert!(ctx.eval("debugType == node"));
+
+        wb.debug.status = DebugStatus::Paused;
+        let ctx = wb.key_context();
+        assert!(ctx.eval("inDebugMode"));
+        assert!(ctx.eval("debugState == stopped"));
+        assert!(ctx.eval("debugType == node"));
+
+        // A finished session (even with a stale session_type) publishes
+        // inactive/false and omits debugType.
+        wb.debug.status = DebugStatus::Terminated;
+        let ctx = wb.key_context();
+        assert!(ctx.eval("!inDebugMode"));
+        assert!(ctx.eval("debugState == inactive"));
+        assert!(ctx.eval("!debugType"));
+        assert!(ctx.eval("debugType != node"));
+
+        drop(wb);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

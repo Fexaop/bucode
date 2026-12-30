@@ -1635,7 +1635,7 @@ pub fn uri_from_path(path: &Path) -> lsp_types::Uri {
         .unwrap_or_else(|_| "file:///".parse::<lsp_types::Uri>().expect("static file URI is valid"))
 }
 
-fn percent_decode(text: &str) -> String {
+pub(crate) fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;

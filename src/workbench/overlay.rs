@@ -361,8 +361,9 @@ impl Workbench {
                 }
             }
             PaletteMode::Command => {
+                let palette_ctx = self.key_context();
                 for cmd in COMMANDS {
-                    if !self.command_palette_visible(cmd.id) {
+                    if !self.command_palette_visible_for(cmd.id, None, &palette_ctx) {
                         continue;
                     }
                     let label = cmd.palette_label();
@@ -397,20 +398,26 @@ impl Workbench {
                     if cmd.command.is_empty() || cmd.title.is_empty() {
                         continue;
                     }
-                    if !self.command_palette_visible(&cmd.command) {
+                    if !self.command_palette_visible_for(&cmd.command, Some(cmd), &palette_ctx) {
                         continue;
                     }
                     let label = match &cmd.category {
                         Some(cat) if !cat.is_empty() => format!("{}: {}", cat, cmd.title),
                         _ => cmd.title.clone(),
                     };
+                    let description = cmd
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|description| !description.is_empty());
+                    let detail = description.unwrap_or("extension").to_string();
                     let payload = PalettePayload::ExtensionCommand(cmd.command.clone());
                     if query.is_empty() {
                         scored.push((
                             0,
                             PaletteItem {
                                 label,
-                                detail: "extension".to_string(),
+                                detail,
                                 positions: Vec::new(),
                                 payload,
                             },
@@ -423,11 +430,26 @@ impl Workbench {
                             m.score,
                             PaletteItem {
                                 label,
-                                detail: "extension".to_string(),
+                                detail,
                                 positions: m.positions,
                                 payload,
                             },
                         ));
+                    } else if let Some(description) = description {
+                        if let Some(score) = palette_matcher
+                            .as_mut()
+                            .and_then(|matcher| matcher.score(description))
+                        {
+                            scored.push((
+                                score,
+                                PaletteItem {
+                                    label,
+                                    detail,
+                                    positions: Vec::new(),
+                                    payload,
+                                },
+                            ));
+                        }
                     }
                 }
             }

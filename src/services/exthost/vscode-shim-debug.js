@@ -27,10 +27,12 @@ module.exports = function createDebugShim(core) {
 const onDidStartDebugSessionEmitter = new EventEmitter();
 const onDidTerminateDebugSessionEmitter = new EventEmitter();
 const onDidChangeActiveDebugSessionEmitter = new EventEmitter();
+const onDidChangeActiveStackItemEmitter = new EventEmitter();
 const onDidReceiveDebugSessionCustomEventEmitter = new EventEmitter();
 const onDidChangeBreakpointsEmitter = new EventEmitter();
 
 let activeDebugSession = undefined;
+let activeStackItem = undefined;
 let activeDebugConsole = undefined;
 const debugBreakpoints = new Map(); // stable id -> Breakpoint
 let localBreakpointCounter = 0;
@@ -90,6 +92,38 @@ class DebugSession {
         : {};
     this.workspaceFolder = workspaceFolder;
   }
+}
+
+class DebugThread {
+  constructor(session, threadId) {
+    this.session = session;
+    this.threadId = Number(threadId) || 0;
+  }
+}
+
+class DebugStackFrame {
+  constructor(session, threadId, frameId) {
+    this.session = session;
+    this.threadId = Number(threadId) || 0;
+    this.frameId = Number(frameId) || 0;
+  }
+}
+
+function applyActiveStackItem(next) {
+  const previous = activeStackItem;
+  if (previous === next) return;
+  if (
+    previous &&
+    next &&
+    previous.constructor === next.constructor &&
+    previous.session === next.session &&
+    previous.threadId === next.threadId &&
+    previous.frameId === next.frameId
+  ) {
+    return;
+  }
+  activeStackItem = next;
+  onDidChangeActiveStackItemEmitter.fire(next);
 }
 
 class DebugConsole {
@@ -906,6 +940,7 @@ function applyDebugState(sessionWire, breakpointsWire) {
     terminateDebugSessionTrackers(previous.id);
     activeDebugSession = undefined;
     activeDebugConsole = undefined;
+    applyActiveStackItem(undefined);
     onDidChangeActiveDebugSessionEmitter.fire(undefined);
     onDidTerminateDebugSessionEmitter.fire(previous);
   }
@@ -914,6 +949,7 @@ function applyDebugState(sessionWire, breakpointsWire) {
       activeDebugSession = nextSession;
       activeDebugConsole = new DebugConsole(nextSession.id);
       createDebugSessionTrackers(nextSession);
+      applyActiveStackItem(undefined);
       onDidChangeActiveDebugSessionEmitter.fire(nextSession);
       onDidStartDebugSessionEmitter.fire(nextSession);
     } else {
@@ -1091,10 +1127,14 @@ const debug = {
   get activeDebugConsole() {
     return activeDebugConsole || idleDebugConsole;
   },
+  get activeStackItem() {
+    return activeStackItem;
+  },
   get breakpoints() {
     return Array.from(debugBreakpoints.values());
   },
   onDidChangeActiveDebugSession: onDidChangeActiveDebugSessionEmitter.event,
+  onDidChangeActiveStackItem: onDidChangeActiveStackItemEmitter.event,
   onDidStartDebugSession: onDidStartDebugSessionEmitter.event,
   onDidTerminateDebugSession: onDidTerminateDebugSessionEmitter.event,
   onDidReceiveDebugSessionCustomEvent: onDidReceiveDebugSessionCustomEventEmitter.event,
@@ -1160,6 +1200,8 @@ const debug = {
     debug,
     DebugSession,
     DebugConsole,
+    DebugThread,
+    DebugStackFrame,
     DebugConfigurationProviderTriggerKind,
     Breakpoint,
     SourceBreakpoint,

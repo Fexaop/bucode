@@ -181,6 +181,19 @@ impl HostHarness {
     }
 }
 
+fn drain_context_keys(h: &mut HostHarness) -> Vec<(String, Value)> {
+    let mut keys = Vec::new();
+    let mut remaining = Vec::new();
+    for event in h.events.drain(..) {
+        match event {
+            ExtHostEvent::ContextKey { key, value } => keys.push((key, value)),
+            other => remaining.push(other),
+        }
+    }
+    h.events = remaining;
+    keys
+}
+
 fn command_exists(commands: &[CommandContribution], id: &str) -> Option<CommandContribution> {
     commands.iter().find(|c| c.command == id).cloned()
 }
@@ -767,6 +780,102 @@ fn missing_bun_returns_clear_error() {
         }
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn host_spawn_disables_bun_runtime_auto_install() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_root("no-install");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let args_log = root.join("bun-args.txt");
+    let wrapper = root.join("bun-wrapper");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > \"$BUN_ARGS_LOG\"\n\
+             found=0\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$arg\" = \"--no-install\" ]; then found=1; fi\n\
+             done\n\
+             if [ \"$found\" != \"1\" ]; then\n\
+               echo 'runtime auto-install flag missing' >&2\n\
+               exit 97\n\
+             fi\n\
+             exec bun \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&wrapper, perms).unwrap();
+
+    write_extension(
+        &extensions_dir,
+        "missing-dep",
+        &json!({
+            "name": "missing-dep",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["*"]
+        }),
+        "extension.js",
+        "require('bucode-missing-package-for-no-install-test');\nexports.activate = function () { return {}; };\n",
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        bun: Some(wrapper.to_string_lossy().into_owned()),
+        env: [(
+            "BUN_ARGS_LOG".to_string(),
+            args_log.to_string_lossy().into_owned(),
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _commands) = h.wait_ready(timeout);
+    assert_eq!(extensions.len(), 1, "extensions: {extensions:?}");
+
+    let log = h
+        .wait_for(timeout, |e| match e {
+            ExtHostEvent::Log { message } => {
+                message.contains("acme.missing-dep") && message.contains("activation failed")
+            }
+            _ => false,
+        })
+        .expect("missing module should fail activation");
+    match log {
+        ExtHostEvent::Log { message } => {
+            assert!(
+                message.contains("Cannot find module") || message.contains("Cannot find package"),
+                "unexpected activation error: {message}"
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    let args = fs::read_to_string(&args_log).expect("wrapper should record bun argv");
+    let args: Vec<&str> = args.lines().collect();
+    assert!(
+        args.iter().any(|arg| *arg == "--no-install"),
+        "host must spawn bun with --no-install; argv: {args:?}"
+    );
+    assert!(
+        args.iter().any(|arg| arg.ends_with("app/out/bootstrap-fork.js")),
+        "the staged bootstrap entrypoint must be passed after --no-install; argv: {args:?}"
+    );
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
 }
 
 #[test]
@@ -1447,6 +1556,7 @@ exports.activate = function (context) {
       (vscode.workspace.textDocuments.length >= 1) + ':' + vscode.extensions.all.length
     );
     await vscode.commands.executeCommand('vscode.openWith', vscode.Uri.file(diskPath), 'default');
+    await vscode.commands.executeCommand('vscode.openWith', vscode.Uri.file(diskPath), 'acme.customEditor');
     await vscode.workspace.getConfiguration('sample').update('value', 'updated');
     await vscode.workspace.getConfiguration('sample').update(
       'workspaceSetting', 'ws', vscode.ConfigurationTarget.Workspace
@@ -1531,11 +1641,29 @@ exports.activate = function (context) {
             selection,
             preserve_focus,
             preview,
+            view_type,
         } => {
             assert_eq!(path, workspace.join("disk.txt"));
             assert_eq!(selection, None);
             assert!(!preserve_focus);
             assert!(!preview);
+            assert_eq!(view_type.as_deref(), Some("default"));
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let custom_open = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ShowDocument { .. }))
+        .expect("vscode.openWith custom viewType should emit ShowDocument");
+    match custom_open {
+        ExtHostEvent::ShowDocument {
+            request_id,
+            path,
+            view_type,
+            ..
+        } => {
+            assert_eq!(path, workspace.join("disk.txt"));
+            assert_eq!(view_type.as_deref(), Some("acme.customEditor"));
             assert!(h.host.ack_request(request_id, true, None));
         }
         other => unreachable!("unexpected: {other:?}"),
@@ -1925,12 +2053,21 @@ exports.activate = function (context) {
     generated.hide();
     generated.dispose();
 
-    const lang = vscode.languages.createLanguageStatusItem('acme.lang', { language: '*' });
+    const lang = vscode.languages.createLanguageStatusItem('acme.lang', { language: 'python' });
     lang.name = 'Acme Lang';
     lang.accessibilityInformation = { label: 'Acme language status', role: 'status' };
+    lang.detail = 'Lang detail';
     lang.text = 'Lang ready';
+    lang.severity = vscode.LanguageStatusSeverity.Error;
+    lang.busy = true;
     lang.show();
     lang.dispose();
+
+    const other = vscode.languages.createLanguageStatusItem('acme.other', { language: 'markdown' });
+    other.name = 'Other Lang';
+    other.text = 'Other ready';
+    other.show();
+    other.dispose();
 
     vscode.window.showInformationMessage('statusbar:report:' + JSON.stringify({
       explicitId: explicit.id,
@@ -1955,11 +2092,19 @@ exports.activate = function (context) {
     );
     let mut h = HostHarness::start(ExtensionHostOptions {
         extensions_dir: Some(extensions_dir),
-        workspace_root: Some(workspace),
+        workspace_root: Some(workspace.clone()),
         ..Default::default()
     });
     let timeout = Duration::from_secs(10);
     h.wait_ready(timeout);
+    let active_path = workspace.join("main.py");
+    fs::write(&active_path, "print(1)
+").unwrap();
+    assert!(h.host.set_active_editor(Some(ActiveEditorSnapshot::new(
+        &active_path,
+        "python",
+        "print(1)\n",
+    ))));
     let (ok, error, _) = execute_command_result(&mut h, "statusbar.run", 52, timeout);
     assert!(ok, "statusbar.run failed: {error:?}");
     let report = wait_info_message(&mut h, timeout, "statusbar:report:");
@@ -2080,7 +2225,26 @@ exports.activate = function (context) {
         .iter()
         .filter(|event| matches!(event, ExtHostEvent::StatusBar { id, .. } if id.starts_with("langstatus.")))
         .collect();
-    let last_lang = lang_events.last().expect("language status events");
+    assert!(
+        lang_events.iter().any(|event| matches!(
+            event,
+            ExtHostEvent::StatusBar { id, text, visible: true, alignment: 2, severity: 2, busy: true, tooltip, .. }
+                if id.starts_with("langstatus.") && text == "Lang ready" && tooltip.as_deref() == Some("Lang detail")
+        )),
+        "matching active language status item should be visible with severity/busy: {lang_events:?}"
+    );
+    assert!(
+        lang_events.iter().all(|event| !matches!(
+            event,
+            ExtHostEvent::StatusBar { text, visible: true, .. } if text == "Other ready"
+        )),
+        "non-matching selector item should stay hidden: {lang_events:?}"
+    );
+    let last_lang = lang_events
+        .iter()
+        .rev()
+        .find(|event| matches!(event, ExtHostEvent::StatusBar { text, .. } if text == "Lang ready"))
+        .expect("Acme language status events");
     match last_lang {
         ExtHostEvent::StatusBar {
             text,
@@ -2091,15 +2255,19 @@ exports.activate = function (context) {
             background_color,
             name,
             accessibility_information,
+            severity,
+            busy,
             ..
         } => {
             assert!(!*visible);
             assert_eq!(text.as_str(), "Lang ready");
-            assert_eq!(*alignment, 1);
+            assert_eq!(*alignment, 2);
             assert_eq!(*priority, 0);
             assert_eq!(color, &None);
             assert_eq!(background_color, &None);
             assert_eq!(name.as_str(), "Acme Lang");
+            assert_eq!(*severity, 2);
+            assert!(*busy);
             let accessibility = accessibility_information
                 .as_ref()
                 .expect("language status accessibility information");
@@ -2426,6 +2594,132 @@ exports.activate = function (context) {
 
     let code = h.shutdown_and_wait(timeout);
     assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn workbench_view_commands_emit_focus_events_and_recent_workspaces() {
+    let root = temp_root("view-focus");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('demo.focus', async () => {
+    await vscode.commands.executeCommand('demo.sidebar.view.focus');
+    await vscode.commands.executeCommand('demo.graph.focus', { preserveFocus: true });
+    await vscode.commands.executeCommand('workbench.view.extension.demoSidebar');
+    await vscode.commands.executeCommand('workbench.view.scm', { preserveFocus: true });
+    const recent = await vscode.commands.executeCommand('_workbench.getRecentlyOpened');
+    vscode.window.showInformationMessage('recent:' + JSON.stringify(recent));
+    return recent;
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "view-focus",
+        &json!({
+            "name": "view-focus",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:demo.focus"],
+            "contributes": {
+                "commands": [{ "command": "demo.focus", "title": "Focus Views" }],
+                "viewsContainers": {
+                    "activitybar": [{ "id": "demoSidebar", "title": "Demo Sidebar" }]
+                },
+                "views": {
+                    "demoSidebar": [
+                        { "id": "demo.sidebar.view", "name": "Sidebar View" }
+                    ],
+                    "explorer": [
+                        { "id": "demo.graph", "name": "Graph", "type": "webview" }
+                    ]
+                }
+            }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("demo.focus", 71));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::FocusView { view_id, preserve_focus }
+            if view_id == "demo.sidebar.view" && !preserve_focus)
+    })
+    .expect("view focus should emit focusView");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::FocusView { view_id, preserve_focus }
+            if view_id == "demo.graph" && *preserve_focus)
+    })
+    .expect("preserveFocus should be forwarded on focusView");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::FocusViewContainer { container_id, preserve_focus }
+            if container_id == "demoSidebar" && !preserve_focus)
+    })
+    .expect("container focus should emit focusViewContainer");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::FocusViewContainer { container_id, preserve_focus }
+            if container_id == "scm" && *preserve_focus)
+    })
+    .expect("built-in container focus should emit focusViewContainer");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "recent:{\"workspaces\":[]}")
+    })
+    .expect("_workbench.getRecentlyOpened should resolve with empty workspaces");
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 71, .. })
+        })
+        .expect("focus command should finish");
+    match result {
+        ExtHostEvent::CommandResult {
+            ok, result, error, ..
+        } => {
+            assert!(ok, "error: {error:?}");
+            assert_eq!(result, Some(json!({ "workspaces": [] })));
+        }
+        other => unreachable!("{other:?}"),
+    }
+
+    // Workbench-initiated execution through handleExecuteCommand handles
+    // synthetic view commands too.
+    assert!(h.host.execute_command("workbench.view.debug", 72));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::FocusViewContainer { container_id, preserve_focus }
+            if container_id == "debug" && !preserve_focus)
+    })
+    .expect("workbench command should emit focusViewContainer");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 72, ok: true, .. })
+    })
+    .expect("workbench command should acknowledge");
+    assert!(h.host.execute_command("_workbench.getRecentlyOpened", 73));
+    let recent = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 73, .. })
+        })
+        .expect("recently opened command result");
+    match recent {
+        ExtHostEvent::CommandResult { ok, result, .. } => {
+            assert!(ok);
+            assert_eq!(result, Some(json!({ "workspaces": [] })));
+        }
+        other => unreachable!("{other:?}"),
+    }
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -6589,6 +6883,304 @@ exports.activate = function (context) {
 }
 
 #[test]
+fn nested_configuration_schema_and_settings_publish_context_keys() {
+    let root = temp_root("nested-config-context");
+    let extensions_dir = root.join("extensions");
+    fs::create_dir_all(&extensions_dir).unwrap();
+
+    let manifest = json!({
+        "name": "nested-config-ext",
+        "publisher": "acme",
+        "version": "0.1.0",
+        "main": "index.js",
+        "activationEvents": [],
+        "contributes": {
+            "configuration": [{
+                "title": "Nested Schema",
+                "properties": {
+                    "nested.schema": {
+                        "type": "object",
+                        "properties": {
+                            "enabled": { "type": "boolean", "default": true },
+                            "level": { "type": "number", "default": 3 },
+                            "deep": {
+                                "type": "object",
+                                "properties": {
+                                    "label": { "type": "string", "default": "deep-default" }
+                                }
+                            }
+                        }
+                    },
+                    "unsafe.schema": {
+                        "type": "object",
+                        "properties": {
+                            "constructor": { "type": "string", "default": "bad" },
+                            "__proto__": { "type": "string", "default": "bad" }
+                        }
+                    }
+                }
+            }]
+        }
+    });
+    write_extension(
+        &extensions_dir,
+        "nested-config-ext",
+        &manifest,
+        "index.js",
+        "exports.activate = function () { return {}; };\n",
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        settings: json!({
+            "nested.settings": {
+                "flag": true,
+                "nested": { "count": 2 },
+                "items": [1, 2],
+                "constructor": "bad",
+                "__proto__": "bad"
+            },
+            "nested.flat.key": "flat-value",
+            "uncontributed": {
+                "child": "value",
+                "deeper": { "leaf": 7 }
+            },
+            "[python]": {
+                "nested.settings": { "flag": false }
+            },
+            "evil.constructor.flag": true
+        }),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    let initial: std::collections::BTreeMap<String, Value> =
+        drain_context_keys(&mut h).into_iter().collect();
+
+    assert_eq!(
+        initial.get("config.nested.schema"),
+        Some(&json!({
+            "enabled": true,
+            "level": 3,
+            "deep": { "label": "deep-default" }
+        })),
+        "parent schema default should be published"
+    );
+    assert_eq!(
+        initial.get("config.nested.schema.enabled"),
+        Some(&json!(true))
+    );
+    assert_eq!(initial.get("config.nested.schema.level"), Some(&json!(3)));
+    assert_eq!(
+        initial.get("config.nested.schema.deep"),
+        Some(&json!({ "label": "deep-default" }))
+    );
+    assert_eq!(
+        initial.get("config.nested.schema.deep.label"),
+        Some(&json!("deep-default"))
+    );
+
+    assert_eq!(
+        initial.get("config.nested.settings"),
+        Some(&json!({
+            "flag": true,
+            "nested": { "count": 2 },
+            "items": [1, 2]
+        }))
+    );
+    assert_eq!(
+        initial.get("config.nested.settings.flag"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        initial.get("config.nested.settings.nested"),
+        Some(&json!({ "count": 2 }))
+    );
+    assert_eq!(
+        initial.get("config.nested.settings.nested.count"),
+        Some(&json!(2))
+    );
+    assert_eq!(
+        initial.get("config.nested.settings.items"),
+        Some(&json!([1, 2]))
+    );
+    assert!(!initial.contains_key("config.nested.settings.items.0"));
+
+    assert_eq!(
+        initial.get("config.nested.flat.key"),
+        Some(&json!("flat-value"))
+    );
+    assert_eq!(
+        initial.get("config.uncontributed"),
+        Some(&json!({ "child": "value", "deeper": { "leaf": 7 } }))
+    );
+    assert_eq!(
+        initial.get("config.uncontributed.child"),
+        Some(&json!("value"))
+    );
+    assert_eq!(
+        initial.get("config.uncontributed.deeper.leaf"),
+        Some(&json!(7))
+    );
+
+    assert!(
+        !initial
+            .keys()
+            .any(|key| key.starts_with("config.[python].")),
+        "language override section must not publish nested keys: {:?}",
+        initial.keys().collect::<Vec<_>>()
+    );
+    for key in initial.keys() {
+        assert!(
+            !key.contains("__proto__")
+                && !key.contains("constructor")
+                && !key.contains("prototype"),
+            "unsafe key leaked into context keys: {key}"
+        );
+    }
+    assert!(!initial.contains_key("config.evil"));
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn nested_config_context_keys_suppress_unchanged_and_unpublish_removed() {
+    let root = temp_root("nested-config-diff");
+    let extensions_dir = root.join("extensions");
+    fs::create_dir_all(&extensions_dir).unwrap();
+
+    let manifest = json!({
+        "name": "nested-diff-ext",
+        "publisher": "acme",
+        "version": "0.1.0",
+        "main": "index.js",
+        "activationEvents": ["onCommand:demo.ping"],
+        "contributes": {
+            "commands": [{ "command": "demo.ping", "title": "Ping" }],
+            "configuration": {
+                "title": "Diff Schema",
+                "properties": {
+                    "demo.options": {
+                        "type": "object",
+                        "properties": {
+                            "alpha": { "type": "number", "default": 1 },
+                            "beta": { "type": "string", "default": "two" }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('demo.ping', () => 'pong');
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "nested-diff-ext",
+        &manifest,
+        "index.js",
+        source,
+    );
+
+    let initial_settings = json!({
+        "demo.options": { "alpha": 5, "beta": "custom" },
+        "demo.extra": { "keep": 1, "drop": 2 },
+        "demo.flat.one": "flat",
+        "demo.flat.removed": "gone"
+    });
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        settings: initial_settings.clone(),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    let initial: std::collections::BTreeMap<String, Value> =
+        drain_context_keys(&mut h).into_iter().collect();
+    assert_eq!(
+        initial.get("config.demo.options"),
+        Some(&json!({ "alpha": 5, "beta": "custom" }))
+    );
+    assert_eq!(initial.get("config.demo.options.alpha"), Some(&json!(5)));
+    assert_eq!(
+        initial.get("config.demo.options.beta"),
+        Some(&json!("custom"))
+    );
+    assert_eq!(
+        initial.get("config.demo.extra"),
+        Some(&json!({ "keep": 1, "drop": 2 }))
+    );
+    assert_eq!(initial.get("config.demo.extra.keep"), Some(&json!(1)));
+    assert_eq!(initial.get("config.demo.extra.drop"), Some(&json!(2)));
+    assert_eq!(initial.get("config.demo.flat.one"), Some(&json!("flat")));
+    assert_eq!(
+        initial.get("config.demo.flat.removed"),
+        Some(&json!("gone"))
+    );
+
+    // Re-sending the same snapshot must not emit any contextKey events.
+    assert!(h.host.update_settings(initial_settings));
+    let (ok, error, result) = execute_command_result(&mut h, "demo.ping", 101, timeout);
+    assert!(ok, "error: {error:?}");
+    assert_eq!(result, Some(json!("pong")));
+    let unchanged = drain_context_keys(&mut h);
+    assert!(
+        unchanged.is_empty(),
+        "unchanged settings emitted context keys: {unchanged:?}"
+    );
+
+    let updated_settings = json!({
+        "demo.options": { "alpha": 6, "beta": "custom" },
+        "demo.extra": { "keep": 1 },
+        "demo.flat.one": "flat"
+    });
+    assert!(h.host.update_settings(updated_settings.clone()));
+    let (ok, error, _) = execute_command_result(&mut h, "demo.ping", 102, timeout);
+    assert!(ok, "error: {error:?}");
+    let changes: std::collections::BTreeMap<String, Value> =
+        drain_context_keys(&mut h).into_iter().collect();
+    assert_eq!(changes.get("config.demo.options.alpha"), Some(&json!(6)));
+    assert_eq!(
+        changes.get("config.demo.options"),
+        Some(&json!({ "alpha": 6, "beta": "custom" }))
+    );
+    assert_eq!(changes.get("config.demo.extra.drop"), Some(&json!(false)));
+    assert_eq!(
+        changes.get("config.demo.extra"),
+        Some(&json!({ "keep": 1 }))
+    );
+    assert_eq!(
+        changes.get("config.demo.flat.removed"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        changes.len(),
+        5,
+        "unexpected context key diff: {changes:?}"
+    );
+    assert!(!changes.contains_key("config.demo.options.beta"));
+    assert!(!changes.contains_key("config.demo.extra.keep"));
+    assert!(!changes.contains_key("config.demo.flat.one"));
+
+    // Removed keys stay unpublished and do not emit another false event.
+    assert!(h.host.update_settings(updated_settings));
+    let (ok, error, _) = execute_command_result(&mut h, "demo.ping", 103, timeout);
+    assert!(ok, "error: {error:?}");
+    let repeated = drain_context_keys(&mut h);
+    assert!(
+        repeated.is_empty(),
+        "removed keys should not republish false: {repeated:?}"
+    );
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn contributed_keybindings_and_set_context_work() {
     let root = temp_root("keybindings-context");
     let extensions_dir = root.join("extensions");
@@ -7356,6 +7948,7 @@ exports.activate = function (context) {
             selection,
             preserve_focus,
             preview,
+            view_type,
         } => {
             assert_eq!(path, hello_path);
             assert_eq!(
@@ -7364,6 +7957,7 @@ exports.activate = function (context) {
             );
             assert!(preserve_focus);
             assert!(!preview);
+            assert_eq!(view_type, None);
             assert!(h.host.set_active_editor(Some(
                 ActiveEditorSnapshot::new(&hello_path, "plaintext", "hello\nworld")
                     .with_version(1)
@@ -7650,6 +8244,7 @@ exports.activate = function (context) {
     item.text = 'Ready $(check)';
     item.detail = 'Tooltip detail';
     item.severity = vscode.LanguageStatusSeverity.Warning;
+    item.busy = true;
     item.command = { command: 'compat.noop', title: 'Noop' };
     report('status', item.id + ':' + item.severity);
     item.text = 'Updated';
@@ -7698,12 +8293,19 @@ exports.activate = function (context) {
     );
     let mut h = HostHarness::start(ExtensionHostOptions {
         extensions_dir: Some(extensions_dir),
-        workspace_root: Some(workspace),
+        workspace_root: Some(workspace.clone()),
         theme_kind: Some("light".to_string()),
         ..Default::default()
     });
     let timeout = Duration::from_secs(10);
     h.wait_ready(timeout);
+    let active_path = workspace.join("main.txt");
+    fs::write(&active_path, "hello\n").unwrap();
+    assert!(h.host.set_active_editor(Some(ActiveEditorSnapshot::new(
+        &active_path,
+        "plaintext",
+        "hello\n",
+    ))));
     assert!(h.host.execute_command("compat.run", 88));
 
     let env_line = wait_info_message(&mut h, timeout, "compat:env:");
@@ -7755,11 +8357,23 @@ exports.activate = function (context) {
         })
         .expect("updated language status item");
     match status {
-        ExtHostEvent::StatusBar { text, tooltip, command, visible, .. } => {
+        ExtHostEvent::StatusBar {
+            text,
+            tooltip,
+            command,
+            visible,
+            alignment,
+            severity,
+            busy,
+            ..
+        } => {
             assert_eq!(text, "Updated");
             assert_eq!(tooltip.as_deref(), Some("Tooltip detail"));
             assert_eq!(command.as_deref(), Some("compat.noop"));
             assert!(visible);
+            assert_eq!(alignment, 2);
+            assert_eq!(severity, 1);
+            assert!(busy);
         }
         other => unreachable!("unexpected: {other:?}"),
     }
@@ -8970,5 +9584,568 @@ exports.activate = function () {
     }
 
     assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shim_stable_api_parity_round_trip() {
+    let root = temp_root("stable-api-parity");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("hello.txt"), "abc").unwrap();
+    fs::write(
+        workspace.join("demo.ipynb"),
+        r##"{
+  "cells": [
+    {"cell_type": "markdown", "source": ["# Heading\n"], "metadata": {}},
+    {
+      "cell_type": "code",
+      "source": ["print(42)\n"],
+      "metadata": {},
+      "execution_count": 1,
+      "outputs": [
+        {"output_type": "stream", "name": "stdout", "text": ["42\n"]},
+        {"output_type": "error", "ename": "ValueError", "evalue": "bad", "traceback": ["line1", "line2"]}
+      ]
+    }
+  ],
+  "metadata": {
+    "kernelspec": {"language": "python", "name": "python3"},
+    "language_info": {"name": "python"}
+  },
+  "nbformat": 4,
+  "nbformat_minor": 5
+}
+"##,
+    )
+    .unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+const waitEvents = [];
+const openedNotebooks = [];
+
+exports.activate = function () {
+  vscode.workspace.onWillSaveTextDocument(function (event) {
+    waitEvents.push(event.reason + ':' + event.document.fileName.split('/').pop());
+    if (event.document.fileName.endsWith('hello.txt') && event.reason === vscode.TextDocumentSaveReason.Manual) {
+      event.waitUntil(Promise.resolve([
+        vscode.TextEdit.insert(new vscode.Position(0, 0), 'PRE:')
+      ]));
+    }
+  });
+  vscode.workspace.onDidOpenNotebookDocument(function (doc) {
+    openedNotebooks.push(doc.uri.scheme + ':' + doc.cellCount);
+  });
+
+  vscode.commands.registerCommand('sample.api', async function () {
+    const root = vscode.workspace.rootPath;
+    const uri = vscode.Uri.file(root + '/hello.txt');
+    const doc = vscode.window.activeTextEditor.document;
+
+    const snippetReplace = vscode.SnippetTextEdit.replace(
+      new vscode.Range(0, 0, 0, 1),
+      new vscode.SnippetString('x')
+    );
+    const snippetInsert = vscode.SnippetTextEdit.insert(
+      new vscode.Position(1, 2),
+      new vscode.SnippetString('y')
+    );
+    const classes = [
+      snippetReplace.range.end.character,
+      snippetInsert.range.start.line + ',' + snippetInsert.range.end.character,
+      snippetReplace.snippet.value,
+      new vscode.InlineValueText(new vscode.Range(0, 0, 0, 1), 'v = 1').text,
+      new vscode.InlineValueVariableLookup(new vscode.Range(0, 0, 0, 1), 'foo').caseSensitiveLookup,
+      String(new vscode.InlineValueEvaluatableExpression(new vscode.Range(0, 0, 0, 1)).expression),
+      new vscode.SemanticTokensEdits([new vscode.SemanticTokensEdit(0, 1)], 'r1').resultId,
+      vscode.ColorThemeKind.HighContrastLight
+    ].join('|');
+
+    const tokenInfo = await vscode.languages.getTokenInformationAtPosition(
+      doc,
+      new vscode.Position(0, 1)
+    );
+    const tokenOk =
+      tokenInfo.type === vscode.StandardTokenType.Other && tokenInfo.range.start.line === 0;
+
+    const dt = new vscode.DataTransfer();
+    dt.set('Text/Plain', 'hello');
+    dt.set('application/json', { a: 1 });
+    const dtKeys = [];
+    dt.forEach(function (_item, mime) { dtKeys.push(mime); });
+    const dtIterated = Array.from(dt[Symbol.iterator]()).map(function (pair) { return pair[0]; });
+    const dtPlain = await dt.get('text/plain').asString();
+    const dtJson = await dt.get('APPLICATION/JSON').asString();
+    const dtSame = dt.get('TEXT/PLAIN') === dt.get('text/plain');
+    const dtItem = new vscode.DataTransferItem({ v: 2 });
+    const dtFile = { name: 'a.txt', uri: uri, data: async function () { return new Uint8Array([1]); } };
+    const dtFileItem = new vscode.DataTransferItem(dtFile);
+    const dataSummary = [
+      dtKeys.sort().join(','),
+      dtIterated.sort().join(','),
+      dtPlain,
+      dtJson,
+      dtSame,
+      dtItem.value.v,
+      dtFileItem.asFile() === dtFile,
+      dt.get('text/plain').asFile() === undefined
+    ].join('|');
+
+    const oText = vscode.NotebookCellOutputItem.text('hello');
+    const oJson = vscode.NotebookCellOutputItem.json({ ok: true }, 'application/vnd.test+json');
+    const oOut = vscode.NotebookCellOutputItem.stdout('out\n');
+    const oErr = vscode.NotebookCellOutputItem.stderr('err\n');
+    const oError = vscode.NotebookCellOutputItem.error({ name: 'E', message: 'boom' });
+    const output = new vscode.NotebookCellOutput([oOut, oErr, oText, oJson, oError], { tag: 1 });
+    const decodedText = await vscode.workspace.decode(oText.data);
+    const decodedJson = JSON.parse(await vscode.workspace.decode(oJson.data));
+    const decodedError = JSON.parse(await vscode.workspace.decode(oError.data));
+    const statusItem = new vscode.NotebookCellStatusBarItem(
+      'st',
+      vscode.NotebookCellStatusBarAlignment.Right
+    );
+    const statusProvider = vscode.notebooks.registerNotebookCellStatusBarItemProvider(
+      'jupyter-notebook',
+      { provideCellStatusBarItems: function () { return statusItem; } }
+    );
+    const statusOk =
+      statusItem.alignment === 2 && statusItem.text === 'st' &&
+      typeof statusProvider.dispose === 'function';
+    statusProvider.dispose();
+    const outputsSummary = [
+      oText.mime,
+      oJson.mime,
+      oOut.mime,
+      oErr.mime,
+      oError.mime,
+      decodedText,
+      decodedJson.ok,
+      decodedError.name + ':' + decodedError.message,
+      output.items.length,
+      output.metadata.tag,
+      statusOk
+    ].join('|');
+
+    const data = new vscode.NotebookData([
+      new vscode.NotebookCellData(vscode.NotebookCellKind.Markup, '# Title\n', 'markdown'),
+      new vscode.NotebookCellData(vscode.NotebookCellKind.Code, 'print(1)\n', 'python')
+    ]);
+    data.cells[1].outputs = [output];
+    data.metadata = { custom: { x: 1 } };
+    const untitled = await vscode.workspace.openNotebookDocument('jupyter-notebook', data);
+    const untitledSummary = [
+      untitled.uri.scheme,
+      untitled.isUntitled,
+      untitled.notebookType,
+      untitled.cellCount,
+      untitled.cellAt(0).kind,
+      untitled.cellAt(0).document.languageId,
+      JSON.stringify(untitled.cellAt(1).document.getText()),
+      untitled.cellAt(1).outputs.length,
+      untitled.cellAt(1).outputs[0].items.length,
+      untitled.metadata.custom.x
+    ].join('|');
+
+    const fileNb = await vscode.workspace.openNotebookDocument(
+      vscode.Uri.file(root + '/demo.ipynb')
+    );
+    const fc0 = fileNb.cellAt(0);
+    const fc1 = fileNb.cellAt(1);
+    const fileOut0 = await vscode.workspace.decode(fc1.outputs[0].items[0].data);
+    const fileErrJson = JSON.parse(await vscode.workspace.decode(fc1.outputs[1].items[0].data));
+    const fileInfo = [
+      fileNb.notebookType,
+      fileNb.cellCount,
+      fc0.kind,
+      fc0.document.languageId,
+      JSON.stringify(fc0.document.getText()),
+      fc1.document.languageId,
+      JSON.stringify(fc1.document.getText()),
+      JSON.stringify(fileOut0),
+      fc1.outputs[1].items[0].mime,
+      fileErrJson.name + ':' + fileErrJson.message
+    ].join('|');
+
+    const decodeOk =
+      (await vscode.workspace.decode(new TextEncoder().encode('héllo'))) === 'héllo';
+    const encoded = await vscode.workspace.encode('abc');
+    const encodedOk = encoded instanceof Uint8Array && encoded.length === 3;
+    const trust =
+      String(await vscode.workspace.isResourceTrusted(uri)) + ':' +
+      String(await vscode.workspace.requestResourceTrust({ uri: uri }));
+    const formatter = vscode.workspace.registerResourceLabelFormatter({
+      scheme: 'file',
+      formatting: { label: '${authority}${path}' }
+    });
+    const resolver = vscode.workspace.registerRemoteAuthorityResolver('mock', {
+      resolve: async function () { return new vscode.ResolvedAuthority('localhost', 1); }
+    });
+    const tunnel = await vscode.workspace.openTunnel({
+      localAddressPort: 9999,
+      remoteAddress: { host: 'localhost', port: 9999 }
+    });
+    const resourceApi = [
+      typeof formatter.dispose === 'function',
+      typeof resolver.dispose === 'function',
+      tunnel === undefined,
+      String(vscode.workspace.updateWorkspaceFolders(0, 0))
+    ].join('|');
+    formatter.dispose();
+    resolver.dispose();
+
+    const errorObj = new vscode.RemoteAuthorityResolverError(
+      'm',
+      vscode.RemoteAuthorityResolverErrorCode.NotAvailable
+    );
+    const proposed = [
+      new vscode.PortAttributes(3000).port,
+      vscode.PortAutoForwardAction.Ignore,
+      vscode.CommentState.Draft,
+      vscode.CommentThreadApplicability.Outdated,
+      vscode.CommentThreadFocus.Reply,
+      vscode.ExternalUriOpenerPriority.Preferred,
+      vscode.StructuralDiffClassification.Implementation,
+      vscode.TestResultState.Failed,
+      vscode.CandidatePortSource.Output,
+      vscode.RemoteAuthorityResolverError.isNotAvailable(errorObj),
+      new vscode.ResolvedAuthority('h', 1, 'tok').port,
+      new vscode.ManagedResolvedAuthority(async function () {}) instanceof
+        vscode.ManagedResolvedAuthority,
+      new vscode.DebugVisualization(uri).uri.scheme,
+      new vscode.NotebookRendererScript(uri, 'auto').requiresMessaging,
+      new vscode.TabInputInteractiveWindow(uri).uri.scheme,
+      new vscode.TabInputTextMerge(uri, uri, uri).input2 === uri,
+      new vscode.TabInputTextMultiDiff([{ uri: uri }]).textDiffs.length
+    ].join('|');
+
+    const debugOk = [
+      typeof vscode.DebugThread === 'function',
+      typeof vscode.DebugStackFrame === 'function',
+      typeof vscode.debug.onDidChangeActiveStackItem === 'function',
+      vscode.debug.activeStackItem === undefined
+    ].join('|');
+    const miscApi = [
+      typeof vscode.window.errorMessage === 'function',
+      typeof vscode.window.registerShareProvider === 'function',
+      typeof vscode.window.registerQuickDiffProvider === 'function',
+      typeof vscode.workspace.registerQuickDiffProvider === 'function',
+      Array.isArray(vscode.extensions.allAcrossExtensionHosts) &&
+        vscode.extensions.allAcrossExtensionHosts.length === 1,
+      typeof vscode.workspace.onWillSaveTextDocument === 'function',
+      typeof vscode.workspace.save === 'function',
+      typeof vscode.workspace.saveAll === 'function',
+      String(vscode.workspace.isAgentManaged),
+      typeof vscode.workspace.onDidChangeWorkspaceTrustedFolders === 'function'
+    ].join('|');
+
+    const saved = await doc.save();
+    return JSON.stringify({
+      classes: classes,
+      tokens: tokenOk,
+      data: dataSummary,
+      outputs: outputsSummary,
+      untitled: untitledSummary,
+      file: fileInfo,
+      notebookCount: vscode.workspace.notebookDocuments.length,
+      openedNotebooks: openedNotebooks.join(','),
+      decode: decodeOk && encodedOk,
+      trust: trust,
+      resources: resourceApi,
+      proposed: proposed,
+      debug: debugOk,
+      misc: miscApi,
+      saved: saved,
+      willSave: waitEvents.join(',')
+    });
+  });
+  return {};
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "api-ext",
+        &json!({
+            "name": "api-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:sample.api"],
+            "contributes": { "commands": [{ "command": "sample.api", "title": "API" }] }
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(15);
+    h.wait_ready(timeout);
+    let hello_path = workspace.join("hello.txt");
+    assert!(h.host.did_open(
+        hello_path.clone(),
+        "plaintext".to_string(),
+        "abc".to_string(),
+        1
+    ));
+    assert!(h.host.set_active_editor(Some(
+        ActiveEditorSnapshot::new(&hello_path, "plaintext", "abc").with_version(1)
+    )));
+    assert!(h.host.execute_command("sample.api", 21));
+
+    // onWillSaveTextDocument waitUntil edits must be applied before save.
+    let edit = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ApplyWorkspaceEdit { .. }))
+        .expect("will-save applyEdit request");
+    match edit {
+        ExtHostEvent::ApplyWorkspaceEdit {
+            request_id,
+            edits,
+            file_operations,
+        } => {
+            assert_eq!(
+                edits,
+                vec![ExtWorkspaceTextEdit {
+                    path: hello_path.clone(),
+                    start: ExtPosition::new(0, 0),
+                    end: ExtPosition::new(0, 0),
+                    text: "PRE:".to_string(),
+                }]
+            );
+            assert!(file_operations.is_empty());
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let save = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::SaveDocument { .. }))
+        .expect("document.save request after will-save edits");
+    match save {
+        ExtHostEvent::SaveDocument { request_id, path } => {
+            assert_eq!(path, hello_path);
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let result = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::CommandResult { request_id: 21, .. }))
+        .expect("sample.api result");
+    let summary: Value = match result {
+        ExtHostEvent::CommandResult {
+            ok,
+            error,
+            result,
+            ..
+        } => {
+            assert!(ok, "sample.api failed: {error:?}");
+            let value = result.expect("sample.api should return JSON");
+            let text = value.as_str().unwrap_or_else(|| panic!("expected string: {value}"));
+            serde_json::from_str(text).expect("summary should be JSON")
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+
+    assert_eq!(summary["classes"], json!("1|1,2|x|v = 1|true|undefined|r1|4"));
+    assert_eq!(summary["tokens"], json!(true));
+    assert_eq!(
+        summary["data"],
+        json!("application/json,text/plain|application/json,text/plain|hello|{\"a\":1}|true|2|true|true")
+    );
+    assert_eq!(
+        summary["outputs"],
+        json!("text/plain|application/vnd.test+json|application/vnd.code.notebook.stdout|application/vnd.code.notebook.stderr|application/vnd.code.notebook.error|hello|true|E:boom|5|1|true")
+    );
+    assert_eq!(
+        summary["untitled"],
+        json!(r#"untitled|true|jupyter-notebook|2|1|markdown|"print(1)\n"|1|5|1"#)
+    );
+    assert_eq!(
+        summary["file"],
+        json!(r##"jupyter-notebook|2|1|markdown|"# Heading\n"|python|"print(42)\n"|"42\n"|application/vnd.code.notebook.error|ValueError:bad"##)
+    );
+    assert_eq!(summary["notebookCount"], json!(2));
+    assert_eq!(summary["openedNotebooks"], json!("untitled:2,file:2"));
+    assert_eq!(summary["decode"], json!(true));
+    assert_eq!(summary["trust"], json!("true:true"));
+    assert_eq!(summary["resources"], json!("true|true|true|false"));
+    assert_eq!(
+        summary["proposed"],
+        json!("3000|4|0|1|2|2|2|4|2|true|1|true|file|auto|file|true|1")
+    );
+    assert_eq!(summary["debug"], json!("true|true|true|true"));
+    assert_eq!(
+        summary["misc"],
+        json!("true|true|true|true|true|true|true|true|false|true")
+    );
+    assert_eq!(summary["saved"], json!(true));
+    assert_eq!(summary["willSave"], json!("1:hello.txt"));
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn command_contribution_metadata() {
+    let root = temp_root("command-metadata");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let ext_dir = write_extension(
+        &extensions_dir,
+        "meta",
+        &json!({
+            "name": "meta-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "./extension.js",
+            "contributes": {
+                "commands": [
+                    {
+                        "command": "meta.localized",
+                        "title": "%title%",
+                        "shortTitle": "%shortTitle%",
+                        "category": "%category%",
+                        "enablement": "editorFocus && !isWeb",
+                        "when": "config.meta.enabled != false",
+                        "description": "%description%",
+                        "callbackName": "metaCallback"
+                    },
+                    { "command": "meta.plain", "title": "Plain" }
+                ]
+            }
+        }),
+        "extension.js",
+        "exports.activate = function () { return {}; };\n",
+    );
+    fs::write(
+        ext_dir.join("package.nls.json"),
+        serde_json::to_string_pretty(&json!({
+            "title": "Localized Title",
+            "shortTitle": "Localized Short",
+            "category": "Localized Category",
+            "description": "Localized Description"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, commands) = h.wait_ready(timeout);
+    assert_eq!(extensions.len(), 1, "extensions: {extensions:?}");
+
+    let localized = command_exists(&commands, "meta.localized")
+        .unwrap_or_else(|| panic!("meta.localized missing from {commands:?}"));
+    assert_eq!(localized.title, "Localized Title");
+    assert_eq!(localized.short_title.as_deref(), Some("Localized Short"));
+    assert_eq!(localized.category.as_deref(), Some("Localized Category"));
+    assert_eq!(
+        localized.description.as_deref(),
+        Some("Localized Description")
+    );
+    assert_eq!(
+        localized.enablement.as_deref(),
+        Some("editorFocus && !isWeb")
+    );
+    assert_eq!(
+        localized.when.as_deref(),
+        Some("config.meta.enabled != false")
+    );
+    assert_eq!(localized.callback_name.as_deref(), Some("metaCallback"));
+    assert_eq!(localized.extension.as_deref(), Some("acme.meta-ext"));
+
+    let plain = command_exists(&commands, "meta.plain")
+        .unwrap_or_else(|| panic!("meta.plain missing from {commands:?}"));
+    assert_eq!(plain.title, "Plain");
+    assert_eq!(plain.enablement, None);
+    assert_eq!(plain.short_title, None);
+    assert_eq!(plain.when, None);
+    assert_eq!(plain.description, None);
+    assert_eq!(plain.callback_name, None);
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+}
+
+#[test]
+fn deactivate_receives_extension_context_and_disposes_subscriptions() {
+    let root = temp_root("deactivate-context");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let marker = root.join("deactivated.txt");
+    let source = r#"
+const vscode = require('vscode');
+const fs = require('fs');
+let saved;
+let disposed = false;
+exports.activate = function (context) {
+  saved = context;
+  context.subscriptions.push({ dispose() { disposed = true; } });
+  vscode.commands.registerCommand('lifecycle.ping', () => 'pong');
+};
+exports.deactivate = async function (context) {
+  if (!context || context !== saved || !Array.isArray(context.subscriptions)) {
+    throw new Error('deactivate did not receive the activation context');
+  }
+  for (const item of context.subscriptions) {
+    if (item && typeof item.dispose === 'function') item.dispose();
+  }
+  context.subscriptions.length = 0;
+  fs.writeFileSync(process.env.DEACTIVATE_MARKER, disposed ? 'disposed' : 'missing-dispose');
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "lifecycle",
+        &json!({
+            "name": "lifecycle",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:lifecycle.ping"],
+            "contributes": {
+                "commands": [{ "command": "lifecycle.ping", "title": "Ping" }]
+            }
+        }),
+        "extension.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        env: vec![(
+            "DEACTIVATE_MARKER".to_string(),
+            marker.to_string_lossy().into_owned(),
+        )],
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    let (ok, error, result) = execute_command_result(&mut h, "lifecycle.ping", 92, timeout);
+    assert!(ok, "error: {error:?}");
+    assert_eq!(result, Some(json!("pong")));
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let text = fs::read_to_string(&marker).expect("deactivate should run with context");
+    assert_eq!(text, "disposed");
+    for event in &h.events {
+        if let ExtHostEvent::Log { message } = event {
+            assert!(
+                !message.contains("deactivate failed"),
+                "unexpected deactivate error: {message}"
+            );
+        }
+    }
     let _ = fs::remove_dir_all(&root);
 }

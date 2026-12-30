@@ -94,6 +94,7 @@ impl Workbench {
                     } else {
                         this.sidebar = view;
                         this.sidebar_visible = true;
+                        this.focused_view = None;
                         this.focus = match view {
                             SidebarView::Search => FocusArea::Search,
                             SidebarView::Extensions => FocusArea::ExtensionsSearch,
@@ -141,6 +142,7 @@ impl Workbench {
                         this.sidebar = SidebarView::ExtensionView;
                         this.ext_sidebar_container = id.clone();
                         this.sidebar_visible = true;
+                        this.focused_view = None;
                         this.focus = FocusArea::Explorer;
                     }
                     cx.notify();
@@ -299,6 +301,7 @@ impl Workbench {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.focus = FocusArea::Explorer;
+                        this.focused_view = None;
                         cx.notify();
                     }),
                 )
@@ -328,6 +331,7 @@ impl Workbench {
                         this.diff_editor = None;
                         this.merge_editor = None;
                         this.focus = FocusArea::Explorer;
+                        this.focused_view = None;
                         this.activate_doc(idx);
                         cx.notify();
                     }),
@@ -336,6 +340,7 @@ impl Workbench {
                 row_el = row_el.on_context_menu(cx.listener(
                     move |this, e: &ContextMenuEvent, _, cx| {
                         cx.stop_propagation();
+                        this.focused_view = None;
                         this.select_explorer_single(&ctx_path);
                         this.context_menu = Some(ContextMenuState {
                             x: e.position.x.0,
@@ -380,12 +385,14 @@ impl Workbench {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.focus = FocusArea::Explorer;
+                        this.focused_view = None;
                         cx.notify();
                     }),
                 )
                 .on_context_menu(cx.listener(
                     move |this, e: &ContextMenuEvent, _, cx| {
                         cx.stop_propagation();
+                        this.focused_view = None;
                         this.select_explorer_single(&root_path);
                         this.context_menu = Some(ContextMenuState {
                             x: e.position.x.0,

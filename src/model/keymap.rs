@@ -195,6 +195,27 @@ fn display_key(key: &str) -> String {
     }
 }
 
+/// Debug session state exposed through the `debugState` context key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DebugContextState {
+    #[default]
+    Inactive,
+    Initializing,
+    Running,
+    Stopped,
+}
+
+impl DebugContextState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Initializing => "initializing",
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
 /// Key state used by `when` clauses.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeyContext {
@@ -242,10 +263,15 @@ pub struct KeyContext {
     pub panel_maximized: bool,
     pub in_zen_mode: bool,
     pub in_debug_mode: bool,
+    pub debug_state: DebugContextState,
+    pub debug_type: Option<String>,
     pub debug_paused: bool,
     pub debug_console_focus: bool,
     pub diff_editor_focus: bool,
     pub merge_editor_focus: bool,
+    /// ID of the view currently focused (sidebar/panel view or contributed
+    /// extension view). `None` when focus is outside any view.
+    pub focused_view: Option<String>,
     pub resource_language: String,
     pub resource_scheme: String,
     pub resource_filename: String,
@@ -423,10 +449,30 @@ const MAX_WHEN_DEPTH: usize = 64;
 const MAX_WHEN_REGEX_BYTES: usize = 1024;
 const WHEN_REGEX_CACHE_LIMIT: usize = 256;
 
-static WHEN_REGEX_CACHE: LazyLock<Mutex<HashMap<String, Option<Arc<regex::Regex>>>>> =
+const WHEN_FANCY_BACKTRACK_LIMIT: usize = 100_000;
+
+/// Compiled `when` regex. The linear-time `regex` crate handles the common
+/// case; patterns with look-around or backreferences (used heavily by GitLens
+/// and GitHub PR view/item `when` clauses) fall back to `fancy-regex` with a
+/// bounded backtracking budget.
+enum WhenRegex {
+    Native(regex::Regex),
+    Fancy(fancy_regex::Regex),
+}
+
+impl WhenRegex {
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            WhenRegex::Native(re) => re.is_match(text),
+            WhenRegex::Fancy(re) => re.is_match(text).unwrap_or(false),
+        }
+    }
+}
+
+static WHEN_REGEX_CACHE: LazyLock<Mutex<HashMap<String, Option<Arc<WhenRegex>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn compile_when_regex(pattern: &str) -> Option<Arc<regex::Regex>> {
+fn compile_when_regex(pattern: &str) -> Option<Arc<WhenRegex>> {
     if pattern.len() > MAX_WHEN_REGEX_BYTES {
         return None;
     }
@@ -438,7 +484,16 @@ fn compile_when_regex(pattern: &str) -> Option<Arc<regex::Regex>> {
             return hit.clone();
         }
     }
-    let compiled = regex::Regex::new(pattern).ok().map(Arc::new);
+    let compiled = if let Ok(re) = regex::Regex::new(pattern) {
+        Some(Arc::new(WhenRegex::Native(re)))
+    } else {
+        let mut builder = fancy_regex::RegexBuilder::new(pattern);
+        builder.backtrack_limit(WHEN_FANCY_BACKTRACK_LIMIT);
+        builder
+            .build()
+            .ok()
+            .map(|re| Arc::new(WhenRegex::Fancy(re)))
+    };
     let mut cache = WHEN_REGEX_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -875,11 +930,28 @@ impl KeyContext {
             "editorWordWrap" => boolean(self.editor_word_wrap),
             "panelMaximized" => boolean(self.panel_maximized),
             "inZenMode" | "zenMode" => boolean(self.in_zen_mode),
-            "inDebugMode" => boolean(self.in_debug_mode),
+            "inDebugMode" => boolean(
+                self.in_debug_mode || self.debug_state != DebugContextState::Inactive,
+            ),
+            "debugState" => string(self.debug_state.as_str()),
+            "debugType" => self
+                .debug_type
+                .as_deref()
+                .filter(|kind| !kind.is_empty())
+                .map(|kind| WhenValue::Str(kind.to_string())),
             "debugPaused" => boolean(self.debug_paused),
             "inDebugRepl" | "debugConsoleFocus" => boolean(self.debug_console_focus),
             "diffEditorFocus" => boolean(self.diff_editor_focus),
             "mergeEditorFocus" => boolean(self.merge_editor_focus),
+            "focusedView" => self
+                .focused_view
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(|id| WhenValue::Str(id.to_string())),
+            "shellExecutionSupported"
+            | "processExecutionSupported"
+            | "customExecutionSupported" => boolean(true),
+            "notebookEditorFocused" => boolean(false),
             "resourceLangId" | "editorLangId" => string(&self.resource_language),
             "resourceScheme" => string(&self.resource_scheme),
             "resourceFilename" => string(&self.resource_filename),
@@ -1749,6 +1821,32 @@ mod tests {
     }
 
     #[test]
+    fn focused_view_context_key_matches_view_ids_and_extension_overrides() {
+        let mut ctx = KeyContext::default();
+        assert!(!ctx.eval("focusedView"));
+        assert!(!ctx.eval("focusedView == workbench.scm"));
+        assert!(ctx.eval("focusedView != workbench.scm"));
+
+        ctx.focused_view = Some("gitlens.views.branches".into());
+        assert!(ctx.eval("focusedView"));
+        assert!(ctx.eval("focusedView == gitlens.views.branches"));
+        assert!(ctx.eval("focusedView =~ /^gitlens\\.views\\./"));
+        assert!(!ctx.eval("focusedView == gitlens.views.commits"));
+        assert!(ctx.eval("focusedView != workbench.scm"));
+
+        // Empty ids behave like unset.
+        ctx.focused_view = Some(String::new());
+        assert!(!ctx.eval("focusedView"));
+
+        // Extension setContext overrides the built-in key.
+        ctx.focused_view = Some("gitlens.views.branches".into());
+        ctx.extra
+            .insert("focusedView".into(), serde_json::json!("overridden"));
+        assert!(ctx.eval("focusedView == overridden"));
+        assert!(!ctx.eval("focusedView == gitlens.views.branches"));
+    }
+
+    #[test]
     fn when_evaluator_supports_rich_clauses() {
         let mut ctx = KeyContext {
             editor_text_focus: true,
@@ -1772,6 +1870,22 @@ mod tests {
         assert!(ctx.eval("editorHasSelection == false"));
         assert!(!ctx.eval("!editorTextFocus || missing"));
         assert!(!ctx.eval("myFlag && (resourceExtname == .rs || myMode == light)"));
+    }
+
+    #[test]
+    fn when_evaluator_supports_lookaround_regexes() {
+        let mut ctx = KeyContext::default();
+        ctx.extra.insert(
+            "webviewItem".into(),
+            serde_json::json!("gitlens:branch+ahead+behind+tracking"),
+        );
+        assert!(ctx.eval(r"webviewItem =~ /gitlens:branch\b(?=.*?\+tracking\b)/"));
+        assert!(!ctx.eval(r"webviewItem =~ /gitlens:branch\b(?!.*?\+tracking\b)/"));
+        assert!(ctx.eval(r"webviewItem =~ /GITLENS:BRANCH\b(?=.*?\+AHEAD\b)/i"));
+        assert!(!ctx.eval(r"webviewItem !~ /gitlens:branch\b(?=.*?\+tracking\b)/"));
+        // Malformed and runaway patterns fail closed.
+        assert!(!ctx.eval(r"webviewItem =~ /(?=unclosed/"));
+        assert!(!ctx.eval(r"webviewItem =~ /(a+)+$/"));
     }
 
     #[test]
@@ -2091,6 +2205,84 @@ mod tests {
             Lookup::Exact("file.save_all".into())
         );
         assert_eq!(km.display_for("file.save_all"), Some("Ctrl+K S"));
+    }
+
+    #[test]
+    fn debug_and_task_context_keys_evaluate_when_clauses() {
+        let inactive = KeyContext::default();
+        assert!(!inactive.eval("inDebugMode"));
+        assert!(inactive.eval("!inDebugMode"));
+        assert!(inactive.eval("debugState == inactive"));
+        assert!(!inactive.eval("debugState == running"));
+        assert!(!inactive.eval("debugType"));
+        assert!(inactive.eval("!debugType"));
+        assert!(inactive.eval("debugType != node"));
+        assert!(inactive.eval("shellExecutionSupported"));
+        assert!(inactive.eval("processExecutionSupported"));
+        assert!(inactive.eval("customExecutionSupported"));
+        assert!(inactive.eval(
+            "shellExecutionSupported && processExecutionSupported && customExecutionSupported"
+        ));
+        assert!(!inactive.eval("notebookEditorFocused"));
+        assert!(inactive.eval("!notebookEditorFocused"));
+
+        let active = KeyContext {
+            in_debug_mode: true,
+            debug_state: DebugContextState::Stopped,
+            debug_type: Some("node".into()),
+            ..Default::default()
+        };
+        assert!(active.eval("inDebugMode"));
+        assert!(active.eval("debugState == stopped"));
+        assert!(active.eval("debugState != running"));
+        assert!(active.eval("debugState != inactive"));
+        assert!(active.eval("debugType == node"));
+        assert!(active.eval("debugType != python"));
+        assert!(active.eval("debugType =~ /^nod/"));
+
+        for (state, name) in [
+            (DebugContextState::Inactive, "inactive"),
+            (DebugContextState::Initializing, "initializing"),
+            (DebugContextState::Running, "running"),
+            (DebugContextState::Stopped, "stopped"),
+        ] {
+            assert_eq!(state.as_str(), name);
+            let ctx = KeyContext {
+                debug_state: state,
+                ..Default::default()
+            };
+            assert!(ctx.eval(&format!("debugState == {name}")));
+            assert_eq!(
+                ctx.eval("inDebugMode"),
+                state != DebugContextState::Inactive
+            );
+        }
+    }
+
+    #[test]
+    fn set_context_extra_overrides_builtin_debug_and_capability_keys() {
+        let mut ctx = KeyContext {
+            in_debug_mode: true,
+            debug_state: DebugContextState::Running,
+            debug_type: Some("node".into()),
+            ..Default::default()
+        };
+        assert!(ctx.eval("inDebugMode && debugType == node"));
+
+        ctx.extra.insert("inDebugMode".into(), serde_json::json!(false));
+        ctx.extra.insert("debugState".into(), serde_json::json!("stopped"));
+        ctx.extra.insert("debugType".into(), serde_json::json!("python"));
+        ctx.extra
+            .insert("shellExecutionSupported".into(), serde_json::json!(false));
+        ctx.extra
+            .insert("notebookEditorFocused".into(), serde_json::json!(true));
+
+        assert!(ctx.eval("!inDebugMode"));
+        assert!(ctx.eval("debugState == stopped"));
+        assert!(ctx.eval("debugType == python"));
+        assert!(ctx.eval("!shellExecutionSupported"));
+        assert!(ctx.eval("processExecutionSupported && customExecutionSupported"));
+        assert!(ctx.eval("notebookEditorFocused"));
     }
 
     #[test]

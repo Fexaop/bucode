@@ -14202,11 +14202,16 @@ fn supports_more_than_two_editor_groups_with_focus_resize_close_and_remap() {
         assert!(cx.element_bounds(w, "editor-split-resizer-2").is_some());
 
         // Closing a middle group keeps shared documents and remaps the groups
-        // and tabs to their right.
-        let tab = cx
-            .element_bounds(w, "tab-2-2")
-            .expect("third group tab for c.py");
-        cx.simulate_click(w, tab.origin.x + 12.0, tab.origin.y + 12.0);
+        // and tabs to their right. Focus the narrow middle group through its
+        // editor area: its active tab lives in a horizontally scrolled strip.
+        let group = cx
+            .element_bounds(w, "editor-group-2")
+            .expect("third editor group");
+        cx.simulate_click(
+            w,
+            group.origin.x + group.size.width * 0.75,
+            group.origin.y + 100.0,
+        );
         cx.draw(w);
         assert_eq!(wb(&h, cx).split.as_ref().unwrap().active_group, 2);
         assert_eq!(wb(&h, cx).active, Some(2));
@@ -14927,9 +14932,23 @@ fn extension_tree_views_and_webview_panel_message_passing() {
             "contributes": {
                 "commands": [
                     { "command": "demo.treePing", "title": "Tree Ping" },
+                    { "command": "demo.rowInline", "title": "Run Tree Row", "icon": "$(play)" },
+                    { "command": "demo.rowChildInline", "title": "Child Action" },
+                    { "command": "demo.rowDisabled", "title": "Disabled Row Action", "enablement": "false" },
+                    { "command": "demo.rowWrongView", "title": "Wrong View Action" },
+                    { "command": "demo.rowContext", "title": "Tree Context Action" },
                     { "command": "demo.openWebview", "title": "Open Demo Webview" },
                     { "command": "demo.disposeWebview", "title": "Dispose Demo Webview" }
                 ],
+                "menus": {
+                    "view/item/context": [
+                        { "command": "demo.rowInline", "when": "view == demo.explorer && viewItem == folder:root", "group": "inline@1" },
+                        { "command": "demo.rowDisabled", "when": "view == demo.explorer && viewItem == folder:root", "group": "inline@2" },
+                        { "command": "demo.rowChildInline", "when": "view == demo.explorer && viewItem == child", "group": "navigation@1" },
+                        { "command": "demo.rowWrongView", "when": "view == demo.main && viewItem == child", "group": "inline@1" },
+                        { "command": "demo.rowContext", "when": "view == demo.explorer && viewItem == leaf", "group": "1_modification@1" }
+                    ]
+                },
                 "viewsContainers": {
                     "activitybar": [
                         { "id": "demo", "title": "Demo", "icon": "icon.svg" }
@@ -14965,12 +14984,16 @@ exports.activate = function (context) {
   rootItem.description = 'folder';
   rootItem.tooltip = 'Root tooltip';
   rootItem.iconPath = icon;
+  rootItem.contextValue = 'folder:root';
   const leaf = new vscode.TreeItem('Leaf Command', vscode.TreeItemCollapsibleState.None);
   leaf.description = 'run';
+  leaf.contextValue = 'leaf';
   leaf.command = { command: 'demo.treePing', title: 'Tree Ping', arguments: ['leaf-arg'] };
   const childA = new vscode.TreeItem('Child A', vscode.TreeItemCollapsibleState.None);
   childA.description = 'from root';
+  childA.contextValue = 'child';
   const childB = new vscode.TreeItem('Child B', vscode.TreeItemCollapsibleState.None);
+  childB.contextValue = 'child';
   context.subscriptions.push(vscode.window.registerTreeDataProvider('demo.explorer', {
     onDidChangeTreeData: new vscode.EventEmitter().event,
     getTreeItem: (element) => element,
@@ -14988,6 +15011,22 @@ exports.activate = function (context) {
   }));
   context.subscriptions.push(vscode.commands.registerCommand('demo.treePing', (arg) => {
     vscode.window.showInformationMessage('tree-ping:' + arg);
+  }));
+  const treeArgLabel = (arg) => arg && arg.label ? arg.label : String(arg);
+  context.subscriptions.push(vscode.commands.registerCommand('demo.rowInline', (arg) => {
+    vscode.window.showInformationMessage('row-inline:' + treeArgLabel(arg));
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.rowChildInline', (arg) => {
+    vscode.window.showInformationMessage('row-child:' + treeArgLabel(arg));
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.rowDisabled', () => {
+    vscode.window.showInformationMessage('row-disabled-ran');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.rowWrongView', () => {
+    vscode.window.showInformationMessage('row-wrong-view-ran');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.rowContext', (arg) => {
+    vscode.window.showInformationMessage('row-context:' + treeArgLabel(arg));
   }));
   let currentPanel;
   context.subscriptions.push(vscode.commands.registerCommand('demo.openWebview', () => {
@@ -15072,6 +15111,77 @@ exports.activate = function (context) {
         let root_id = format!("ext-tree-item-demo.explorer-{root_handle}");
         let leaf_id = format!("ext-tree-item-demo.explorer-{leaf_handle}");
         let root_row = cx.element_bounds(w, &root_id).expect("root tree row");
+
+        // `view/item/context` inline/navigation actions render on matching tree
+        // rows only and receive the revived TreeItem argument.
+        let root_inline_id =
+            format!("ext-tree-action-demo.explorer-{root_handle}-demo.rowInline");
+        let root_disabled_id =
+            format!("ext-tree-action-demo.explorer-{root_handle}-demo.rowDisabled");
+        let root_inline = cx
+            .element_bounds(w, &root_inline_id)
+            .expect("root inline action");
+        let root_disabled = cx
+            .element_bounds(w, &root_disabled_id)
+            .expect("root disabled inline action");
+        assert!(
+            cx.element_bounds(
+                w,
+                &format!("ext-tree-action-demo.explorer-{root_handle}-demo.rowChildInline")
+            )
+            .is_none(),
+            "contextValue-gated action leaked onto non-matching tree row"
+        );
+        assert!(
+            cx.element_bounds(
+                w,
+                &format!("ext-tree-action-demo.explorer-{leaf_handle}-demo.rowWrongView")
+            )
+            .is_none(),
+            "view-gated action leaked into the wrong tree view"
+        );
+        // Disabled actions consume the click but neither run nor toggle the row.
+        cx.simulate_click(
+            w,
+            root_disabled.origin.x + 5.0,
+            root_disabled.origin.y + 5.0,
+        );
+        cx.draw(w);
+        assert!(
+            !wb(&h, cx).ext_tree["demo.explorer"]
+                .expanded
+                .contains("root-folder"),
+            "disabled inline action toggled its tree row"
+        );
+        assert!(
+            !wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("row-disabled-ran")),
+            "disabled inline action should not execute"
+        );
+        // Enabled inline action runs with the TreeItem and does not expand the
+        // surrounding collapsible row.
+        cx.simulate_click(w, root_inline.origin.x + 5.0, root_inline.origin.y + 5.0);
+        let row_inline_ran = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("row-inline:Root Folder"))
+        });
+        cx.draw(w);
+        assert!(
+            row_inline_ran,
+            "tree row inline action did not run with revived argument; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            !wb(&h, cx).ext_tree["demo.explorer"]
+                .expanded
+                .contains("root-folder"),
+            "inline action click toggled its collapsible tree row"
+        );
+
         cx.simulate_click(w, root_row.origin.x + 60.0, root_row.origin.y + 10.0);
         let expanded = pump_ext(cx, w, |cx| {
             let wb = wb(&h, cx);
@@ -15082,7 +15192,7 @@ exports.activate = function (context) {
         });
         cx.draw(w);
         assert!(expanded, "clicking a collapsible node should load children");
-        {
+        let (child_a_handle, child_b_handle) = {
             let wb = wb(&h, cx);
             let state = wb.ext_tree.get("demo.explorer").unwrap();
             assert!(state.expanded.contains("root-folder"));
@@ -15090,7 +15200,41 @@ exports.activate = function (context) {
             assert_eq!(children[0].label, "Child A");
             assert_eq!(children[0].description.as_deref(), Some("from root"));
             assert_eq!(children[1].label, "Child B");
-        }
+            (
+                children[0].handle.clone(),
+                children[1].handle.clone(),
+            )
+        };
+        // Navigation-group actions render for every visible child sharing a
+        // contextValue, including rows revealed after expansion.
+        let child_a_action_id =
+            format!("ext-tree-action-demo.explorer-{child_a_handle}-demo.rowChildInline");
+        let child_b_action_id =
+            format!("ext-tree-action-demo.explorer-{child_b_handle}-demo.rowChildInline");
+        let child_a_action = cx
+            .element_bounds(w, &child_a_action_id)
+            .expect("child A navigation action");
+        assert!(
+            cx.element_bounds(w, &child_b_action_id).is_some(),
+            "child B navigation action missing"
+        );
+        cx.simulate_click(
+            w,
+            child_a_action.origin.x + 5.0,
+            child_a_action.origin.y + 5.0,
+        );
+        let child_inline_ran = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("row-child:Child A"))
+        });
+        assert!(
+            child_inline_ran,
+            "child row navigation action did not run; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        cx.draw(w);
 
         // Clicking a leaf executes its command with serialized arguments.
         let leaf_row = cx.element_bounds(w, &leaf_id).expect("leaf tree row");
@@ -15102,6 +15246,36 @@ exports.activate = function (context) {
                 .is_some_and(|msg| msg.contains("tree-ping:leaf-arg"))
         });
         assert!(commanded, "leaf command did not run with args");
+
+        // Right-clicking a tree row still opens its view/item/context menu and
+        // invokes entries with the revived TreeItem argument.
+        cx.simulate_button(
+            w,
+            leaf_row.origin.x + 60.0,
+            leaf_row.origin.y + 10.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        let row_context_item = cx
+            .element_bounds(w, "context-menu-ext-demo.rowContext")
+            .expect("tree item context menu entry");
+        cx.simulate_click(
+            w,
+            row_context_item.origin.x + 20.0,
+            row_context_item.origin.y + 10.0,
+        );
+        cx.draw(w);
+        let row_context_ran = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("row-context:Leaf Command"))
+        });
+        assert!(
+            row_context_ran,
+            "tree item context menu command did not run; output={:?}",
+            wb(&h, cx).lsp_output
+        );
         assert!(cx.element_bounds(w, "activity-ext-demo").is_some());
 
         // Custom activity-bar container opens its contributed view.
@@ -15169,6 +15343,11 @@ exports.activate = function (context) {
         assert!(cx
             .element_bounds(w, &format!("webview-status-{panel_id}"))
             .is_some());
+        let panel_status = wb(&h, cx).status_message.clone().unwrap_or_default();
+        assert!(
+            !panel_status.contains("Webview message") && !panel_status.contains("pong"),
+            "webview message payload leaked into global status bar: {panel_status:?}"
+        );
         assert!(wb(&h, cx)
             .debug
             .output
@@ -15337,6 +15516,11 @@ exports.activate = function () {
         assert!(cx
             .element_bounds(w, "webview-view-status-demo.explorerView")
             .is_some());
+        let view_status = wb(&h, cx).status_message.clone().unwrap_or_default();
+        assert!(
+            !view_status.contains("Webview view message") && !view_status.contains("pong"),
+            "webview view message payload leaked into global status bar: {view_status:?}"
+        );
         let output = wb(&h, cx).lsp_output.clone();
         assert!(
             output
@@ -16672,13 +16856,18 @@ fn extension_keybindings_and_context_keys_work() {
                 "commands": [
                     { "command": "sample.enable", "title": "Enable Keybinding" },
                     { "command": "sample.disable", "title": "Disable Keybinding" },
-                    { "command": "sample.onKey", "title": "Key Fired" }
+                    { "command": "sample.onKey", "title": "Key Fired" },
+                    { "command": "sample.gated", "title": "Gated Key Fired", "enablement": "sample.flag" }
                 ],
                 "keybindings": [
                     {
                         "key": "ctrl+shift+j",
                         "command": "sample.onKey",
                         "when": "sample.flag && editorTextFocus"
+                    },
+                    {
+                        "key": "ctrl+shift+l",
+                        "command": "sample.gated"
                     }
                 ]
             }
@@ -16700,6 +16889,9 @@ exports.activate = function (context) {
   }));
   context.subscriptions.push(vscode.commands.registerCommand('sample.onKey', () => {
     vscode.window.showInformationMessage('key-fired');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('sample.gated', () => {
+    vscode.window.showInformationMessage('gated-key-fired');
   }));
 };
 "#,
@@ -16730,7 +16922,10 @@ exports.activate = function (context) {
         );
 
         // Before the extension sets its context key the binding stays inactive.
+        // A command whose `enablement` is false is also not dispatched by key.
         cx.simulate_key_with(w, "", "j", true, true);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "l", true, true);
         cx.draw(w);
         for _ in 0..12 {
             cx.run_pending();
@@ -16743,6 +16938,13 @@ exports.activate = function (context) {
                 .iter()
                 .any(|line| line.contains("key-fired")),
             "keybinding fired before its when clause matched"
+        );
+        assert!(
+            !wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("gated-key-fired")),
+            "disabled extension command fired from a keybinding"
         );
 
         // Running the extension command sets the context key.
@@ -16779,6 +16981,20 @@ exports.activate = function (context) {
             wb(&h, cx).status_message
         );
 
+        // The enablement gate follows the same context key for keybindings.
+        cx.simulate_key_with(w, "", "l", true, true);
+        cx.draw(w);
+        let gated_fired = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("gated-key-fired"))
+        });
+        assert!(
+            gated_fired,
+            "enabled extension command did not fire from keybinding: output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
         // Clearing the context key disables the binding again.
         trigger_palette_command(cx, w, "disable keybinding");
         let disabled = pump_until(cx, w, &h, timeout, |wb| {
@@ -16796,7 +17012,14 @@ exports.activate = function (context) {
             .iter()
             .filter(|line| line.contains("key-fired"))
             .count();
+        let gated_count = wb(&h, cx)
+            .lsp_output
+            .iter()
+            .filter(|line| line.contains("gated-key-fired"))
+            .count();
         cx.simulate_key_with(w, "", "j", true, true);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "l", true, true);
         cx.draw(w);
         for _ in 0..12 {
             cx.run_pending();
@@ -16811,6 +17034,15 @@ exports.activate = function (context) {
                 .filter(|line| line.contains("key-fired"))
                 .count(),
             "keybinding fired after its when clause became false"
+        );
+        assert_eq!(
+            gated_count,
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .filter(|line| line.contains("gated-key-fired"))
+                .count(),
+            "keybinding fired after its command enablement became false"
         );
     });
     let _ = std::fs::remove_dir_all(&dir);
@@ -17147,6 +17379,10 @@ fn write_extension_surface_fixture(cfg: &Path) {
                     { "command": "ext.webviewContextMatch", "title": "Webview Context Match" },
                     { "command": "ext.webviewContextWrong", "title": "Webview Context Wrong" },
                     { "command": "ext.webviewContextWrongViewId", "title": "Webview Context Wrong View Id" },
+                    { "command": "ext.webviewDataMatch", "title": "Webview Data Match" },
+                    { "command": "ext.webviewDataOuterOnly", "title": "Webview Data Outer Only" },
+                    { "command": "ext.webviewDataWrong", "title": "Webview Data Wrong" },
+                    { "command": "ext.webviewDataSpoofed", "title": "Webview Data Spoofed" },
                     { "command": "ext.openWebview", "title": "Open Test Webview" },
                     { "command": "ext.remoteVisible", "title": "Remote Visible" },
                     { "command": "ext.remoteNoRepo", "title": "Remote No Repo" },
@@ -17179,9 +17415,13 @@ fn write_extension_surface_fixture(cfg: &Path) {
                         { "command": "ext.webviewTabSchemeWrong", "when": "activeWebviewPanelId == test.webview && resourceScheme == file", "group": "1_modification@3" }
                     ],
                     "webview/context": [
+                        { "command": "ext.webviewDataMatch", "when": "webview == test.webview && webviewId == test.webview && webviewItem =~ /gitlens:branch\\b(?=.*?\\+ahead\\b)/ && listMultiSelection && outerKey == outer && webviewInstance == inst-1", "group": "1_modification@0" },
                         { "command": "ext.webviewContextMatch", "when": "webview == test.webview && webviewId == test.webview", "group": "1_modification@1" },
                         { "command": "ext.webviewContextWrong", "when": "webview == other.webview", "group": "1_modification@2" },
-                        { "command": "ext.webviewContextWrongViewId", "when": "webviewId == other.webview", "group": "1_modification@3" }
+                        { "command": "ext.webviewContextWrongViewId", "when": "webviewId == other.webview", "group": "1_modification@3" },
+                        { "command": "ext.webviewDataOuterOnly", "when": "webviewItem == outer && outerKey == outer", "group": "1_modification@4" },
+                        { "command": "ext.webviewDataWrong", "when": "webviewItem == gitlens:branch+ahead+tracking && !listMultiSelection", "group": "1_modification@5" },
+                        { "command": "ext.webviewDataSpoofed", "when": "webviewId == other.webview", "group": "1_modification@6" }
                     ],
                     "statusBar/remoteIndicator": [
                         { "command": "ext.remoteVisible", "when": "!isWeb && workspaceFolderCount != 0 && !remoteName && !hideConnectCommands", "group": "1_remote@1" },
@@ -17262,14 +17502,40 @@ exports.activate = function (context) {
   register('ext.editorTitlePyMore', () => show('TITLE_PY_MORE'));
   register('ext.openWebview', () => {
     const panel = vscode.window.createWebviewPanel('test.webview', 'Test Webview', vscode.ViewColumn.One, {});
-    panel.webview.html = '<html><body><h1>Webview Context</h1><p>Panel</p></body></html>';
+    panel.webview.html = `<html><body data-vscode-context='{"webview":"test.webview","webviewInstance":"inst-1"}'>
+      <h1>Webview Context</h1><p>Panel</p>
+      <div data-vscode-context='{"outerKey":"outer","webviewItem":"outer"}'>
+        <button id="plain-btn">Plain</button>
+        <button id="ctx-btn" data-message="ctx" data-vscode-context='{"webviewItem":"gitlens:branch+ahead+tracking","webviewItemValue":{"type":"branch","ref":"main"},"listMultiSelection":true,"webviewId":"other.webview"}'>Ctx</button>
+      </div>
+    </body></html>`;
   });
   register('ext.webviewTabMatch', (...args) => show('WEBVIEW_TAB|argc=' + args.length));
   register('ext.webviewTabWrong', () => show('WEBVIEW_TAB_WRONG'));
   register('ext.webviewTabSchemeWrong', () => show('WEBVIEW_TAB_SCHEME_WRONG'));
-  register('ext.webviewContextMatch', (...args) => show('WEBVIEW_CTX|argc=' + args.length));
+  register('ext.webviewContextMatch', (...args) => {
+    const ctx = args[0] || {};
+    show('WEBVIEW_CTX|argc=' + args.length + '|webview=' + ctx.webview);
+  });
   register('ext.webviewContextWrong', () => show('WEBVIEW_CTX_WRONG'));
   register('ext.webviewContextWrongViewId', () => show('WEBVIEW_CTX_WRONG_VIEW'));
+  register('ext.webviewDataMatch', (...args) => {
+    const ctx = args[0] || {};
+    show('WEBVIEW_DATA|argc=' + args.length +
+      '|webview=' + ctx.webview +
+      '|item=' + ctx.webviewItem +
+      '|outer=' + ctx.outerKey +
+      '|multi=' + ctx.listMultiSelection +
+      '|value=' + (ctx.webviewItemValue && ctx.webviewItemValue.ref) +
+      '|instance=' + ctx.webviewInstance +
+      '|spoofWebviewId=' + ctx.webviewId);
+  });
+  register('ext.webviewDataOuterOnly', (...args) => {
+    const ctx = args[0] || {};
+    show('WEBVIEW_DATA_OUTER|argc=' + args.length + '|item=' + ctx.webviewItem + '|outer=' + ctx.outerKey + '|webview=' + ctx.webview);
+  });
+  register('ext.webviewDataWrong', () => show('WEBVIEW_DATA_WRONG'));
+  register('ext.webviewDataSpoofed', () => show('WEBVIEW_DATA_SPOOFED'));
   for (const id of [
     'ext.remoteVisible',
     'ext.remoteNoRepo',
@@ -17490,11 +17756,99 @@ fn extension_editor_title_webview_and_remote_indicator_menus() {
         cx.draw(w);
         let context_ran = pump_until(cx, w, &h, timeout, |wb| {
             wb.context_menu.is_none()
-                && wb.lsp_output.iter().any(|line| line.contains("WEBVIEW_CTX|argc=0"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("WEBVIEW_CTX|argc=1|webview=test.webview"))
         });
         assert!(
             context_ran,
-            "webview/context command did not run with empty args; output={:?}",
+            "webview/context command did not receive the actions context arg; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // A plain descendant inherits the nearest ancestor's data-vscode-context
+        // (outer div -> body), while the inner button's own context overrides
+        // inherited keys and webviewId is forced to the provided view type.
+        let plain_button_id = format!("webview-button-{panel_id}-0");
+        let plain_button = cx
+            .element_bounds(w, &plain_button_id)
+            .unwrap_or_else(|| panic!("plain webview button missing: {plain_button_id}"));
+        cx.simulate_button(
+            w,
+            plain_button.origin.x + 12.0,
+            plain_button.origin.y + 10.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.webviewDataOuterOnly")
+                .is_some(),
+            "ancestor data-vscode-context menu entry missing; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        for absent in [
+            "ext.webviewDataMatch",
+            "ext.webviewDataWrong",
+            "ext.webviewDataSpoofed",
+        ] {
+            assert!(
+                cx.element_bounds(w, &format!("context-menu-ext-{absent}"))
+                    .is_none(),
+                "ancestor context leaked {absent}"
+            );
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu").is_none(),
+            "context menu did not close after Escape"
+        );
+
+        let ctx_button_id = format!("webview-button-{panel_id}-1");
+        let ctx_button = cx
+            .element_bounds(w, &ctx_button_id)
+            .unwrap_or_else(|| panic!("context webview button missing: {ctx_button_id}"));
+        cx.simulate_button(
+            w,
+            ctx_button.origin.x + 12.0,
+            ctx_button.origin.y + 10.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.webviewDataMatch")
+                .is_some(),
+            "element data-vscode-context menu entry missing; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        for absent in [
+            "ext.webviewDataOuterOnly",
+            "ext.webviewDataWrong",
+            "ext.webviewDataSpoofed",
+        ] {
+            assert!(
+                cx.element_bounds(w, &format!("context-menu-ext-{absent}"))
+                    .is_none(),
+                "element context leaked {absent}"
+            );
+        }
+        let data_row = cx
+            .element_bounds(w, "context-menu-ext-ext.webviewDataMatch")
+            .unwrap();
+        cx.simulate_click(w, data_row.origin.x + 20.0, data_row.origin.y + 10.0);
+        cx.draw(w);
+        let data_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb.lsp_output.iter().any(|line| {
+                    line.contains(
+                        "WEBVIEW_DATA|argc=1|webview=test.webview|item=gitlens:branch+ahead+tracking|outer=outer|multi=true|value=main|instance=inst-1|spoofWebviewId=other.webview",
+                    )
+                })
+        });
+        assert!(
+            data_ran,
+            "webview data context command did not receive merged args; output={:?}",
             wb(&h, cx).lsp_output
         );
 
@@ -18052,28 +18406,38 @@ exports.activate = function () {
         cx.simulate_key(w, "", "Escape");
         cx.draw(w);
 
-        // Executing the failed command reports the activation reason.
+        // Executing the failed command reports the activation reason through
+        // a bounded error toast and Output log (never the status bar).
         let host = wb(&h, cx).exthost.clone().expect("extension host");
         assert!(host.execute_command("bad.partial", 777));
         let reported = pump_until(cx, w, &h, timeout, |wb| {
-            wb.status_message
-                .as_deref()
-                .is_some_and(|msg| msg.contains("menu extension exploded"))
-                && wb
-                    .lsp_output
-                    .iter()
-                    .any(|line| line.contains("bad.partial") && line.contains("menu extension exploded"))
+            wb.notifications.iter().any(|note| {
+                note.level == "error" && note.text.contains("menu extension exploded")
+            }) && wb
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("bad.partial") && line.contains("menu extension exploded"))
         });
         assert!(
             reported,
-            "failed command error was not reported; status={:?} output={:?}",
-            wb(&h, cx).status_message,
+            "failed command error was not reported; notifications={:?} output={:?}",
+            wb(&h, cx).notifications,
             wb(&h, cx).lsp_output
         );
-        let status = wb(&h, cx).status_message.clone().unwrap_or_default();
+        let toast = wb(&h, cx)
+            .notifications
+            .iter()
+            .find(|note| note.level == "error")
+            .expect("failed command toast");
         assert!(
-            status.contains("acme.bad-ext") && status.contains("failed to activate"),
-            "status lacks failed extension reason: {status}"
+            toast.text.contains("acme.bad-ext") && toast.text.contains("failed to activate"),
+            "toast lacks failed extension reason: {}",
+            toast.text
+        );
+        assert!(
+            wb(&h, cx).status_message.is_none(),
+            "failed command must not dump into status_message: {:?}",
+            wb(&h, cx).status_message
         );
     });
     let _ = std::fs::remove_dir_all(&dir);

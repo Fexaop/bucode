@@ -6,7 +6,7 @@
 //! `ExtensionHost::start` extracts the embedded host (`host.js`) and
 //! `vscode` shim (`vscode-shim.js`, its lazily loaded feature modules, plus a
 //! tiny `node_modules/vscode` package)
-//! into a content-addressed cache directory, spawns `bun <host.js>` and speaks
+//! into a content-addressed cache directory, spawns `bun --no-install <host.js>` and speaks
 //! newline-delimited JSON over its stdin/stdout:
 //!
 //! * parent -> host: [`ExtHostMessage`] (init handshake, command execution,
@@ -55,9 +55,40 @@ const SHIM_LM_JS: &str = include_str!("exthost/vscode-shim-lm.js");
 const SHIM_PACKAGE_JSON: &str =
     "{\n  \"name\": \"vscode\",\n  \"version\": \"0.0.0\",\n  \"main\": \"index.js\"\n}\n";
 const SHIM_INDEX_JS: &str = "module.exports = require('../../vscode-shim.js');\n";
-/// Minimal VS Code-compatible `product.json` written next to the extracted
-/// host. Extensions resolve `vscode.env.appRoot` to that directory and read
-/// product metadata (commit/quality/version/server fields) at activation.
+/// CommonJS entrypoint spawned instead of `host.js` directly. This mirrors
+/// VS Code's extension-host main module layout (`app/out/bootstrap-fork.js`)
+/// so extensions reading `require.main.filename` resolve the staged app's
+/// `out/` directory, and sets `_VSCODE_FILE_ROOT` for extensions that fall
+/// back to it.
+const APP_BOOTSTRAP_JS: &str = r#"'use strict';
+const appOut = __dirname;
+globalThis._VSCODE_FILE_ROOT = appOut;
+import('../../host.js').catch((err) => {
+  console.error('[bucode exthost] failed to start host:', err);
+  process.exit(1);
+});
+"#;
+const APP_OUT_PACKAGE_JSON: &str = "{\n  \"type\": \"commonjs\"\n}\n";
+const APP_MAIN_JS: &str = "// bucode extension host compatibility placeholder\n";
+const APP_WORKBENCH_DESKTOP_JS: &str =
+    "// bucode extension host compatibility placeholder\n";
+const APP_WORKBENCH_DESKTOP_CSS: &str =
+    "/* bucode extension host compatibility placeholder */\n";
+const APP_WORKBENCH_HTML: &str = r#"<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>bucode</title>
+  </head>
+  <body>
+    <!-- bucode extension host compatibility placeholder -->
+  </body>
+</html>
+"#;
+/// Minimal VS Code-compatible `product.json` staged at the root of the
+/// private virtual app installation. Extensions resolve `vscode.env.appRoot`
+/// to that directory and read product metadata (commit/quality/version/server
+/// fields) at activation.
 const PRODUCT_JSON: &str = r#"{
   "nameShort": "bucode",
   "nameLong": "bucode",
@@ -470,6 +501,16 @@ pub struct CommandContribution {
     pub icon: Option<String>,
     #[serde(default)]
     pub extension: Option<String>,
+    #[serde(default)]
+    pub enablement: Option<String>,
+    #[serde(default)]
+    pub short_title: Option<String>,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub callback_name: Option<String>,
 }
 
 /// One keybinding declared in an extension's `contributes.keybindings`.
@@ -1315,6 +1356,10 @@ StatusBar {
         background_color: Option<String>,
         name: String,
         accessibility_information: Option<ExtAccessibilityInformation>,
+        /// Language status severity: 0 information, 1 warning, 2 error.
+        severity: i32,
+        /// Whether a language status item is busy (renders a spinner).
+        busy: bool,
     },
     /// Edits requested by `activeTextEditor.edit(...)`. Positions are 0-based
     /// line/character; `insert` has `start == end`.
@@ -1361,6 +1406,10 @@ ShowDocument {
         selection: Option<ExtSelection>,
         preserve_focus: bool,
         preview: bool,
+        /// Requested editor view type from `vscode.openWith`; `None` uses the
+        /// default editor, `"default"` forces the built-in text editor, and
+        /// any other id opens that custom editor.
+        view_type: Option<String>,
     },
     /// `TextDocument.save()` request.
 SaveDocument { request_id: i64, path: PathBuf },
@@ -1466,6 +1515,10 @@ WebviewReveal { panel_id: String },
     WebviewViewPostMessage { view_id: String, message: Value },
     /// `webviewView.show(...)` asked to reveal a sidebar webview view.
     WebviewViewShow { view_id: String },
+    /// `<viewId>.focus` asked to reveal and focus a contributed view.
+    FocusView { view_id: String, preserve_focus: bool },
+    /// `workbench.view.*` asked to reveal a view container.
+    FocusViewContainer { container_id: String, preserve_focus: bool },
     /// Effective runtime language configuration registered by an extension
     /// through `vscode.languages.setLanguageConfiguration`. `configuration`
     /// is `None` when the last registration for the language was disposed.
@@ -1893,7 +1946,11 @@ impl ExtensionHost {
             .unwrap_or_else(|| "bun".to_string());
 
         let mut cmd = Command::new(&bun);
-        cmd.arg(&scripts.host)
+        // Runtime auto-install would let extension module resolution trigger
+        // network package downloads into the Bun cache (and can leave a
+        // partially populated package that later fails). VS Code never
+        // installs extension dependencies at runtime; keep the host offline.
+        cmd.arg("--no-install").arg(&scripts.entry)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1922,7 +1979,7 @@ impl ExtensionHost {
         let child = cmd.spawn().map_err(|e| {
             format!(
                 "failed to start extension host with '{bun}' ({}): {e}",
-                scripts.host.display()
+                scripts.entry.display()
             )
         })?;
         let pid = child.id();
@@ -2688,7 +2745,7 @@ impl ProcessState {
 // ---------------------------------------------------------------------------
 
 struct ExtractedScripts {
-    host: PathBuf,
+    entry: PathBuf,
     node_path: PathBuf,
 }
 
@@ -2705,7 +2762,7 @@ fn fnv1a64(hash: &mut u64, bytes: &[u8]) {
 
 fn scripts_hash() -> String {
     let mut hash = 0xcbf29ce484222325u64;
-    fnv1a64(&mut hash, b"bucode-exthost-v1");
+    fnv1a64(&mut hash, b"bucode-exthost-v2");
     fnv1a64(&mut hash, HOST_JS.as_bytes());
     fnv1a64(&mut hash, SHIM_JS.as_bytes());
     fnv1a64(&mut hash, SHIM_DEBUG_JS.as_bytes());
@@ -2713,6 +2770,12 @@ fn scripts_hash() -> String {
     fnv1a64(&mut hash, SHIM_PACKAGE_JSON.as_bytes());
     fnv1a64(&mut hash, SHIM_INDEX_JS.as_bytes());
     fnv1a64(&mut hash, PRODUCT_JSON.as_bytes());
+    fnv1a64(&mut hash, APP_BOOTSTRAP_JS.as_bytes());
+    fnv1a64(&mut hash, APP_OUT_PACKAGE_JSON.as_bytes());
+    fnv1a64(&mut hash, APP_MAIN_JS.as_bytes());
+    fnv1a64(&mut hash, APP_WORKBENCH_DESKTOP_JS.as_bytes());
+    fnv1a64(&mut hash, APP_WORKBENCH_DESKTOP_CSS.as_bytes());
+    fnv1a64(&mut hash, APP_WORKBENCH_HTML.as_bytes());
     format!("{hash:016x}")
 }
 
@@ -2932,15 +2995,48 @@ fn extract_scripts(cache_override: Option<&Path>) -> Result<ExtractedScripts, St
     ensure_private_dir(&node_path)?;
     let shim_pkg = node_path.join("vscode");
     ensure_private_dir(&shim_pkg)?;
+    let app_root = dir.join("app");
+    let app_out = app_root.join("out");
+    let app_vs = app_out.join("vs");
+    let app_workbench = app_vs.join("workbench");
+    let app_code = app_vs.join("code");
+    let app_electron_browser = app_code.join("electron-browser");
+    let app_code_workbench = app_electron_browser.join("workbench");
+    for path in [
+        app_root.as_path(),
+        app_out.as_path(),
+        app_vs.as_path(),
+        app_workbench.as_path(),
+        app_code.as_path(),
+        app_electron_browser.as_path(),
+        app_code_workbench.as_path(),
+    ] {
+        ensure_private_dir(path)?;
+    }
     write_if_changed(&dir.join("host.js"), HOST_JS)?;
     write_if_changed(&dir.join("vscode-shim.js"), SHIM_JS)?;
     write_if_changed(&dir.join("vscode-shim-debug.js"), SHIM_DEBUG_JS)?;
     write_if_changed(&dir.join("vscode-shim-lm.js"), SHIM_LM_JS)?;
     write_if_changed(&shim_pkg.join("package.json"), SHIM_PACKAGE_JSON)?;
     write_if_changed(&shim_pkg.join("index.js"), SHIM_INDEX_JS)?;
-    write_if_changed(&dir.join("product.json"), PRODUCT_JSON)?;
+    write_if_changed(&app_root.join("product.json"), PRODUCT_JSON)?;
+    write_if_changed(&app_out.join("package.json"), APP_OUT_PACKAGE_JSON)?;
+    write_if_changed(&app_out.join("bootstrap-fork.js"), APP_BOOTSTRAP_JS)?;
+    write_if_changed(&app_out.join("main.js"), APP_MAIN_JS)?;
+    write_if_changed(
+        &app_workbench.join("workbench.desktop.main.js"),
+        APP_WORKBENCH_DESKTOP_JS,
+    )?;
+    write_if_changed(
+        &app_workbench.join("workbench.desktop.main.css"),
+        APP_WORKBENCH_DESKTOP_CSS,
+    )?;
+    write_if_changed(
+        &app_code_workbench.join("workbench.html"),
+        APP_WORKBENCH_HTML,
+    )?;
     Ok(ExtractedScripts {
-        host: dir.join("host.js"),
+        entry: app_out.join("bootstrap-fork.js"),
         node_path,
     })
 }
@@ -3065,6 +3161,10 @@ struct RawStatusBar {
     name: String,
     #[serde(default)]
     accessibility_information: Option<ExtAccessibilityInformation>,
+    #[serde(default)]
+    severity: i32,
+    #[serde(default)]
+    busy: bool,
 }
 
 #[derive(Deserialize)]
@@ -3232,6 +3332,8 @@ struct RawShowDocument {
     preserve_focus: bool,
     #[serde(default)]
     preview: bool,
+    #[serde(default)]
+    view_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3586,6 +3688,24 @@ struct RawWebviewViewEvent {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawFocusView {
+    #[serde(default)]
+    view_id: String,
+    #[serde(default)]
+    preserve_focus: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawFocusViewContainer {
+    #[serde(default)]
+    container_id: String,
+    #[serde(default)]
+    preserve_focus: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawLanguageConfiguration {
     #[serde(default)]
     language_id: String,
@@ -3777,6 +3897,8 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 background_color: raw.background_color,
                 name: raw.name,
                 accessibility_information: raw.accessibility_information,
+                severity: raw.severity.clamp(0, 2),
+                busy: raw.busy,
             }
         }
         "createTerminal" => {
@@ -3897,12 +4019,19 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
         "showDocument" => {
             let raw: RawShowDocument =
                 serde_json::from_value(value).map_err(|e| format!("bad showDocument event: {e}"))?;
+            let view_type = raw
+                .view_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && value.len() <= 256)
+                .map(str::to_string);
             ExtHostEvent::ShowDocument {
                 request_id: raw.request_id,
                 path: raw.path,
                 selection: raw.selection,
                 preserve_focus: raw.preserve_focus,
                 preview: raw.preview,
+                view_type,
             }
         }
         "saveDocument" => {
@@ -4183,6 +4312,22 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 .map_err(|e| format!("bad webviewViewShow event: {e}"))?;
             ExtHostEvent::WebviewViewShow {
                 view_id: raw.view_id,
+            }
+        }
+        "focusView" => {
+            let raw: RawFocusView = serde_json::from_value(value)
+                .map_err(|e| format!("bad focusView event: {e}"))?;
+            ExtHostEvent::FocusView {
+                view_id: raw.view_id,
+                preserve_focus: raw.preserve_focus,
+            }
+        }
+        "focusViewContainer" => {
+            let raw: RawFocusViewContainer = serde_json::from_value(value)
+                .map_err(|e| format!("bad focusViewContainer event: {e}"))?;
+            ExtHostEvent::FocusViewContainer {
+                container_id: raw.container_id,
+                preserve_focus: raw.preserve_focus,
             }
         }
         "contextKey" => {
@@ -4613,6 +4758,92 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn extract_scripts_stages_private_vscode_shaped_app_root() {
+        let cache = test_temp_base("app-root");
+        let extracted = extract_scripts(Some(&cache)).unwrap();
+        assert_eq!(
+            extracted.entry.file_name().and_then(|name| name.to_str()),
+            Some("bootstrap-fork.js")
+        );
+        let app_out = extracted.entry.parent().expect("bootstrap parent");
+        assert_eq!(app_out.file_name().and_then(|name| name.to_str()), Some("out"));
+        let app_root = app_out.parent().expect("app root");
+        assert_eq!(app_root.file_name().and_then(|name| name.to_str()), Some("app"));
+
+        assert_eq!(
+            std::fs::read_to_string(&extracted.entry).unwrap(),
+            APP_BOOTSTRAP_JS
+        );
+        assert_eq!(
+            std::fs::read_to_string(app_root.join("product.json")).unwrap(),
+            PRODUCT_JSON
+        );
+        assert_eq!(
+            std::fs::read_to_string(app_out.join("package.json")).unwrap(),
+            APP_OUT_PACKAGE_JSON
+        );
+        assert!(app_out.join("main.js").is_file());
+        let desktop_workbench = app_out.join("vs").join("workbench");
+        assert!(desktop_workbench.join("workbench.desktop.main.js").is_file());
+        assert!(desktop_workbench.join("workbench.desktop.main.css").is_file());
+        let workbench_html = app_out
+            .join("vs")
+            .join("code")
+            .join("electron-browser")
+            .join("workbench")
+            .join("workbench.html");
+        let html = std::fs::read_to_string(&workbench_html).unwrap();
+        assert!(html.contains("</head>") && html.contains("</body>"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dirs = [
+                app_root.to_path_buf(),
+                app_out.to_path_buf(),
+                app_out.join("vs"),
+                desktop_workbench.clone(),
+                app_out.join("vs").join("code"),
+                app_out
+                    .join("vs")
+                    .join("code")
+                    .join("electron-browser"),
+                workbench_html.parent().unwrap().to_path_buf(),
+            ];
+            for dir in dirs {
+                let mode = std::fs::symlink_metadata(&dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700, "{} should be private", dir.display());
+            }
+            let files = [
+                app_root.join("product.json"),
+                app_out.join("package.json"),
+                extracted.entry.clone(),
+                app_out.join("main.js"),
+                desktop_workbench.join("workbench.desktop.main.js"),
+                desktop_workbench.join("workbench.desktop.main.css"),
+                workbench_html.clone(),
+            ];
+            for file in files {
+                let mode = std::fs::symlink_metadata(&file)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{} should be private", file.display());
+            }
+        }
+
+        // Repeated extraction is idempotent and returns the same entry path.
+        let again = extract_scripts(Some(&cache)).unwrap();
+        assert_eq!(again.entry, extracted.entry);
+        std::fs::remove_dir_all(&cache).unwrap();
     }
 
     #[test]

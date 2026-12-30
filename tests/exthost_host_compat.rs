@@ -408,3 +408,219 @@ fn github_auth_provider_reads_cached_copilot_session() {
     );
     h.shutdown_and_wait(timeout);
 }
+
+fn write_workbench_patch_extension(extensions_dir: &Path) {
+    let dir = extensions_dir.join("workbench-patcher");
+    fs::create_dir_all(&dir).unwrap();
+    let manifest = json!({
+        "name": "workbench-patcher",
+        "publisher": "acme",
+        "version": "1.0.0",
+        "main": "index.js",
+        "activationEvents": ["*"],
+        "contributes": {
+            "commands": [
+                { "command": "fixture.patchWorkbench", "title": "Patch Workbench" }
+            ],
+            "configuration": {
+                "properties": {
+                    "fixture.imports": {
+                        "type": "array",
+                        "default": []
+                    },
+                    "fixture-default.imports": {
+                        "type": "array",
+                        "default": []
+                    },
+                    "fixture-default.statusbar": {
+                        "type": "boolean",
+                        "default": true
+                    }
+                }
+            }
+        }
+    });
+    fs::write(
+        dir.join("package.json"),
+        format!("{}\n", serde_json::to_string_pretty(&manifest).unwrap()),
+    )
+    .unwrap();
+    let source = r#"
+const vscode = require('vscode');
+const fs = require('fs');
+const path = require('path');
+
+const appRoot = vscode.env.appRoot;
+const mainFile = require.main && require.main.filename;
+const appDir = mainFile ? path.dirname(mainFile) : globalThis._VSCODE_FILE_ROOT;
+const viaMain = path.join(appDir, 'vs', 'code', 'electron-browser', 'workbench', 'workbench.html');
+const viaFileRoot = path.join(
+  String(globalThis._VSCODE_FILE_ROOT || ''),
+  'vs', 'code', 'electron-browser', 'workbench', 'workbench.html'
+);
+const viaAppRoot = path.join(
+  appRoot, 'out', 'vs', 'code', 'electron-browser', 'workbench', 'workbench.html'
+);
+
+exports.activate = function (context) {
+  const cfg = vscode.workspace.getConfiguration('fixture');
+  const defaults = vscode.workspace.getConfiguration('fixture-default');
+  let product = null;
+  try {
+    product = JSON.parse(fs.readFileSync(path.join(appRoot, 'product.json'), 'utf8'));
+  } catch (err) {
+    product = { error: String(err && err.message ? err.message : err) };
+  }
+  vscode.window.showInformationMessage('workbench-layout:' + JSON.stringify({
+    appRoot,
+    fileRoot: globalThis._VSCODE_FILE_ROOT,
+    mainFile,
+    viaMain,
+    viaMainExists: fs.existsSync(viaMain),
+    viaFileRoot,
+    viaFileRootExists: fs.existsSync(viaFileRoot),
+    viaAppRoot,
+    viaAppRootExists: fs.existsSync(viaAppRoot),
+    mainJsExists: fs.existsSync(path.join(appRoot, 'out', 'main.js')),
+    product,
+    directImports: cfg.imports,
+    directImportsIsArray: Array.isArray(cfg.imports),
+    defaultImports: defaults.imports,
+    defaultImportsIsArray: Array.isArray(defaults.imports),
+    defaultStatusbar: defaults.statusbar
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('fixture.patchWorkbench', async function () {
+    let html = await fs.promises.readFile(viaAppRoot, 'utf8');
+    html = html.replace('</head>', '<style>body { color: red; }</style></head>');
+    await fs.promises.writeFile(viaAppRoot, html, 'utf8');
+    const backupPath = path.join(path.dirname(viaAppRoot), 'workbench.test.bak');
+    await fs.promises.writeFile(backupPath, html, 'utf8');
+    return { path: viaAppRoot, backup: backupPath };
+  }));
+};
+"#;
+    fs::write(dir.join("index.js"), source).unwrap();
+}
+
+#[test]
+fn host_exposes_private_workbench_app_root_and_direct_config_properties() {
+    let root = temp_root("workbench-layout");
+    let extensions_dir = root.0.join("extensions");
+    let cache_dir = root.0.join("cache");
+    let workspace = root.0.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    write_workbench_patch_extension(&extensions_dir);
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        cache_dir: Some(cache_dir.clone()),
+        settings: json!({
+            "fixture.imports": ["file:///tmp/custom.css"],
+        }),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(15);
+    h.wait_ready(timeout);
+
+    let layout_event = h
+        .wait_for(timeout, |event| {
+            matches!(event, ExtHostEvent::Message { text, .. } if text.starts_with("workbench-layout:"))
+        })
+        .unwrap_or_else(|| panic!("missing workbench-layout message; events: {:?}", h.events));
+    let snapshot: Value = match layout_event {
+        ExtHostEvent::Message { text, .. } => {
+            serde_json::from_str(text.strip_prefix("workbench-layout:").unwrap())
+                .expect("workbench layout snapshot JSON")
+        }
+        other => unreachable!("unexpected event: {other:?}"),
+    };
+
+    let app_root = snapshot["appRoot"]
+        .as_str()
+        .expect("env.appRoot should be a string");
+    let app_root_path = Path::new(app_root);
+    assert!(
+        app_root_path.starts_with(&cache_dir),
+        "appRoot should live under the private host cache: {app_root}"
+    );
+    assert_eq!(
+        app_root_path.file_name().and_then(|name| name.to_str()),
+        Some("app")
+    );
+    let expected_main = app_root_path
+        .join("out")
+        .join("bootstrap-fork.js");
+    assert_eq!(
+        snapshot["mainFile"],
+        json!(expected_main.to_string_lossy().into_owned()),
+        "snapshot: {snapshot}"
+    );
+    assert_eq!(
+        snapshot["fileRoot"],
+        json!(app_root_path.join("out").to_string_lossy().into_owned())
+    );
+    assert_eq!(snapshot["viaMainExists"], json!(true));
+    assert_eq!(snapshot["viaFileRootExists"], json!(true));
+    assert_eq!(snapshot["viaAppRootExists"], json!(true));
+    assert_eq!(snapshot["viaMain"], snapshot["viaAppRoot"]);
+    assert_eq!(snapshot["viaFileRoot"], snapshot["viaAppRoot"]);
+    assert_eq!(snapshot["mainJsExists"], json!(true));
+    assert_eq!(snapshot["product"]["error"], Value::Null);
+    assert_eq!(snapshot["product"]["applicationName"], json!("bucode"));
+    assert_eq!(snapshot["product"]["version"], json!("1.151.0"));
+
+    assert_eq!(snapshot["directImportsIsArray"], json!(true));
+    assert_eq!(
+        snapshot["directImports"],
+        json!(["file:///tmp/custom.css"]),
+        "direct config property should expose configured imports"
+    );
+    assert_eq!(snapshot["defaultImportsIsArray"], json!(true));
+    assert_eq!(snapshot["defaultImports"], json!([]));
+    assert_eq!(snapshot["defaultStatusbar"], json!(true));
+
+    assert!(h.host.execute_command("fixture.patchWorkbench", 31));
+    let result_event = h
+        .wait_for(timeout, |event| {
+            matches!(
+                event,
+                ExtHostEvent::CommandResult {
+                    request_id: 31,
+                    ..
+                }
+            )
+        })
+        .unwrap_or_else(|| panic!("missing patchWorkbench result; events: {:?}", h.events));
+    match result_event {
+        ExtHostEvent::CommandResult {
+            ok,
+            error,
+            result,
+            ..
+        } => {
+            assert!(ok, "fixture.patchWorkbench failed: {error:?}");
+            let result = result.expect("patchWorkbench result");
+            let html_path = app_root_path
+                .join("out")
+                .join("vs")
+                .join("code")
+                .join("electron-browser")
+                .join("workbench")
+                .join("workbench.html");
+            assert_eq!(
+                result["path"],
+                json!(html_path.to_string_lossy().into_owned())
+            );
+            let html = fs::read_to_string(&html_path).unwrap();
+            assert!(html.contains("<style>body { color: red; }</style>"));
+            let backup_path = PathBuf::from(result["backup"].as_str().unwrap());
+            assert_eq!(backup_path, html_path.with_file_name("workbench.test.bak"));
+            assert_eq!(fs::read_to_string(&backup_path).unwrap(), html);
+        }
+        other => unreachable!("unexpected event: {other:?}"),
+    }
+
+    h.shutdown_and_wait(timeout);
+}

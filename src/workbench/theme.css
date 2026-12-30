@@ -2060,6 +2060,31 @@ html, body {
   color: var(--fg);
 }
 
+.menu-row-disabled,
+.menu-row-disabled:hover {
+  background: transparent;
+  color: var(--fg-dim);
+  opacity: 0.55;
+  cursor: default;
+}
+
+.menu-row-disabled .mkey,
+.menu-row-disabled:hover .mkey {
+  color: var(--fg-dim);
+}
+
+.action-disabled,
+.action-disabled:hover,
+.ext-view-action.action-disabled,
+.ext-view-action.action-disabled:hover,
+.tabs-action.action-disabled,
+.tabs-action.action-disabled:hover {
+  background: transparent;
+  color: var(--fg-dim);
+  opacity: 0.45;
+  cursor: default;
+}
+
 .menu-sep {
   height: 1px;
   flex: none;
@@ -4656,6 +4681,23 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ext-tree-actions {
+  margin-left: auto;
+  padding-left: 4px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.ext-tree-actions .ext-view-action {
+  width: auto;
+  min-width: 20px;
+  height: 18px;
+  max-width: 130px;
 }
 
 .ext-tree-icon img {

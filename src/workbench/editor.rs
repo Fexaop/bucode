@@ -1,6 +1,7 @@
 //! The editor area: tabs, breadcrumbs, the virtualized text view, cursor,
 //! selection, find widget, and keyboard/mouse handling for editing.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use blenderui::css::{Decl, Prop, Tok};
@@ -25,6 +26,16 @@ use super::{
     Overlay, SEMANTIC_MODIFIER_CLASSES, ScopeSymbolCache, SemanticTokenSpan, SidebarView,
     SplitOrientation, TEXT_PAD, Workbench,
 };
+
+/// Per-group element ids must stay unique across split editor panes; the
+/// primary group keeps the bare id so single-pane lookups stay allocation-free.
+fn group_scoped_id(base: &'static str, group: usize) -> Cow<'static, str> {
+    if group == 0 {
+        Cow::Borrowed(base)
+    } else {
+        Cow::Owned(format!("{base}-{group}"))
+    }
+}
 
 /// One visible display row (a logical line, or a wrapped segment of it).
 struct RowView {
@@ -377,6 +388,7 @@ fn inlay_shift_before(hints: &[InlayHintSpan], start_col: usize, col: usize) -> 
 fn emit_inlay_hint(
     spans: &mut Vec<AnyElement>,
     disp: &mut usize,
+    group: usize,
     row: usize,
     line: usize,
     idx: usize,
@@ -401,8 +413,13 @@ fn emit_inlay_hint(
     if actionable {
         class.push_str(" inlay-actionable");
     }
+    let id = if group == 0 {
+        format!("inlay-hint-{}-{}", row, idx)
+    } else {
+        format!("inlay-hint-{}-{}-g{}", row, idx, group)
+    };
     let mut hint_el = span()
-        .id(format!("inlay-hint-{}-{}", row, idx))
+        .id(id)
         .class(class)
         .child(hint.label.clone());
     if !hint.tooltip.is_empty() {
@@ -920,7 +937,9 @@ impl Workbench {
         match self.keymap.lookup(&seq, &ctx) {
             Lookup::Exact(cmd) => {
                 self.pending_chords.clear();
-                self.execute_command(&cmd, window, cx);
+                if self.extension_command_enabled(&cmd, &ctx) {
+                    self.execute_command(&cmd, window, cx);
+                }
                 true
             }
             Lookup::Prefix => {
@@ -938,7 +957,9 @@ impl Workbench {
                     let single = vec![seq[1].clone()];
                     match self.keymap.lookup(&single, &ctx) {
                         Lookup::Exact(cmd) => {
-                            self.execute_command(&cmd, window, cx);
+                            if self.extension_command_enabled(&cmd, &ctx) {
+                                self.execute_command(&cmd, window, cx);
+                            }
                             return true;
                         }
                         Lookup::Prefix => {
@@ -2601,7 +2622,7 @@ impl Workbench {
             pane = pane.child(self.render_group_tabs(group, tabs, idx, window, cx));
         }
         if self.breadcrumbs_visible_for(idx) {
-            pane = pane.child(self.render_breadcrumbs_for(idx, cx));
+            pane = pane.child(self.render_breadcrumbs_for(idx, group, cx));
         }
         if let Some(i) = idx {
             pane = pane.child(self.render_viewport_idx(i, group, focused, cx));
@@ -3287,10 +3308,15 @@ impl Workbench {
 
     fn render_breadcrumbs(&mut self, cx: &mut Context<Self>) -> Div {
         let idx = self.active;
-        self.render_breadcrumbs_for(idx, cx)
+        self.render_breadcrumbs_for(idx, 0, cx)
     }
 
-    fn render_breadcrumbs_for(&mut self, doc_idx: Option<usize>, _cx: &mut Context<Self>) -> Div {
+    fn render_breadcrumbs_for(
+        &mut self,
+        doc_idx: Option<usize>,
+        group: usize,
+        _cx: &mut Context<Self>,
+    ) -> Div {
         let mut crumbs = div().class("breadcrumbs");
         let Some(open) = doc_idx.and_then(|i| self.docs.get(i)) else {
             return crumbs;
@@ -3311,11 +3337,12 @@ impl Workbench {
         }
         let symbol = self.active_scope_symbol_for(doc_idx);
         if let Some(symbol) = symbol {
+            let symbol_id = group_scoped_id("breadcrumb-symbol", group);
             crumbs = crumbs
                 .child(span().class("crumb-sep").child("›"))
                 .child(
                     div()
-                        .id("breadcrumb-symbol")
+                        .id(symbol_id)
                         .class("crumb-symbol")
                         .child(span().class("crumb-symbol-badge").child("ƒ"))
                         .child(span().child(symbol)),
@@ -3807,10 +3834,16 @@ impl Workbench {
                 let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
                 let w = (d1 - d0) as f32 * char_w;
                 let seen = linked_seen.entry(li).or_insert(0);
-                let id = if *seen == 0 {
-                    format!("doc-linked-{li}")
+                let id = if group == 0 {
+                    if *seen == 0 {
+                        format!("doc-linked-{li}")
+                    } else {
+                        format!("doc-linked-{li}-{}", rv.row)
+                    }
+                } else if *seen == 0 {
+                    format!("doc-linked-{li}-g{group}")
                 } else {
-                    format!("doc-linked-{li}-{}", rv.row)
+                    format!("doc-linked-{li}-{}-g{group}", rv.row)
                 };
                 *seen += 1;
                 let class = if li == 0 {
@@ -3862,10 +3895,16 @@ impl Workbench {
                 let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
                 let w = (d1 - d0) as f32 * char_w;
                 let seen = highlight_seen.entry(hi).or_insert(0);
-                let id = if *seen == 0 {
-                    format!("doc-highlight-{hi}")
+                let id = if group == 0 {
+                    if *seen == 0 {
+                        format!("doc-highlight-{hi}")
+                    } else {
+                        format!("doc-highlight-{hi}-{}", rv.row)
+                    }
+                } else if *seen == 0 {
+                    format!("doc-highlight-{hi}-g{group}")
                 } else {
-                    format!("doc-highlight-{hi}-{}", rv.row)
+                    format!("doc-highlight-{hi}-{}-g{group}", rv.row)
                 };
                 *seen += 1;
                 let class = if hl.kind == 3 {
@@ -3917,10 +3956,16 @@ impl Workbench {
                 let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
                 let w = (d1 - d0) as f32 * char_w;
                 let seen = link_seen.entry(li).or_insert(0);
-                let id = if *seen == 0 {
-                    format!("doc-link-{li}")
+                let id = if group == 0 {
+                    if *seen == 0 {
+                        format!("doc-link-{li}")
+                    } else {
+                        format!("doc-link-{li}-{}", rv.row)
+                    }
+                } else if *seen == 0 {
+                    format!("doc-link-{li}-g{group}")
                 } else {
-                    format!("doc-link-{li}-{}", rv.row)
+                    format!("doc-link-{li}-{}-g{group}", rv.row)
                 };
                 *seen += 1;
                 rects.push(
@@ -4036,9 +4081,14 @@ impl Workbench {
                     + code_lens_shift(lenses, rv);
                 let x = gutter_w + TEXT_PAD + dcol as f32 * char_w - scroll_x;
                 let y = row_idx as f32 * LINE_H - scroll_y;
+                let id = if group == 0 {
+                    format!("bracket-match-{bi}")
+                } else {
+                    format!("bracket-match-{bi}-g{group}")
+                };
                 rects.push(
                     div()
-                        .id(format!("bracket-match-{bi}"))
+                        .id(id)
                         .class("bracket-match")
                         .left(px(x))
                         .top(px(y))
@@ -4108,9 +4158,14 @@ impl Workbench {
                 let command = lens.command.clone();
                 let arguments = lens.arguments.clone();
                 let title = format!("▶ {}", lens.title);
+                let id = if group == 0 {
+                    format!("code-lens-{}-{}", rv.line, lens_idx)
+                } else {
+                    format!("code-lens-{}-{}-g{}", rv.line, lens_idx, group)
+                };
                 lens_els.push(
                     div()
-                        .id(format!("code-lens-{}-{}", rv.line, lens_idx))
+                        .id(id)
                         .class("code-lens")
                         .left(px(lens_x))
                         .top(px(y))
@@ -4179,9 +4234,13 @@ impl Workbench {
                         disp = next;
                         expanded
                     };
-                    let id = run
-                        .sem
-                        .map(|sem_idx| format!("sem-token-{}-{}", rv.row, sem_idx));
+                    let id = run.sem.map(|sem_idx| {
+                        if group == 0 {
+                            format!("sem-token-{}-{}", rv.row, sem_idx)
+                        } else {
+                            format!("sem-token-{}-{}-g{}", rv.row, sem_idx, group)
+                        }
+                    });
                     spans.push(styled_span(run.style, expanded, id));
                 }
             } else {
@@ -4203,7 +4262,16 @@ impl Workbench {
                     let e = interval[1];
                     while hint_ptr < row_hints.len() && row_hints[hint_ptr].0 <= s {
                         let (_, idx, hint) = row_hints[hint_ptr];
-                        emit_inlay_hint(&mut spans, &mut disp, rv.row, rv.line, idx, hint, cx);
+                        emit_inlay_hint(
+                            &mut spans,
+                            &mut disp,
+                            group,
+                            rv.row,
+                            rv.line,
+                            idx,
+                            hint,
+                            cx,
+                        );
                         hint_ptr += 1;
                     }
                     if e <= s {
@@ -4221,17 +4289,32 @@ impl Workbench {
                         expand_tabs_with_width(&rv.text[s..e], disp);
                     disp = next;
                     let id = sem.map(|sem_idx| {
-                        if s == run_start {
-                            format!("sem-token-{}-{}", rv.row, sem_idx)
+                        if group == 0 {
+                            if s == run_start {
+                                format!("sem-token-{}-{}", rv.row, sem_idx)
+                            } else {
+                                format!("sem-token-{}-{}-{}", rv.row, sem_idx, s)
+                            }
+                        } else if s == run_start {
+                            format!("sem-token-{}-{}-g{}", rv.row, sem_idx, group)
                         } else {
-                            format!("sem-token-{}-{}-{}", rv.row, sem_idx, s)
+                            format!("sem-token-{}-{}-{}-g{}", rv.row, sem_idx, s, group)
                         }
                     });
                     spans.push(styled_span(style, expanded, id));
                 }
                 while hint_ptr < row_hints.len() && row_hints[hint_ptr].0 <= end_byte {
                     let (_, idx, hint) = row_hints[hint_ptr];
-                    emit_inlay_hint(&mut spans, &mut disp, rv.row, rv.line, idx, hint, cx);
+                    emit_inlay_hint(
+                        &mut spans,
+                        &mut disp,
+                        group,
+                        rv.row,
+                        rv.line,
+                        idx,
+                        hint,
+                        cx,
+                    );
                     hint_ptr += 1;
                 }
             }
@@ -4241,8 +4324,13 @@ impl Workbench {
             // element bookkeeping minimal for large files.
             let line_left = text_left + lens_shift_cells as f32 * char_w;
             let mut line_el = if wrap.is_some() {
+                let row_id = if group == 0 {
+                    format!("code-row-{}", rv.row)
+                } else {
+                    format!("code-row-{}-g{}", rv.row, group)
+                };
                 div()
-                    .id(format!("code-row-{}", rv.row))
+                    .id(row_id)
                     .class("code-line code")
                     .top(px(y))
                     .left(px(line_left))
@@ -4259,9 +4347,14 @@ impl Workbench {
             line_els.push(line_el);
 
             if rv.first_seg && rv.foldable {
+                let fold_id = if group == 0 {
+                    format!("fold-toggle-{}", rv.line)
+                } else {
+                    format!("fold-toggle-{}-g{}", rv.line, group)
+                };
                 numbers.push(
                     div()
-                        .id(format!("fold-toggle-{}", rv.line))
+                        .id(fold_id)
                         .class(format!(
                             "fold-chevron{}",
                             if rv.folded { " collapsed" } else { "" }
@@ -4352,9 +4445,14 @@ impl Workbench {
             let x = gutter_w + TEXT_PAD + dcol as f32 * char_w - scroll_x;
             let y = rv.row as f32 * LINE_H - scroll_y;
             let c = info.color;
+            let swatch_id = if group == 0 {
+                format!("color-swatch-{ci}")
+            } else {
+                format!("color-swatch-{ci}-g{group}")
+            };
             layers.push(
                 div()
-                    .id(format!("color-swatch-{ci}"))
+                    .id(swatch_id)
                     .class("color-swatch")
                     .left(px(x))
                     .top(px(y + (LINE_H - swatch_size) / 2.0))
@@ -4401,9 +4499,14 @@ impl Workbench {
             } else {
                 "inline-breakpoint-dot verified"
             };
+            let dot_id = if group == 0 {
+                format!("inline-breakpoint-{}-{}", bp.line, column)
+            } else {
+                format!("inline-breakpoint-{}-{}-g{}", bp.line, column, group)
+            };
             layers.push(
                 div()
-                    .id(format!("inline-breakpoint-{}-{}", bp.line, column))
+                    .id(dot_id)
                     .class(class)
                     .left(px(x - 4.0))
                     .top(px(y + 5.0)),
@@ -4602,8 +4705,9 @@ impl Workbench {
             );
         }
 
+        let viewport_id = group_scoped_id("editor-viewport", group);
         let mut viewport = div()
-            .id("editor-viewport")
+            .id(viewport_id)
             .class("editor-viewport")
             .on_mouse_down(
                 MouseButton::Left,
@@ -4719,7 +4823,7 @@ impl Workbench {
         viewport = viewport
             .child(
                 span()
-                    .id(if group == 0 { "charprobe" } else { "charprobe-1" })
+                    .id(group_scoped_id("charprobe", group))
                     .class("code probe")
                     .child("0000000000"),
             )
@@ -5067,7 +5171,7 @@ impl Workbench {
         let content_h = row_count as f32 * LINE_H;
         let slider_top = (scroll_y / content_h.max(1.0)).clamp(0.0, 1.0) * vp_h;
         let slider_h = (vp_h / content_h.max(1.0) * vp_h).clamp(18.0, vp_h);
-        let minimap_id = if group == 0 { "minimap" } else { "minimap-1" };
+        let minimap_id = group_scoped_id("minimap", group);
         let mut minimap = div()
             .id(minimap_id)
             .class("minimap")
@@ -5117,7 +5221,7 @@ impl Workbench {
             }).class("minimap-canvas"))
             .child(
                 div()
-                    .id("minimap-slider")
+                    .id(group_scoped_id("minimap-slider", group))
                     .class("minimap-slider")
                     .top(px(slider_top))
                     .h(px(slider_h)),
