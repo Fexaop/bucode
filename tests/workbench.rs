@@ -28215,3 +28215,1027 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+fn click_test_element(cx: &mut App, w: WindowId, id: &str) {
+    let b = cx
+        .element_bounds(w, id)
+        .unwrap_or_else(|| panic!("missing element {id}"));
+    cx.simulate_click(
+        w,
+        b.origin.x + b.size.width / 2.0,
+        b.origin.y + b.size.height / 2.0,
+    );
+    cx.draw(w);
+}
+
+fn send_panel_chat_prompt(
+    cx: &mut App,
+    w: WindowId,
+    h: &WindowHandle<Workbench>,
+    timeout: std::time::Duration,
+    prompt: &str,
+    expected_parts: usize,
+) -> usize {
+    type_str(cx, w, prompt);
+    cx.draw(w);
+    cx.simulate_key(w, "", "Return");
+    cx.draw(w);
+    let done = pump_until(cx, w, h, timeout, |wb| {
+        wb.chat_active_request.is_none()
+            && wb.chat_messages.last().is_some_and(|m| {
+                m.role == bucode::workbench::ChatRole::Assistant
+                    && !m.pending
+                    && m.parts.len() == expected_parts
+            })
+    });
+    assert!(
+        done,
+        "panel reply for {prompt:?} missing; messages={:?} status={:?} output={:?}",
+        wb(h, cx).chat_messages,
+        wb(h, cx).status_message,
+        wb(h, cx).lsp_output
+    );
+    wb(h, cx).chat_messages.len() - 1
+}
+
+fn write_panel_chat_edit_fixture(cfg: &Path) {
+    let ext_dir = cfg.join("extensions").join("chat-edit-panel-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "chat-edit-panel-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "contributes": {
+                "chatParticipants": [
+                    {
+                        "id": "acme.chat-edit.panel",
+                        "name": "edit-assistant",
+                        "fullName": "Typed Edit Assistant",
+                        "description": "Applies typed chat edits in tests",
+                        "isDefault": true,
+                        "isSticky": true,
+                        "locations": ["panel"],
+                        "modes": ["ask"]
+                    }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+function fileUri(root, rel) {
+  return vscode.Uri.file(root + '/' + rel);
+}
+exports.activate = function () {
+  vscode.chat.createChatParticipant(
+    'acme.chat-edit.panel',
+    async function (request, context, stream, token) {
+      const root = vscode.workspace.workspaceFolders[0].uri.fsPath;
+      if (request.prompt === 'apply') {
+        const edit = new vscode.WorkspaceEdit();
+        edit.replace(fileUri(root, 'sample.txt'), new vscode.Range(0, 0, 0, 2), 'pub');
+        edit.replace(fileUri(root, 'sample.txt'), new vscode.Range(0, 3, 0, 7), 'entry');
+        edit.replace(fileUri(root, 'notes.txt'), new vscode.Range(0, 0, 0, 3), 'new');
+        edit.createFile(fileUri(root, 'created.txt'), {
+          overwrite: true,
+          ignoreIfExists: false
+        });
+        stream.push(new vscode.ChatResponseWorkspaceEditPart(edit));
+        return { metadata: { mode: 'apply' } };
+      }
+      if (request.prompt === 'reject') {
+        stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'sample.txt'), [
+          new vscode.TextEdit(new vscode.Range(0, 0, 0, 2), 'pub')
+        ]));
+        return { metadata: { mode: 'reject' } };
+      }
+      if (request.prompt === 'stale') {
+        stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'sample.txt'), [
+          new vscode.TextEdit(new vscode.Range(0, 0, 0, 2), 'pub')
+        ]));
+        return { metadata: { mode: 'stale' } };
+      }
+      if (request.prompt === 'outside') {
+        stream.push(new vscode.ChatResponseTextEditPart(
+          vscode.Uri.file(root + '/../outside.txt'),
+          [new vscode.TextEdit(new vscode.Range(0, 0, 0, 3), 'bad')]
+        ));
+        return { metadata: { mode: 'outside' } };
+      }
+      if (request.prompt === 'invalid') {
+        stream.markdown('invalid-start');
+        stream.textEdit(vscode.Uri.file('/'), [
+          new vscode.TextEdit(new vscode.Range(0, 0, 0, 1), 'x')
+        ]);
+        const many = [];
+        for (let i = 0; i < 65; i++) {
+          many.push(new vscode.TextEdit(new vscode.Range(i, 0, i, 1), 'x'));
+        }
+        stream.textEdit(fileUri(root, 'sample.txt'), many);
+        stream.markdown('invalid-end');
+        return { metadata: { mode: 'invalid' } };
+      }
+      stream.markdown('unexpected');
+      return {};
+    }
+  );
+};
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn extension_chat_edit_panel_apply_reject_and_history() {
+    use bucode::workbench::{ChatEditStatus, ChatRole, FocusArea};
+
+    let dir = temp_dir("ext-chat-edit-panel-apply");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws = ws.canonicalize().unwrap();
+    let sample = ws.join("sample.txt");
+    let notes = ws.join("notes.txt");
+    let created = ws.join("created.txt");
+    std::fs::write(&sample, "fn main() {}\n").unwrap();
+    std::fs::write(&notes, "old note\n").unwrap();
+    let cfg = temp_config("ext-chat-edit-panel-apply");
+    write_panel_chat_edit_fixture(&cfg);
+    let timeout = std::time::Duration::from_secs(20);
+
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&sample), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb.extensions.iter().any(|ext| {
+                    ext.chat_participants
+                        .iter()
+                        .any(|p| p.id == "acme.chat-edit.panel")
+                })
+        });
+        assert!(
+            ready,
+            "extension host or typed edit participant not ready; status={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+
+        trigger_palette_command(cx, w, "Show Chat");
+        let chat_open = pump_until(cx, w, &h, timeout, |wb| {
+            wb.chat_sidebar_visible
+                && wb.focus == FocusArea::Chat
+                && wb.chat_selected_participant_id() == "acme.chat-edit.panel"
+        });
+        assert!(
+            chat_open,
+            "chat sidebar did not open with panel participant; status={:?}",
+            wb(&h, cx).status_message
+        );
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "fn main() {}\n");
+        let original_version = wb(&h, cx).docs[0].doc.version;
+
+        // Apply streams a workspaceEdit part with two files and one file op.
+        let apply_idx = send_panel_chat_prompt(cx, w, &h, timeout, "apply", 1);
+        assert_eq!(apply_idx, 1, "expected user+assistant messages");
+        {
+            let wb = wb(&h, cx);
+            let msg = &wb.chat_messages[apply_idx];
+            assert_eq!(msg.role, ChatRole::Assistant);
+            assert_eq!(msg.parts.len(), 1);
+            let part = &msg.parts[0];
+            assert_eq!(part.kind, "workspaceEdit");
+            assert_eq!(part.uri, None);
+            assert_eq!(part.edits.len(), 3);
+            assert_eq!(part.file_operations.len(), 1);
+            assert_eq!(part.edit_status, ChatEditStatus::Pending);
+            assert!(part.edit_error.is_none());
+            assert_eq!(part.base_versions.len(), 1);
+            assert_eq!(part.base_versions[0].1, original_version);
+        }
+        cx.draw(w);
+        for id in [
+            "chat-part-1-0",
+            "chat-part-1-0-edit-status",
+            "chat-part-1-0-edit-file-0",
+            "chat-part-1-0-edit-file-1",
+            "chat-part-1-0-edit-op-0",
+            "chat-part-1-0-edit-apply",
+            "chat-part-1-0-edit-reject",
+        ] {
+            assert!(
+                cx.element_bounds(w, id).is_some(),
+                "missing edit card element {id}"
+            );
+        }
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-file-2").is_none());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-op-1").is_none());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-error").is_none());
+
+        h.root().update(cx, |wb, _| {
+            wb.status_message = Some("global status stays".to_string());
+        });
+        click_test_element(cx, w, "chat-part-1-0-edit-apply");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.chat_messages[apply_idx].parts[0].edit_status,
+                ChatEditStatus::Applied
+            );
+            assert!(wb.chat_messages[apply_idx].parts[0].edit_error.is_none());
+            assert_eq!(wb.docs[0].doc.text(), "pub entry() {}\n");
+            assert_eq!(wb.status_message.as_deref(), Some("global status stays"));
+            assert_eq!(std::fs::read_to_string(&sample).unwrap(), "fn main() {}\n");
+            assert_eq!(std::fs::read_to_string(&notes).unwrap(), "new note\n");
+            assert_eq!(std::fs::read_to_string(&created).unwrap(), "");
+        }
+        // Both edits on the open document form a single undo step.
+        h.root().update(cx, |wb, _| {
+            assert!(wb.docs[0].doc.undo());
+            assert_eq!(wb.docs[0].doc.text(), "fn main() {}\n");
+            assert!(!wb.docs[0].doc.can_undo());
+            assert_eq!(wb.status_message.as_deref(), Some("global status stays"));
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "chat-part-1-0").is_some());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-status").is_some());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-file-0").is_some());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-file-1").is_some());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-op-0").is_some());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-apply").is_none());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-reject").is_none());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-error").is_none());
+
+        // Reject leaves the open buffer and disk untouched and hides actions.
+        let reject_idx = send_panel_chat_prompt(cx, w, &h, timeout, "reject", 1);
+        assert_eq!(reject_idx, 3);
+        {
+            let wb = wb(&h, cx);
+            let part = &wb.chat_messages[reject_idx].parts[0];
+            assert_eq!(part.kind, "textEdit");
+            assert_eq!(part.edits.len(), 1);
+            assert_eq!(part.edit_status, ChatEditStatus::Pending);
+            assert_eq!(part.base_versions.len(), 1);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "chat-part-3-0-edit-apply").is_some());
+        assert!(cx.element_bounds(w, "chat-part-3-0-edit-reject").is_some());
+        h.root().update(cx, |wb, _| {
+            wb.status_message = Some("global status stays".to_string());
+        });
+        click_test_element(cx, w, "chat-part-3-0-edit-reject");
+        {
+            let wb = wb(&h, cx);
+            let part = &wb.chat_messages[reject_idx].parts[0];
+            assert_eq!(part.edit_status, ChatEditStatus::Rejected);
+            assert!(part.edit_error.is_none());
+            assert_eq!(wb.docs[0].doc.text(), "fn main() {}\n");
+            assert_eq!(std::fs::read_to_string(&sample).unwrap(), "fn main() {}\n");
+            assert_eq!(wb.status_message.as_deref(), Some("global status stays"));
+            assert_eq!(wb.chat_messages.len(), 4);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "chat-part-3-0").is_some());
+        assert!(cx.element_bounds(w, "chat-part-3-0-edit-status").is_some());
+        assert!(cx.element_bounds(w, "chat-part-3-0-edit-apply").is_none());
+        assert!(cx.element_bounds(w, "chat-part-3-0-edit-reject").is_none());
+        assert!(cx.element_bounds(w, "chat-part-3-0-edit-error").is_none());
+
+        // Park and reopen the session: Applied/Rejected parts survive intact.
+        click_test_element(cx, w, "chat-new");
+        assert!(wb(&h, cx).chat_messages.is_empty());
+        assert_eq!(wb(&h, cx).chat_sessions.len(), 1);
+        assert_eq!(wb(&h, cx).status_message.as_deref(), Some("global status stays"));
+        let parked_id = wb(&h, cx).chat_sessions[0].id;
+        {
+            let session = &wb(&h, cx).chat_sessions[0];
+            assert_eq!(session.messages.len(), 4);
+            assert_eq!(
+                session.messages[apply_idx].parts[0].edit_status,
+                ChatEditStatus::Applied
+            );
+            assert_eq!(
+                session.messages[reject_idx].parts[0].edit_status,
+                ChatEditStatus::Rejected
+            );
+            assert_eq!(session.messages[apply_idx].parts[0].kind, "workspaceEdit");
+            assert_eq!(session.messages[reject_idx].parts[0].kind, "textEdit");
+        }
+        click_test_element(cx, w, "chat-history-toggle");
+        assert!(wb(&h, cx).chat_history_open);
+        click_test_element(cx, w, &format!("chat-history-row-{parked_id}"));
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.chat_active_session_id, parked_id);
+            assert!(!wb.chat_history_open);
+            assert_eq!(wb.chat_messages.len(), 4);
+            assert_eq!(
+                wb.chat_messages[apply_idx].parts[0].edit_status,
+                ChatEditStatus::Applied
+            );
+            assert_eq!(
+                wb.chat_messages[reject_idx].parts[0].edit_status,
+                ChatEditStatus::Rejected
+            );
+            assert_eq!(wb.status_message.as_deref(), Some("global status stays"));
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "chat-part-1-0").is_some());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-file-1").is_some());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-op-0").is_some());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-apply").is_none());
+        assert!(cx.element_bounds(w, "chat-part-3-0").is_some());
+        assert!(cx.element_bounds(w, "chat-part-3-0-edit-status").is_some());
+        assert!(cx.element_bounds(w, "chat-part-3-0-edit-apply").is_none());
+        assert!(cx.element_bounds(w, "chat-part-3-0-edit-reject").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_chat_edit_panel_stale_outside_and_dropped_part() {
+    use bucode::workbench::{ChatEditStatus, ChatRole, FocusArea};
+
+    let dir = temp_dir("ext-chat-edit-panel-errors");
+    let base = dir.canonicalize().unwrap();
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws = ws.canonicalize().unwrap();
+    let sample = ws.join("sample.txt");
+    let outside = base.join("outside.txt");
+    std::fs::write(&sample, "fn main() {}\n").unwrap();
+    std::fs::write(&outside, "safe\n").unwrap();
+    let cfg = temp_config("ext-chat-edit-panel-errors");
+    write_panel_chat_edit_fixture(&cfg);
+    let timeout = std::time::Duration::from_secs(20);
+
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&sample), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb.extensions.iter().any(|ext| {
+                    ext.chat_participants
+                        .iter()
+                        .any(|p| p.id == "acme.chat-edit.panel")
+                })
+        });
+        assert!(
+            ready,
+            "extension host or typed edit participant not ready; status={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        trigger_palette_command(cx, w, "Show Chat");
+        let chat_open = pump_until(cx, w, &h, timeout, |wb| {
+            wb.chat_sidebar_visible
+                && wb.focus == FocusArea::Chat
+                && wb.chat_selected_participant_id() == "acme.chat-edit.panel"
+        });
+        assert!(
+            chat_open,
+            "chat sidebar did not open with panel participant; status={:?}",
+            wb(&h, cx).status_message
+        );
+
+        // Stale apply: mutate the open document after receipt, then Apply.
+        let stale_idx = send_panel_chat_prompt(cx, w, &h, timeout, "stale", 1);
+        assert_eq!(stale_idx, 1);
+        {
+            let wb = wb(&h, cx);
+            let part = &wb.chat_messages[stale_idx].parts[0];
+            assert_eq!(part.kind, "textEdit");
+            assert_eq!(part.edit_status, ChatEditStatus::Pending);
+            assert_eq!(part.base_versions.len(), 1);
+            assert_eq!(part.base_versions[0].1, wb.docs[0].doc.version);
+        }
+        h.root().update(cx, |wb, _| {
+            wb.docs[0].doc.apply_edit(
+                Position::new(0, 0),
+                Position::new(0, 0),
+                "// touched\n",
+            );
+            wb.status_message = Some("global status stays".to_string());
+        });
+        let changed_text = wb(&h, cx).docs[0].doc.text();
+        let changed_version = wb(&h, cx).docs[0].doc.version;
+        assert_eq!(changed_text, "// touched\nfn main() {}\n");
+        click_test_element(cx, w, "chat-part-1-0-edit-apply");
+        {
+            let wb = wb(&h, cx);
+            let part = &wb.chat_messages[stale_idx].parts[0];
+            assert_eq!(part.edit_status, ChatEditStatus::Failed);
+            assert!(
+                part.edit_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("stale")),
+                "stale error missing: {:?}",
+                part.edit_error
+            );
+            assert_eq!(wb.docs[0].doc.text(), changed_text);
+            assert_eq!(wb.docs[0].doc.version, changed_version);
+            assert_eq!(std::fs::read_to_string(&sample).unwrap(), "fn main() {}\n");
+            assert_eq!(wb.status_message.as_deref(), Some("global status stays"));
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "chat-part-1-0").is_some());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-status").is_some());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-error").is_some());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-apply").is_none());
+        assert!(cx.element_bounds(w, "chat-part-1-0-edit-reject").is_none());
+
+        // Outside-workspace target: rejected locally on Apply, no writes.
+        let outside_idx = send_panel_chat_prompt(cx, w, &h, timeout, "outside", 1);
+        assert_eq!(outside_idx, 3);
+        {
+            let wb = wb(&h, cx);
+            let part = &wb.chat_messages[outside_idx].parts[0];
+            assert_eq!(part.kind, "textEdit");
+            assert_eq!(part.edits.len(), 1);
+            assert_eq!(
+                part.edits[0].path.file_name().and_then(|name| name.to_str()),
+                Some("outside.txt")
+            );
+            assert_eq!(part.edit_status, ChatEditStatus::Pending);
+        }
+        h.root().update(cx, |wb, _| {
+            wb.status_message = Some("global status stays".to_string());
+        });
+        click_test_element(cx, w, "chat-part-3-0-edit-apply");
+        {
+            let wb = wb(&h, cx);
+            let part = &wb.chat_messages[outside_idx].parts[0];
+            assert_eq!(part.edit_status, ChatEditStatus::Failed);
+            assert!(
+                part.edit_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("escapes workspace")),
+                "outside error missing: {:?}",
+                part.edit_error
+            );
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "safe\n");
+            assert_eq!(std::fs::read_to_string(&sample).unwrap(), "fn main() {}\n");
+            assert_eq!(wb.docs[0].doc.text(), changed_text);
+            assert_eq!(wb.status_message.as_deref(), Some("global status stays"));
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "chat-part-3-0").is_some());
+        assert!(cx.element_bounds(w, "chat-part-3-0-edit-error").is_some());
+        assert!(cx.element_bounds(w, "chat-part-3-0-edit-apply").is_none());
+        assert!(cx.element_bounds(w, "chat-part-3-0-edit-reject").is_none());
+
+        // Invalid file:/// textEdit (dropped at the workbench boundary) and an
+        // oversized edit list produce no card and leave the counter/status alone.
+        let counter_before = wb(&h, cx).chat_edit_counter;
+        assert_eq!(counter_before, 2);
+        assert_eq!(wb(&h, cx).chat_messages.len(), 4);
+        type_str(cx, w, "invalid");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        let status_after_send = wb(&h, cx).status_message.clone();
+        assert!(
+            status_after_send
+                .as_deref()
+                .is_some_and(|s| s.contains("Chat request sent")),
+            "unexpected post-send status: {status_after_send:?}"
+        );
+        cx.draw(w);
+        let invalid_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.chat_active_request.is_none()
+                && wb.chat_messages.last().is_some_and(|m| {
+                    m.role == ChatRole::Assistant
+                        && !m.pending
+                        && m.parts.len() == 1
+                        && m.parts[0].kind == "markdown"
+                        && m.parts[0].text == "invalid-startinvalid-end"
+                })
+        });
+        assert!(
+            invalid_done,
+            "invalid prompt reply missing; messages={:?} status={:?} output={:?}",
+            wb(&h, cx).chat_messages,
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.status_message, status_after_send);
+            assert_eq!(wb.chat_edit_counter, counter_before);
+            let assistant = wb.chat_messages.last().unwrap();
+            assert_eq!(assistant.parts.len(), 1);
+            assert_eq!(assistant.parts[0].kind, "markdown");
+            assert_eq!(assistant.parts[0].text, "invalid-startinvalid-end");
+            let edit_parts = wb
+                .chat_messages
+                .iter()
+                .flat_map(|m| m.parts.iter())
+                .filter(|p| p.kind == "textEdit" || p.kind == "workspaceEdit")
+                .count();
+            assert_eq!(edit_parts, 2, "only stale and outside cards may exist");
+            assert_eq!(wb.chat_messages.len(), 6);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "chat-part-5-0").is_some());
+        assert!(cx.element_bounds(w, "chat-part-5-0-edit-status").is_none());
+        assert!(cx.element_bounds(w, "chat-part-5-0-edit-apply").is_none());
+        assert!(cx.element_bounds(w, "chat-part-5-1").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+fn write_inline_chat_edit_fixture(cfg: &Path) {
+    let ext_dir = cfg.join("extensions").join("inline-chat-edit-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "inline-chat-edit-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "contributes": {
+                "commands": [
+                    { "command": "ext.inlineEdit.apply", "title": "Inline Edit Apply" },
+                    { "command": "ext.inlineEdit.reject", "title": "Inline Edit Reject" },
+                    { "command": "ext.inlineEdit.error", "title": "Inline Edit Error" },
+                    { "command": "ext.inlineEdit.hold", "title": "Inline Edit Hold" },
+                    { "command": "ext.inlineEdit.late", "title": "Inline Edit Late" }
+                ],
+                "chatParticipants": [
+                    {
+                        "id": "github.copilot.editingSessionEditor",
+                        "name": "editor",
+                        "fullName": "Inline Edit Editor",
+                        "description": "Inline typed edit participant for tests",
+                        "locations": ["editor"],
+                        "modes": ["edit"],
+                        "commands": [
+                            { "name": "generate", "title": "Generate" }
+                        ]
+                    }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+function fileUri(root, rel) {
+  return vscode.Uri.file(root + '/' + rel);
+}
+exports.activate = function () {
+  vscode.chat.createChatParticipant(
+    'github.copilot.editingSessionEditor',
+    async function (request, context, stream, token) {
+      const root = vscode.workspace.workspaceFolders[0].uri.fsPath;
+      if (request.prompt === 'apply') {
+        stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'sample.txt'), [
+          new vscode.TextEdit(new vscode.Range(0, 0, 0, 2), 'pub')
+        ]));
+        return {};
+      }
+      if (request.prompt === 'reject') {
+        stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'sample.txt'), [
+          new vscode.TextEdit(new vscode.Range(0, 0, 0, 2), 'zzz')
+        ]));
+        return {};
+      }
+      if (request.prompt === 'error') {
+        stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'sample.txt'), [
+          new vscode.TextEdit(new vscode.Range(0, 0, 0, 2), 'err')
+        ]));
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return { errorDetails: { message: 'inline edit boom' } };
+      }
+      if (request.prompt === 'hold') {
+        stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'sample.txt'), [
+          new vscode.TextEdit(new vscode.Range(0, 0, 0, 2), 'hold')
+        ]));
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 5000);
+          token.onCancellationRequested(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        return {};
+      }
+      if (request.prompt === 'late') {
+        stream.push(new vscode.ChatResponseTextEditPart(fileUri(root, 'sample.txt'), [
+          new vscode.TextEdit(new vscode.Range(0, 0, 0, 2), 'late')
+        ]));
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        stream.markdown('late inline markdown');
+        setTimeout(() => console.log('late-inline-post'), 200);
+        return { errorDetails: { message: 'late inline failure' } };
+      }
+      if (request.prompt === 'quick') {
+        stream.markdown('quick response');
+        return {};
+      }
+      stream.markdown('other');
+      return {};
+    }
+  );
+  function start(command, message) {
+    vscode.commands.registerCommand(command, function () {
+      return vscode.commands.executeCommand('vscode.editorChat.start', {
+        message,
+        autoSend: true,
+        position: { line: 0, character: 0 }
+      });
+    });
+  }
+  start('ext.inlineEdit.apply', 'apply');
+  start('ext.inlineEdit.reject', 'reject');
+  start('ext.inlineEdit.error', 'error');
+  start('ext.inlineEdit.hold', 'hold');
+  start('ext.inlineEdit.late', 'late');
+};
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn extension_chat_edit_inline_apply_reject_error_cancel_and_evicted_done() {
+    use bucode::workbench::{ChatEditStatus, FocusArea};
+
+    let dir = temp_dir("ext-inline-chat-edit");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws = ws.canonicalize().unwrap();
+    let sample = ws.join("sample.txt");
+    std::fs::write(&sample, "fn main() {}\n").unwrap();
+    let cfg = temp_config("ext-inline-chat-edit");
+    write_inline_chat_edit_fixture(&cfg);
+    let timeout = std::time::Duration::from_secs(20);
+    let sentinel = Some("global status stays".to_string());
+
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&sample), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb.extensions.iter().any(|ext| {
+                    ext.chat_participants
+                        .iter()
+                        .any(|p| p.id == "github.copilot.editingSessionEditor")
+                })
+                && wb
+                    .chat_inline_participants()
+                    .iter()
+                    .any(|p| p.id == "github.copilot.editingSessionEditor")
+                && [
+                    "ext.inlineEdit.apply",
+                    "ext.inlineEdit.reject",
+                    "ext.inlineEdit.error",
+                    "ext.inlineEdit.hold",
+                    "ext.inlineEdit.late",
+                ]
+                .iter()
+                .all(|cmd| wb.ext_commands.iter().any(|c| c.command == *cmd))
+        });
+        assert!(
+            ready,
+            "extension host, inline participant or commands not ready; status={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        let assert_panel_untouched = |wb: &Workbench| {
+            assert!(wb.chat_messages.is_empty(), "panel messages: {:?}", wb.chat_messages);
+            assert!(wb.chat_input.is_empty(), "panel input: {:?}", wb.chat_input);
+            assert!(
+                wb.chat_active_request.is_none(),
+                "panel active request: {:?}",
+                wb.chat_active_request
+            );
+            assert!(wb.chat_sessions.is_empty(), "panel sessions: {:?}", wb.chat_sessions);
+        };
+        let set_sentinel = |cx: &mut App| {
+            h.root().update(cx, |wb, _| {
+                wb.status_message = Some("global status stays".to_string());
+            });
+        };
+
+        // Inline Apply via the real card button mutates the open buffer only
+        // and keeps the applied part visible in the active inline completion.
+        trigger_palette_command(cx, w, "Inline Edit Apply");
+        let apply_ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && !wb.inline_chat.pending
+                && wb.inline_chat.request_id.is_none()
+                && wb.inline_chat.parts.len() == 1
+                && wb.inline_chat.parts[0].kind == "textEdit"
+                && wb.inline_chat.parts[0].edit_status == ChatEditStatus::Pending
+        });
+        assert!(
+            apply_ready,
+            "inline apply request did not complete; inline={:?} status={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).status_message
+        );
+        assert_eq!(
+            wb(&h, cx).inline_chat.participant.as_deref(),
+            Some("github.copilot.editingSessionEditor")
+        );
+        assert_eq!(wb(&h, cx).inline_chat.parts[0].base_versions.len(), 1);
+        set_sentinel(cx);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-chat-card").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-status").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-apply").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-reject").is_some());
+        click_test_element(cx, w, "inline-chat-part-0-edit-apply");
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.inline_chat.open);
+            assert_eq!(wb.inline_chat.parts.len(), 1);
+            assert_eq!(
+                wb.inline_chat.parts[0].edit_status,
+                ChatEditStatus::Applied
+            );
+            assert!(wb.inline_chat.parts[0].edit_error.is_none());
+            assert_eq!(wb.docs[0].doc.text(), "pub main() {}\n");
+            assert_eq!(std::fs::read_to_string(&sample).unwrap(), "fn main() {}\n");
+            assert_eq!(wb.status_message, sentinel);
+            assert_panel_untouched(wb);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-chat-part-0").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-status").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-apply").is_none());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-reject").is_none());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-error").is_none());
+        h.root().update(cx, |wb, _| {
+            assert!(wb.docs[0].doc.undo());
+            assert_eq!(wb.docs[0].doc.text(), "fn main() {}\n");
+            assert!(!wb.docs[0].doc.can_undo());
+            assert_eq!(wb.status_message, sentinel);
+        });
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(!wb(&h, cx).inline_chat.open);
+        assert_eq!(wb(&h, cx).focus, FocusArea::Editor);
+        assert!(cx.element_bounds(w, "inline-chat-card").is_none());
+
+        // Inline Reject leaves buffer and disk untouched and marks the part.
+        trigger_palette_command(cx, w, "Inline Edit Reject");
+        let reject_ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && !wb.inline_chat.pending
+                && wb.inline_chat.parts.len() == 1
+                && wb.inline_chat.parts[0].kind == "textEdit"
+                && wb.inline_chat.parts[0].edit_status == ChatEditStatus::Pending
+        });
+        assert!(
+            reject_ready,
+            "inline reject request did not complete; inline={:?} status={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).status_message
+        );
+        set_sentinel(cx);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-apply").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-reject").is_some());
+        click_test_element(cx, w, "inline-chat-part-0-edit-reject");
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.inline_chat.open);
+            assert_eq!(wb.inline_chat.parts.len(), 1);
+            assert_eq!(
+                wb.inline_chat.parts[0].edit_status,
+                ChatEditStatus::Rejected
+            );
+            assert!(wb.inline_chat.parts[0].edit_error.is_none());
+            assert_eq!(wb.docs[0].doc.text(), "fn main() {}\n");
+            assert_eq!(std::fs::read_to_string(&sample).unwrap(), "fn main() {}\n");
+            assert_eq!(wb.status_message, sentinel);
+            assert_panel_untouched(wb);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-chat-part-0").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-status").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-apply").is_none());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-reject").is_none());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-error").is_none());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(!wb(&h, cx).inline_chat.open);
+
+        // Inline error: pending edit fails locally with the participant error.
+        trigger_palette_command(cx, w, "Inline Edit Error");
+        let error_pending = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && wb.inline_chat.pending
+                && wb.inline_chat.parts.len() == 1
+                && wb.inline_chat.parts[0].kind == "textEdit"
+                && wb.inline_chat.parts[0].edit_status == ChatEditStatus::Pending
+        });
+        assert!(
+            error_pending,
+            "inline error request never streamed its edit part; inline={:?} output={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).lsp_output
+        );
+        set_sentinel(cx);
+        let error_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && !wb.inline_chat.pending
+                && wb.inline_chat.request_id.is_none()
+                && wb.inline_chat.error.as_deref() == Some("inline edit boom")
+        });
+        assert!(
+            error_done,
+            "inline error did not reach the card; inline={:?} status={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.inline_chat.parts.len(), 1);
+            let part = &wb.inline_chat.parts[0];
+            assert_eq!(part.edit_status, ChatEditStatus::Failed);
+            assert_eq!(part.edit_error.as_deref(), Some("inline edit boom"));
+            assert!(!wb.inline_chat.cancelled);
+            assert_eq!(wb.docs[0].doc.text(), "fn main() {}\n");
+            assert_eq!(std::fs::read_to_string(&sample).unwrap(), "fn main() {}\n");
+            assert_eq!(wb.status_message, sentinel);
+            assert_panel_untouched(wb);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-chat-card").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-error").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-status").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-error").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-apply").is_none());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-reject").is_none());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(!wb(&h, cx).inline_chat.open);
+
+        // Inline Stop cancels the pending request and transition the part.
+        trigger_palette_command(cx, w, "Inline Edit Hold");
+        let hold_pending = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && wb.inline_chat.pending
+                && wb.inline_chat.request_id.is_some()
+                && wb.inline_chat.parts.len() == 1
+                && wb.inline_chat.parts[0].kind == "textEdit"
+                && wb.inline_chat.parts[0].edit_status == ChatEditStatus::Pending
+        });
+        assert!(
+            hold_pending,
+            "inline hold request never streamed its edit part; inline={:?} output={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).lsp_output
+        );
+        set_sentinel(cx);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-chat-pending").is_some());
+        click_test_element(cx, w, "inline-chat-cancel");
+        let cancelled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && !wb.inline_chat.pending
+                && wb.inline_chat.cancelled
+                && wb.inline_chat.request_id.is_none()
+        });
+        assert!(
+            cancelled,
+            "inline stop did not cancel; inline={:?} status={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.inline_chat.parts.len(), 2);
+            assert_eq!(wb.inline_chat.parts[0].kind, "textEdit");
+            assert_eq!(
+                wb.inline_chat.parts[0].edit_status,
+                ChatEditStatus::Cancelled
+            );
+            assert!(wb.inline_chat.parts[0].edit_error.is_none());
+            assert_eq!(wb.inline_chat.parts[1].kind, "progress");
+            assert_eq!(wb.inline_chat.parts[1].text, "Cancelled");
+            assert_eq!(wb.docs[0].doc.text(), "fn main() {}\n");
+            assert_eq!(std::fs::read_to_string(&sample).unwrap(), "fn main() {}\n");
+            assert_eq!(wb.status_message, sentinel);
+            assert_panel_untouched(wb);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-chat-card").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-status").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-1").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-apply").is_none());
+        assert!(cx.element_bounds(w, "inline-chat-part-0-edit-reject").is_none());
+        assert!(cx.element_bounds(w, "inline-chat-pending").is_none());
+        assert!(cx.element_bounds(w, "inline-chat-error").is_none());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(!wb(&h, cx).inline_chat.open);
+
+        // Late inline events after request-id eviction are swallowed: they
+        // never overwrite the latest inline completion or leak into panel/status.
+        trigger_palette_command(cx, w, "Inline Edit Late");
+        let late_running = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && wb.inline_chat.pending
+                && wb.inline_chat.request_id.is_some()
+                && wb.inline_chat.parts.len() == 1
+                && wb.inline_chat.parts[0].kind == "textEdit"
+                && wb.inline_chat.parts[0].edit_status == ChatEditStatus::Pending
+        });
+        assert!(
+            late_running,
+            "late inline request never started; inline={:?} output={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).lsp_output
+        );
+        let late_id = wb(&h, cx).inline_chat.request_id.expect("late request id");
+        assert!(late_id > 0);
+        h.root().update(cx, |wb, _| {
+            wb.status_message = Some("global status stays".to_string());
+            wb.inline_chat.request_id = None;
+        });
+        h.root().update(cx, |wb, cx| {
+            for _ in 0..33 {
+                wb.inline_chat_start(
+                    Some("quick".to_string()),
+                    true,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    cx,
+                );
+            }
+        });
+        let late_swallowed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_chat.open
+                && !wb.inline_chat.pending
+                && wb.inline_chat.request_id.is_none()
+                && wb
+                    .inline_chat
+                    .parts
+                    .iter()
+                    .any(|p| p.kind == "markdown" && p.text == "quick response")
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("late-inline-post"))
+        });
+        assert!(
+            late_swallowed,
+            "late inline marker/quick reply missing; inline={:?} status={:?} output={:?}",
+            wb(&h, cx).inline_chat,
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.status_message, sentinel);
+            assert!(wb.inline_chat.open);
+            assert!(!wb.inline_chat.pending);
+            assert!(wb.inline_chat.request_id.is_none());
+            assert!(wb.inline_chat.error.is_none());
+            assert!(!wb.inline_chat.cancelled);
+            assert_eq!(
+                wb.inline_chat.participant.as_deref(),
+                Some("github.copilot.editingSessionEditor")
+            );
+            assert_eq!(wb.inline_chat.parts.len(), 1);
+            assert_eq!(wb.inline_chat.parts[0].kind, "markdown");
+            assert_eq!(wb.inline_chat.parts[0].text, "quick response");
+            assert!(wb
+                .inline_chat
+                .parts
+                .iter()
+                .all(|p| p.kind != "textEdit" && p.kind != "workspaceEdit"));
+            assert_eq!(wb.docs[0].doc.text(), "fn main() {}\n");
+            assert_eq!(std::fs::read_to_string(&sample).unwrap(), "fn main() {}\n");
+            assert_panel_untouched(wb);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-chat-card").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-part-0").is_some());
+        assert!(cx.element_bounds(w, "inline-chat-error").is_none());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(!wb(&h, cx).inline_chat.open);
+        assert_eq!(wb(&h, cx).focus, FocusArea::Editor);
+        assert_eq!(wb(&h, cx).status_message, sentinel);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
