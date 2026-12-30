@@ -769,6 +769,102 @@ fn missing_bun_returns_clear_error() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+#[test]
+fn host_spawn_disables_bun_runtime_auto_install() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_root("no-install");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let args_log = root.join("bun-args.txt");
+    let wrapper = root.join("bun-wrapper");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > \"$BUN_ARGS_LOG\"\n\
+             found=0\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$arg\" = \"--no-install\" ]; then found=1; fi\n\
+             done\n\
+             if [ \"$found\" != \"1\" ]; then\n\
+               echo 'runtime auto-install flag missing' >&2\n\
+               exit 97\n\
+             fi\n\
+             exec bun \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&wrapper, perms).unwrap();
+
+    write_extension(
+        &extensions_dir,
+        "missing-dep",
+        &json!({
+            "name": "missing-dep",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["*"]
+        }),
+        "extension.js",
+        "require('bucode-missing-package-for-no-install-test');\nexports.activate = function () { return {}; };\n",
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        bun: Some(wrapper.to_string_lossy().into_owned()),
+        env: [(
+            "BUN_ARGS_LOG".to_string(),
+            args_log.to_string_lossy().into_owned(),
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _commands) = h.wait_ready(timeout);
+    assert_eq!(extensions.len(), 1, "extensions: {extensions:?}");
+
+    let log = h
+        .wait_for(timeout, |e| match e {
+            ExtHostEvent::Log { message } => {
+                message.contains("acme.missing-dep") && message.contains("activation failed")
+            }
+            _ => false,
+        })
+        .expect("missing module should fail activation");
+    match log {
+        ExtHostEvent::Log { message } => {
+            assert!(
+                message.contains("Cannot find module") || message.contains("Cannot find package"),
+                "unexpected activation error: {message}"
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    let args = fs::read_to_string(&args_log).expect("wrapper should record bun argv");
+    let args: Vec<&str> = args.lines().collect();
+    assert!(
+        args.iter().any(|arg| *arg == "--no-install"),
+        "host must spawn bun with --no-install; argv: {args:?}"
+    );
+    assert!(
+        args.iter().any(|arg| arg.ends_with("host.js")),
+        "host.js must still be passed after --no-install; argv: {args:?}"
+    );
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+}
+
 #[test]
 fn configuration_documents_and_event_emitter_work() {
     let root = temp_root("config");

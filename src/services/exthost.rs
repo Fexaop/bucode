@@ -6,7 +6,7 @@
 //! `ExtensionHost::start` extracts the embedded host (`host.js`) and
 //! `vscode` shim (`vscode-shim.js`, its lazily loaded feature modules, plus a
 //! tiny `node_modules/vscode` package)
-//! into a content-addressed cache directory, spawns `bun <host.js>` and speaks
+//! into a content-addressed cache directory, spawns `bun --no-install <host.js>` and speaks
 //! newline-delimited JSON over its stdin/stdout:
 //!
 //! * parent -> host: [`ExtHostMessage`] (init handshake, command execution,
@@ -1903,7 +1903,11 @@ impl ExtensionHost {
             .unwrap_or_else(|| "bun".to_string());
 
         let mut cmd = Command::new(&bun);
-        cmd.arg(&scripts.host)
+        // Runtime auto-install would let extension module resolution trigger
+        // network package downloads into the Bun cache (and can leave a
+        // partially populated package that later fails). VS Code never
+        // installs extension dependencies at runtime; keep the host offline.
+        cmd.arg("--no-install").arg(&scripts.host)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
