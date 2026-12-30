@@ -19,7 +19,7 @@ use crate::services::exthost::{
     ExtDebugBreakpoint, ExtDebugSession, ExtEdit, ExtFileOperation, ExtHostEvent,
     ExtHostEventCallback, ExtHostMessage, ExtPosition, ExtRange, ExtSelection, ExtTextChange,
     ExtWorkspaceTextEdit, ExtensionHost, ExtensionHostOptions, ExtensionInfo, ExtTreeItem,
-    ViewContainerContribution, ViewContribution,
+    MenuContribution, ViewContainerContribution, ViewContribution,
 };
 use crate::services::lsp::Diagnostic;
 use crate::services::{marketplace, vsix};
@@ -6559,6 +6559,7 @@ impl Workbench {
     }
 
     fn render_ext_tree_nodes(
+        &self,
         view_id: &str,
         extension: Option<&str>,
         custom_icons: &icons::CustomIconMap,
@@ -6567,6 +6568,7 @@ impl Workbench {
         state: &super::ExtTreeViewState,
         ancestors: &mut Vec<String>,
         rows_left: &mut usize,
+        inline_cache: &mut TreeInlineMenuCache<'_>,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
         let mut rows = Vec::new();
@@ -6626,6 +6628,15 @@ impl Workbench {
             if let Some(desc) = &node.description {
                 row = row.child(span().class("ext-tree-desc").child(desc.clone()));
             }
+            let inline_actions =
+                self.render_tree_row_inline_actions(view_id, node, inline_cache, cx);
+            if !inline_actions.is_empty() {
+                let mut actions = div().class("ext-tree-actions");
+                for action in inline_actions {
+                    actions = actions.child(action);
+                }
+                row = row.child(actions);
+            }
             if let Some(tooltip) = &node.tooltip {
                 row = row.title(tooltip.clone());
             }
@@ -6669,7 +6680,7 @@ impl Workbench {
             if expanded {
                 if let Some(children) = state.children.get(&node.key) {
                     ancestors.push(node.key.clone());
-                    rows.extend(Self::render_ext_tree_nodes(
+                    rows.extend(self.render_ext_tree_nodes(
                         view_id,
                         extension,
                         custom_icons,
@@ -6678,6 +6689,7 @@ impl Workbench {
                         state,
                         ancestors,
                         rows_left,
+                        inline_cache,
                         cx,
                     ));
                     ancestors.pop();
@@ -6742,7 +6754,8 @@ impl Workbench {
             .and_then(|view| view.extension.clone());
         let mut ancestors = Vec::new();
         let mut rows_left = MAX_EXT_TREE_ROWS;
-        let rows = Self::render_ext_tree_nodes(
+        let mut inline_cache = self.tree_inline_menu_cache();
+        let rows = self.render_ext_tree_nodes(
             view_id,
             extension.as_deref(),
             &self.ext_custom_icons,
@@ -6751,6 +6764,7 @@ impl Workbench {
             state,
             &mut ancestors,
             &mut rows_left,
+            &mut inline_cache,
             cx,
         );
         for row in rows {
@@ -7884,6 +7898,20 @@ struct ContextMenuNode {
 
 const MAX_MENU_SUBMENU_DEPTH: usize = 6;
 
+/// Per-render inline-action cache for one extension tree view.
+///
+/// `view/item/context` contributions are pre-filtered once per tree render and
+/// evaluated per unique `(contextValue, resourceUri)` pair instead of once per
+/// visible row (up to `MAX_EXT_TREE_ROWS` rows would otherwise re-scan every
+/// extension menu and re-parse the same `when` clauses each frame).
+struct TreeInlineMenuCache<'a> {
+    candidates: Vec<(&'a ExtensionInfo, &'a MenuContribution)>,
+    rows: HashMap<
+        (Option<String>, Option<String>),
+        (crate::model::keymap::KeyContext, Vec<ContextMenuNode>),
+    >,
+}
+
 impl Workbench {
     fn sort_menu_nodes(nodes: &mut Vec<ContextMenuNode>) {
         nodes.sort_by(|a, b| {
@@ -7893,6 +7921,108 @@ impl Workbench {
                 .then(oa.cmp(&ob))
                 .then(a.order.cmp(&b.order))
         });
+    }
+
+    fn menu_contribution_node(
+        &self,
+        ext: &ExtensionInfo,
+        menu: &MenuContribution,
+        ctx: &crate::model::keymap::KeyContext,
+        depth: usize,
+        order_counter: &mut usize,
+        occurrences: &mut HashMap<String, usize>,
+    ) -> Option<ContextMenuNode> {
+        let when = menu.when.as_deref().map(str::trim).unwrap_or("");
+        if !when.is_empty() && !ctx.eval(when) {
+            return None;
+        }
+        let submenu_id = menu.submenu.as_deref().map(str::trim).unwrap_or("");
+        if !submenu_id.is_empty() {
+            let occurrence = occurrences
+                .entry(format!("submenu:{submenu_id}"))
+                .or_insert(0);
+            *occurrence += 1;
+            let id_key = if *occurrence == 1 {
+                submenu_id.to_string()
+            } else {
+                format!("{submenu_id}-{occurrence}")
+            };
+            let submenu = ext.submenus.iter().find(|s| s.id == submenu_id);
+            let label = submenu
+                .map(|s| s.label.clone())
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| submenu_id.to_string());
+            let icon = submenu.and_then(|s| s.icon.clone());
+            let children = if depth < MAX_MENU_SUBMENU_DEPTH {
+                self.build_menu_nodes(submenu_id, ctx, depth + 1, order_counter)
+            } else {
+                Vec::new()
+            };
+            let order = *order_counter;
+            *order_counter += 1;
+            return Some(ContextMenuNode {
+                command: String::new(),
+                submenu: Some(submenu_id.to_string()),
+                id_key,
+                label,
+                key: String::new(),
+                icon,
+                extension: Some(ext.id.clone()),
+                group: menu.group.clone().unwrap_or_default(),
+                order,
+                is_extension: true,
+                enabled: true,
+                children,
+            });
+        }
+        if menu.command.is_empty() {
+            return None;
+        }
+        let occurrence = occurrences
+            .entry(format!("command:{}", menu.command))
+            .or_insert(0);
+        *occurrence += 1;
+        let id_key = if *occurrence == 1 {
+            menu.command.clone()
+        } else {
+            format!("{}-{}", menu.command, occurrence)
+        };
+        let meta = self.ext_command_metadata(&menu.command);
+        let enabled = meta.is_none_or(|cmd| Self::command_contribution_enabled(cmd, ctx));
+        // Menus (toolbar overflow, context menus) prefer shortTitle; the
+        // command palette keeps the full title.
+        let label = meta
+            .and_then(|cmd| cmd.short_title.as_deref())
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_string)
+            .or_else(|| meta.map(|cmd| cmd.title.clone()).filter(|title| !title.is_empty()))
+            .unwrap_or_else(|| menu.command.clone());
+        let icon = menu
+            .icon
+            .clone()
+            .or_else(|| meta.and_then(|cmd| cmd.icon.clone()));
+        let key = self
+            .keymap
+            .display_for(&menu.command)
+            .unwrap_or("")
+            .to_string();
+        let order = *order_counter;
+        *order_counter += 1;
+        Some(ContextMenuNode {
+            command: menu.command.clone(),
+            submenu: None,
+            id_key,
+            label,
+            key,
+            icon,
+            extension: Some(ext.id.clone()),
+            group: menu.group.clone().unwrap_or_default(),
+            order,
+            is_extension: true,
+            enabled,
+            children: Vec::new(),
+        })
     }
 
     fn build_menu_nodes(
@@ -7916,102 +8046,140 @@ impl Workbench {
                 if menu.location != location {
                     continue;
                 }
-                let when = menu.when.as_deref().map(str::trim).unwrap_or("");
-                if !when.is_empty() && !ctx.eval(when) {
-                    continue;
+                if let Some(node) = self.menu_contribution_node(
+                    ext,
+                    menu,
+                    ctx,
+                    depth,
+                    order_counter,
+                    &mut occurrences,
+                ) {
+                    nodes.push(node);
                 }
-                let submenu_id = menu.submenu.as_deref().map(str::trim).unwrap_or("");
-                if !submenu_id.is_empty() {
-                    let occurrence = occurrences
-                        .entry(format!("submenu:{submenu_id}"))
-                        .or_insert(0);
-                    *occurrence += 1;
-                    let id_key = if *occurrence == 1 {
-                        submenu_id.to_string()
-                    } else {
-                        format!("{submenu_id}-{occurrence}")
-                    };
-                    let submenu = ext.submenus.iter().find(|s| s.id == submenu_id);
-                    let label = submenu
-                        .map(|s| s.label.clone())
-                        .filter(|l| !l.is_empty())
-                        .unwrap_or_else(|| submenu_id.to_string());
-                    let icon = submenu.and_then(|s| s.icon.clone());
-                    let children = if depth < MAX_MENU_SUBMENU_DEPTH {
-                        self.build_menu_nodes(submenu_id, ctx, depth + 1, order_counter)
-                    } else {
-                        Vec::new()
-                    };
-                    let order = *order_counter;
-                    *order_counter += 1;
-                    nodes.push(ContextMenuNode {
-                        command: String::new(),
-                        submenu: Some(submenu_id.to_string()),
-                        id_key,
-                        label,
-                        key: String::new(),
-                        icon,
-                        extension: Some(ext.id.clone()),
-                        group: menu.group.clone().unwrap_or_default(),
-                        order,
-                        is_extension: true,
-                        enabled: true,
-                        children,
-                    });
-                    continue;
-                }
-                if menu.command.is_empty() {
-                    continue;
-                }
-                let occurrence = occurrences
-                    .entry(format!("command:{}", menu.command))
-                    .or_insert(0);
-                *occurrence += 1;
-                let id_key = if *occurrence == 1 {
-                    menu.command.clone()
-                } else {
-                    format!("{}-{}", menu.command, occurrence)
-                };
-                let meta = self.ext_command_metadata(&menu.command);
-                let enabled = meta.is_none_or(|cmd| Self::command_contribution_enabled(cmd, ctx));
-                // Menus (toolbar overflow, context menus) prefer shortTitle;
-                // the command palette keeps the full title.
-                let label = meta
-                    .and_then(|cmd| cmd.short_title.as_deref())
-                    .map(str::trim)
-                    .filter(|title| !title.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| meta.map(|cmd| cmd.title.clone()).filter(|title| !title.is_empty()))
-                    .unwrap_or_else(|| menu.command.clone());
-                let icon = menu
-                    .icon
-                    .clone()
-                    .or_else(|| meta.and_then(|cmd| cmd.icon.clone()));
-                let key = self
-                    .keymap
-                    .display_for(&menu.command)
-                    .unwrap_or("")
-                    .to_string();
-                let order = *order_counter;
-                *order_counter += 1;
-                nodes.push(ContextMenuNode {
-                    command: menu.command.clone(),
-                    submenu: None,
-                    id_key,
-                    label,
-                    key,
-                    icon,
-                    extension: Some(ext.id.clone()),
-                    group: menu.group.clone().unwrap_or_default(),
-                    order,
-                    is_extension: true,
-                    enabled,
-                    children: Vec::new(),
-                });
             }
         }
         Self::sort_menu_nodes(&mut nodes);
         nodes
+    }
+
+    fn tree_inline_menu_cache(&self) -> TreeInlineMenuCache<'_> {
+        let mut candidates = Vec::new();
+        for ext in self
+            .extensions
+            .iter()
+            .filter(|ext| extension_is_available(ext))
+        {
+            for menu in &ext.menus {
+                if menu.location != "view/item/context" {
+                    continue;
+                }
+                let base = menu
+                    .group
+                    .as_deref()
+                    .map(context_group_parts)
+                    .map(|(base, _)| base)
+                    .unwrap_or("");
+                if base != "navigation" && base != "inline" {
+                    continue;
+                }
+                candidates.push((ext, menu));
+            }
+        }
+        TreeInlineMenuCache {
+            candidates,
+            rows: HashMap::new(),
+        }
+    }
+
+    fn key_context_for_tree_item(
+        &self,
+        view_id: &str,
+        context_value: Option<&str>,
+        resource_uri: Option<&str>,
+    ) -> crate::model::keymap::KeyContext {
+        let mut ctx = match resource_uri {
+            Some(uri) if uri.starts_with("file://") => {
+                let path = Path::new(&uri["file://".len()..]);
+                self.key_context_for_path(path, false)
+            }
+            Some(path) if !path.contains("://") => {
+                self.key_context_for_path(Path::new(path), false)
+            }
+            _ => self.key_context(),
+        };
+        ctx.explorer_focus = true;
+        ctx.sidebar_focus = true;
+        ctx.editor_focus = false;
+        ctx.editor_text_focus = false;
+        ctx.extra
+            .insert("view".to_string(), serde_json::json!(view_id));
+        if let Some(value) = context_value {
+            ctx.extra
+                .insert("viewItem".to_string(), serde_json::json!(value));
+        }
+        ctx
+    }
+
+    fn tree_item_menu_args(view_id: &str, handle: &str) -> Vec<Value> {
+        vec![serde_json::json!({
+            "$bucodeTreeItem": true,
+            "viewId": view_id,
+            "handle": handle,
+        })]
+    }
+
+    fn render_tree_row_inline_actions(
+        &self,
+        view_id: &str,
+        node: &super::ExtTreeItemNode,
+        cache: &mut TreeInlineMenuCache<'_>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if cache.candidates.is_empty() {
+            return Vec::new();
+        }
+        let key = (node.context_value.clone(), node.resource_uri.clone());
+        if !cache.rows.contains_key(&key) {
+            let ctx = self.key_context_for_tree_item(
+                view_id,
+                node.context_value.as_deref(),
+                node.resource_uri.as_deref(),
+            );
+            let mut order_counter = 1000usize;
+            let mut occurrences = HashMap::new();
+            let mut nodes = Vec::new();
+            for (ext, menu) in &cache.candidates {
+                if let Some(menu_node) = self.menu_contribution_node(
+                    ext,
+                    menu,
+                    &ctx,
+                    0,
+                    &mut order_counter,
+                    &mut occurrences,
+                ) {
+                    nodes.push(menu_node);
+                }
+            }
+            Self::sort_menu_nodes(&mut nodes);
+            cache.rows.insert(key.clone(), (ctx, nodes));
+        }
+        let (ctx, nodes) = cache.rows.get(&key).expect("row menu cached above");
+        let args = Self::tree_item_menu_args(view_id, &node.handle);
+        let mut actions = Vec::with_capacity(nodes.len());
+        for menu_node in nodes {
+            if menu_node.id_key.is_empty() {
+                continue;
+            }
+            let id = format!(
+                "ext-tree-action-{view_id}-{}-{}",
+                node.handle, menu_node.id_key
+            );
+            actions.push(
+                self.render_ext_inline_button(menu_node, id, "ext-view-action", ctx, &args, cx)
+                    .into_any_element(),
+            );
+        }
+        actions
     }
 
     fn menu_submenus_mut(&mut self, owner: &MenuOwner) -> Option<&mut Vec<String>> {
@@ -8048,11 +8216,7 @@ impl Workbench {
                 }
                 super::ContextMenuTarget::ExtTreeItem {
                     view_id, handle, ..
-                } => vec![serde_json::json!({
-                    "$bucodeTreeItem": true,
-                    "viewId": view_id,
-                    "handle": handle,
-                })],
+                } => Self::tree_item_menu_args(view_id, handle),
                 super::ContextMenuTarget::ExtMenu { args, .. } => args.clone(),
             },
             MenuOwner::EditorTab { group } => self.editor_title_args_for_group(*group),
@@ -8370,8 +8534,21 @@ impl Workbench {
                     );
                 }),
             );
+        } else {
+            // Disabled inline actions still consume clicks so they do not
+            // activate the surrounding row/header control.
+            btn = btn.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            );
         }
-        btn
+        // The action runs on mouse-down; consume the separate click event too
+        // so it never bubbles into the surrounding tree row/header handler.
+        btn.on_click(cx.listener(|_, _, _, cx| {
+            cx.stop_propagation();
+        }))
     }
 
     /// Render matching inline (`navigation`/`inline`) actions for a
@@ -8626,29 +8803,11 @@ impl Workbench {
                 context_value,
                 resource_uri,
                 ..
-            } => {
-                let mut ctx = match resource_uri.as_deref() {
-                    Some(uri) if uri.starts_with("file://") => {
-                        let path = Path::new(&uri["file://".len()..]);
-                        self.key_context_for_path(path, false)
-                    }
-                    Some(path) if !path.contains("://") => {
-                        self.key_context_for_path(Path::new(path), false)
-                    }
-                    _ => self.key_context(),
-                };
-                ctx.explorer_focus = true;
-                ctx.sidebar_focus = true;
-                ctx.editor_focus = false;
-                ctx.editor_text_focus = false;
-                ctx.extra
-                    .insert("view".to_string(), serde_json::json!(view_id));
-                if let Some(value) = context_value {
-                    ctx.extra
-                        .insert("viewItem".to_string(), serde_json::json!(value));
-                }
-                ctx
-            }
+            } => self.key_context_for_tree_item(
+                view_id,
+                context_value.as_deref(),
+                resource_uri.as_deref(),
+            ),
             ContextMenuTarget::ExtMenu { ctx, .. } => ctx.clone(),
         };
         let (location, builtin_defs): (&str, &[(&str, &str)]) = match &state.target {

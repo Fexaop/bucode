@@ -13098,9 +13098,23 @@ fn extension_tree_views_and_webview_panel_message_passing() {
             "contributes": {
                 "commands": [
                     { "command": "demo.treePing", "title": "Tree Ping" },
+                    { "command": "demo.rowInline", "title": "Run Tree Row", "icon": "$(play)" },
+                    { "command": "demo.rowChildInline", "title": "Child Action" },
+                    { "command": "demo.rowDisabled", "title": "Disabled Row Action", "enablement": "false" },
+                    { "command": "demo.rowWrongView", "title": "Wrong View Action" },
+                    { "command": "demo.rowContext", "title": "Tree Context Action" },
                     { "command": "demo.openWebview", "title": "Open Demo Webview" },
                     { "command": "demo.disposeWebview", "title": "Dispose Demo Webview" }
                 ],
+                "menus": {
+                    "view/item/context": [
+                        { "command": "demo.rowInline", "when": "view == demo.explorer && viewItem == folder:root", "group": "inline@1" },
+                        { "command": "demo.rowDisabled", "when": "view == demo.explorer && viewItem == folder:root", "group": "inline@2" },
+                        { "command": "demo.rowChildInline", "when": "view == demo.explorer && viewItem == child", "group": "navigation@1" },
+                        { "command": "demo.rowWrongView", "when": "view == demo.main && viewItem == child", "group": "inline@1" },
+                        { "command": "demo.rowContext", "when": "view == demo.explorer && viewItem == leaf", "group": "1_modification@1" }
+                    ]
+                },
                 "viewsContainers": {
                     "activitybar": [
                         { "id": "demo", "title": "Demo", "icon": "icon.svg" }
@@ -13136,12 +13150,16 @@ exports.activate = function (context) {
   rootItem.description = 'folder';
   rootItem.tooltip = 'Root tooltip';
   rootItem.iconPath = icon;
+  rootItem.contextValue = 'folder:root';
   const leaf = new vscode.TreeItem('Leaf Command', vscode.TreeItemCollapsibleState.None);
   leaf.description = 'run';
+  leaf.contextValue = 'leaf';
   leaf.command = { command: 'demo.treePing', title: 'Tree Ping', arguments: ['leaf-arg'] };
   const childA = new vscode.TreeItem('Child A', vscode.TreeItemCollapsibleState.None);
   childA.description = 'from root';
+  childA.contextValue = 'child';
   const childB = new vscode.TreeItem('Child B', vscode.TreeItemCollapsibleState.None);
+  childB.contextValue = 'child';
   context.subscriptions.push(vscode.window.registerTreeDataProvider('demo.explorer', {
     onDidChangeTreeData: new vscode.EventEmitter().event,
     getTreeItem: (element) => element,
@@ -13159,6 +13177,22 @@ exports.activate = function (context) {
   }));
   context.subscriptions.push(vscode.commands.registerCommand('demo.treePing', (arg) => {
     vscode.window.showInformationMessage('tree-ping:' + arg);
+  }));
+  const treeArgLabel = (arg) => arg && arg.label ? arg.label : String(arg);
+  context.subscriptions.push(vscode.commands.registerCommand('demo.rowInline', (arg) => {
+    vscode.window.showInformationMessage('row-inline:' + treeArgLabel(arg));
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.rowChildInline', (arg) => {
+    vscode.window.showInformationMessage('row-child:' + treeArgLabel(arg));
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.rowDisabled', () => {
+    vscode.window.showInformationMessage('row-disabled-ran');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.rowWrongView', () => {
+    vscode.window.showInformationMessage('row-wrong-view-ran');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.rowContext', (arg) => {
+    vscode.window.showInformationMessage('row-context:' + treeArgLabel(arg));
   }));
   let currentPanel;
   context.subscriptions.push(vscode.commands.registerCommand('demo.openWebview', () => {
@@ -13243,6 +13277,77 @@ exports.activate = function (context) {
         let root_id = format!("ext-tree-item-demo.explorer-{root_handle}");
         let leaf_id = format!("ext-tree-item-demo.explorer-{leaf_handle}");
         let root_row = cx.element_bounds(w, &root_id).expect("root tree row");
+
+        // `view/item/context` inline/navigation actions render on matching tree
+        // rows only and receive the revived TreeItem argument.
+        let root_inline_id =
+            format!("ext-tree-action-demo.explorer-{root_handle}-demo.rowInline");
+        let root_disabled_id =
+            format!("ext-tree-action-demo.explorer-{root_handle}-demo.rowDisabled");
+        let root_inline = cx
+            .element_bounds(w, &root_inline_id)
+            .expect("root inline action");
+        let root_disabled = cx
+            .element_bounds(w, &root_disabled_id)
+            .expect("root disabled inline action");
+        assert!(
+            cx.element_bounds(
+                w,
+                &format!("ext-tree-action-demo.explorer-{root_handle}-demo.rowChildInline")
+            )
+            .is_none(),
+            "contextValue-gated action leaked onto non-matching tree row"
+        );
+        assert!(
+            cx.element_bounds(
+                w,
+                &format!("ext-tree-action-demo.explorer-{leaf_handle}-demo.rowWrongView")
+            )
+            .is_none(),
+            "view-gated action leaked into the wrong tree view"
+        );
+        // Disabled actions consume the click but neither run nor toggle the row.
+        cx.simulate_click(
+            w,
+            root_disabled.origin.x + 5.0,
+            root_disabled.origin.y + 5.0,
+        );
+        cx.draw(w);
+        assert!(
+            !wb(&h, cx).ext_tree["demo.explorer"]
+                .expanded
+                .contains("root-folder"),
+            "disabled inline action toggled its tree row"
+        );
+        assert!(
+            !wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("row-disabled-ran")),
+            "disabled inline action should not execute"
+        );
+        // Enabled inline action runs with the TreeItem and does not expand the
+        // surrounding collapsible row.
+        cx.simulate_click(w, root_inline.origin.x + 5.0, root_inline.origin.y + 5.0);
+        let row_inline_ran = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("row-inline:Root Folder"))
+        });
+        cx.draw(w);
+        assert!(
+            row_inline_ran,
+            "tree row inline action did not run with revived argument; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            !wb(&h, cx).ext_tree["demo.explorer"]
+                .expanded
+                .contains("root-folder"),
+            "inline action click toggled its collapsible tree row"
+        );
+
         cx.simulate_click(w, root_row.origin.x + 60.0, root_row.origin.y + 10.0);
         let expanded = pump_ext(cx, w, |cx| {
             let wb = wb(&h, cx);
@@ -13253,7 +13358,7 @@ exports.activate = function (context) {
         });
         cx.draw(w);
         assert!(expanded, "clicking a collapsible node should load children");
-        {
+        let (child_a_handle, child_b_handle) = {
             let wb = wb(&h, cx);
             let state = wb.ext_tree.get("demo.explorer").unwrap();
             assert!(state.expanded.contains("root-folder"));
@@ -13261,7 +13366,41 @@ exports.activate = function (context) {
             assert_eq!(children[0].label, "Child A");
             assert_eq!(children[0].description.as_deref(), Some("from root"));
             assert_eq!(children[1].label, "Child B");
-        }
+            (
+                children[0].handle.clone(),
+                children[1].handle.clone(),
+            )
+        };
+        // Navigation-group actions render for every visible child sharing a
+        // contextValue, including rows revealed after expansion.
+        let child_a_action_id =
+            format!("ext-tree-action-demo.explorer-{child_a_handle}-demo.rowChildInline");
+        let child_b_action_id =
+            format!("ext-tree-action-demo.explorer-{child_b_handle}-demo.rowChildInline");
+        let child_a_action = cx
+            .element_bounds(w, &child_a_action_id)
+            .expect("child A navigation action");
+        assert!(
+            cx.element_bounds(w, &child_b_action_id).is_some(),
+            "child B navigation action missing"
+        );
+        cx.simulate_click(
+            w,
+            child_a_action.origin.x + 5.0,
+            child_a_action.origin.y + 5.0,
+        );
+        let child_inline_ran = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("row-child:Child A"))
+        });
+        assert!(
+            child_inline_ran,
+            "child row navigation action did not run; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        cx.draw(w);
 
         // Clicking a leaf executes its command with serialized arguments.
         let leaf_row = cx.element_bounds(w, &leaf_id).expect("leaf tree row");
@@ -13273,6 +13412,36 @@ exports.activate = function (context) {
                 .is_some_and(|msg| msg.contains("tree-ping:leaf-arg"))
         });
         assert!(commanded, "leaf command did not run with args");
+
+        // Right-clicking a tree row still opens its view/item/context menu and
+        // invokes entries with the revived TreeItem argument.
+        cx.simulate_button(
+            w,
+            leaf_row.origin.x + 60.0,
+            leaf_row.origin.y + 10.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        let row_context_item = cx
+            .element_bounds(w, "context-menu-ext-demo.rowContext")
+            .expect("tree item context menu entry");
+        cx.simulate_click(
+            w,
+            row_context_item.origin.x + 20.0,
+            row_context_item.origin.y + 10.0,
+        );
+        cx.draw(w);
+        let row_context_ran = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("row-context:Leaf Command"))
+        });
+        assert!(
+            row_context_ran,
+            "tree item context menu command did not run; output={:?}",
+            wb(&h, cx).lsp_output
+        );
         assert!(cx.element_bounds(w, "activity-ext-demo").is_some());
 
         // Custom activity-bar container opens its contributed view.

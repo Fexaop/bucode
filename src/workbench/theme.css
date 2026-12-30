@@ -4370,6 +4370,23 @@ html, body {
   white-space: nowrap;
 }
 
+.ext-tree-actions {
+  margin-left: auto;
+  padding-left: 4px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.ext-tree-actions .ext-view-action {
+  width: auto;
+  min-width: 20px;
+  height: 18px;
+  max-width: 130px;
+}
+
 .ext-tree-icon img {
   width: 16px;
   height: 16px;
