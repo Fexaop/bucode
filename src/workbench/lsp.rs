@@ -28,7 +28,8 @@ use crate::services::lsp::{
     parse_code_actions,
     parse_color_informations, parse_color_presentations, parse_completion_list,
     parse_document_highlights, parse_document_links, parse_folding_ranges,
-    parse_hover, parse_locations, parse_selection_ranges, parse_signature_help, parse_symbols,
+    parse_hover, parse_linked_editing_ranges, parse_locations, parse_selection_ranges,
+    parse_signature_help, parse_symbols,
     parse_text_edits, parse_workspace_edit, uri_from_path,
 };
 
@@ -899,6 +900,13 @@ impl Workbench {
             self.link_requested = None;
         }
         if self
+            .linked_editing_requested
+            .as_ref()
+            .is_some_and(|(p, _, _)| *p == key)
+        {
+            self.linked_editing_requested = None;
+        }
+        if self
             .on_type_pending
             .as_ref()
             .is_some_and(|(p, _, _)| Self::diag_key(p) == key)
@@ -961,6 +969,7 @@ impl Workbench {
         {
             open.doc_highlights.clear();
             open.doc_links.clear();
+            open.doc.clear_linked_editing();
             open.color_infos.clear();
             open.provider_fold_ranges.clear();
             open.provider_fold_ranges_version = None;
@@ -1135,6 +1144,7 @@ impl Workbench {
         self.signature_help_pending_trigger = None;
         self.highlight_requested = None;
         self.link_requested = None;
+        self.linked_editing_requested = None;
         self.on_type_pending = None;
         self.color_requested = None;
         self.fold_ranges_requested = None;
@@ -1146,6 +1156,7 @@ impl Workbench {
         for open in &mut self.docs {
             open.doc_highlights.clear();
             open.doc_links.clear();
+            open.doc.clear_linked_editing();
             open.color_infos.clear();
             open.provider_fold_ranges.clear();
             open.provider_fold_ranges_version = None;
@@ -1218,6 +1229,69 @@ impl Workbench {
             };
             if sent {
                 self.highlight_requested = Some((key.clone(), version, cursor));
+            }
+        }
+
+        // Linked editing ranges: single collapsed cursor, cursor + version
+        // keyed. Once active, edits inside the reference range keep the
+        // existing linked state instead of re-requesting.
+        let linked_cursor_ok = !self.docs[idx].has_multi_cursor()
+            && self.docs[idx].doc.selected_range().is_none();
+        if !linked_cursor_ok {
+            self.linked_editing_requested = None;
+            if self.docs[idx].doc.linked_editing_active() {
+                self.docs[idx].doc.clear_linked_editing();
+            }
+        } else if self.docs[idx].doc.linked_editing_active()
+            && self.docs[idx].doc.linked_editing_reference_contains(cursor)
+        {
+            // Mirrored edits update every range atomically in the model.
+        } else {
+            if self.docs[idx].doc.linked_editing_active() {
+                self.docs[idx].doc.clear_linked_editing();
+            }
+            let can_request = if let Some(client) = self.lsp_clients.get(&lang) {
+                client.capabilities().linked_editing
+            } else {
+                self.exthost_ready && self.exthost.is_some()
+            };
+            let requested_same = self
+                .linked_editing_requested
+                .as_ref()
+                .is_some_and(|(p, v, c)| *p == key && *v == version && *c == cursor);
+            if can_request && !requested_same {
+                let line_text = self.docs[idx].doc.line(cursor.line).into_owned();
+                let character = utf16_col(&line_text, cursor.col);
+                let tag = LspRequestTag::LinkedEditingRange {
+                    path: path.clone(),
+                    version,
+                    pos: cursor,
+                };
+                let sent = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+                    client.request(
+                        "textDocument/linkedEditingRange",
+                        json!({
+                            "textDocument": { "uri": uri_from_path(&path) },
+                            "position": { "line": cursor.line, "character": character },
+                        }),
+                        tag,
+                    );
+                    true
+                } else {
+                    self.send_ext_language_request(
+                        "linkedEditingRange",
+                        &path,
+                        language_id,
+                        cursor.line as u32,
+                        character,
+                        None,
+                        json!({}),
+                        tag,
+                    )
+                };
+                if sent {
+                    self.linked_editing_requested = Some((key.clone(), version, cursor));
+                }
             }
         }
 
@@ -4166,6 +4240,56 @@ impl Workbench {
                 }
                 self.docs[idx].doc_links = parse_document_links(&value);
             }
+            LspRequestTag::LinkedEditingRange {
+                path,
+                version,
+                pos,
+            } => {
+                let value = match result {
+                    Ok(value) => value,
+                    Err(_) => return,
+                };
+                let Some(idx) = self.doc_idx_current_version(&path, version) else {
+                    return;
+                };
+                if self.active != Some(idx) {
+                    return;
+                }
+                if self.docs[idx].has_multi_cursor()
+                    || self.docs[idx].doc.selected_range().is_some()
+                    || self.docs[idx].doc.cursor() != pos
+                {
+                    return;
+                }
+                let parsed = parse_linked_editing_ranges(&value);
+                let mut ranges = Vec::new();
+                if let Some(parsed) = &parsed {
+                    for range in &parsed.ranges {
+                        let Some(converted) =
+                            lsp_range_to_doc_range(&self.docs[idx].doc, range)
+                        else {
+                            ranges.clear();
+                            break;
+                        };
+                        ranges.push(converted);
+                    }
+                }
+                let reference = ranges
+                    .iter()
+                    .position(|&(start, end)| start <= pos && pos <= end);
+                if let (Some(parsed), Some(reference)) = (parsed, reference) {
+                    ranges.rotate_left(reference);
+                    if !self.docs[idx]
+                        .doc
+                        .set_linked_editing(&ranges, parsed.word_pattern.as_deref())
+                    {
+                        self.docs[idx].doc.clear_linked_editing();
+                    }
+                } else {
+                    self.docs[idx].doc.clear_linked_editing();
+                }
+                cx.notify();
+            }
             LspRequestTag::OnTypeFormatting {
                 path,
                 pos: _,
@@ -5607,6 +5731,26 @@ fn convert_lsp_workspace_text_edits(
     }
     converted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     converted
+}
+
+fn lsp_range_to_doc_range(doc: &TextDocument, range: &LspRange) -> Option<(Position, Position)> {
+    let start_line_index = range.start.line as usize;
+    let end_line_index = range.end.line as usize;
+    if start_line_index >= doc.line_count() || end_line_index >= doc.line_count() {
+        return None;
+    }
+    let start_line = doc.line(start_line_index);
+    let end_line = doc.line(end_line_index);
+    Some((
+        Position::new(
+            start_line_index,
+            char_col_from_utf16(&start_line, range.start.character),
+        ),
+        Position::new(
+            end_line_index,
+            char_col_from_utf16(&end_line, range.end.character),
+        ),
+    ))
 }
 
 /// Apply LSP TextEdits to a document: convert UTF-16 ranges against the

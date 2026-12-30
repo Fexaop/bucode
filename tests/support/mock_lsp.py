@@ -16,6 +16,8 @@ Speaks LSP over stdin/stdout (Content-Length framing) and implements:
 - textDocument/references (current doc line 0 col 0 plus the next line col 0)
 - textDocument/documentHighlight (all "highlight_me" occurrences)
 - textDocument/documentLink (LINK -> sibling linked.py file target)
+- textDocument/linkedEditingRange (all identifier occurrences matching the word
+  under the cursor, with an identifier wordPattern)
 - textDocument/selectionRange (word -> line -> document chain)
 - textDocument/codeAction (edit-based "Replace with FORMATTED" quickfix, a
   command-only "Run Mock Command" action with command "mock.run", and an
@@ -288,6 +290,7 @@ def handle(msg):
                         "referencesProvider": True,
                         "documentHighlightProvider": True,
                         "documentLinkProvider": True,
+                        "linkedEditingRangeProvider": True,
                         "selectionRangeProvider": True,
                         "codeActionProvider": {"resolveProvider": True},
                         "foldingRangeProvider": True,
@@ -569,6 +572,56 @@ def handle(msg):
                 "tooltip": "Open linked file",
             })
         send({"jsonrpc": "2.0", "id": mid, "result": links})
+        return
+
+    if method == "textDocument/linkedEditingRange":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        lines = split_lines(doc["text"])
+        line_no = params.get("position", {}).get("line", 0)
+        character = params.get("position", {}).get("character", 0)
+        line = lines[line_no] if 0 <= line_no < len(lines) else ""
+        idx = utf16_to_index(line, character)
+        if idx is None:
+            idx = 0
+        if idx >= len(line):
+            idx = max(0, len(line) - 1)
+        if not line or not (line[idx].isalnum() or line[idx] == "_"):
+            log(f"linked-editing:{line_no}:{character}:none:0")
+            send({"jsonrpc": "2.0", "id": mid, "result": None})
+            return
+        start = idx
+        while start > 0 and (line[start - 1].isalnum() or line[start - 1] == "_"):
+            start -= 1
+        end = idx
+        while end < len(line) and (line[end].isalnum() or line[end] == "_"):
+            end += 1
+        word = line[start:end]
+        ranges = []
+        for li, text_line in enumerate(lines):
+            cursor = 0
+            while True:
+                found = text_line.find(word, cursor)
+                if found < 0:
+                    break
+                after = found + len(word)
+                before_ok = found == 0 or not (text_line[found - 1].isalnum() or text_line[found - 1] == "_")
+                after_ok = after >= len(text_line) or not (text_line[after].isalnum() or text_line[after] == "_")
+                if before_ok and after_ok:
+                    ranges.append({
+                        "start": {"line": li, "character": col_utf16(text_line, found)},
+                        "end": {"line": li, "character": col_utf16(text_line, after)},
+                    })
+                cursor = found + 1
+        log(f"linked-editing:{line_no}:{character}:{word}:{len(ranges)}")
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "ranges": ranges,
+                "wordPattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+            },
+        })
         return
 
     if method == "textDocument/selectionRange":

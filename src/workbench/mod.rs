@@ -286,6 +286,7 @@ impl OpenDoc {
         self.code_lenses_by_line.clear();
         self.doc_highlights.clear();
         self.doc_links.clear();
+        self.doc.clear_linked_editing();
         self.color_infos.clear();
         self.provider_fold_ranges.clear();
         self.provider_fold_ranges_version = None;
@@ -2346,6 +2347,7 @@ pub struct Workbench {
     formatting_before_save: bool,
     highlight_requested: Option<(PathBuf, u64, Position)>,
     link_requested: Option<(PathBuf, u64)>,
+    linked_editing_requested: Option<(PathBuf, u64, Position)>,
     on_type_pending: Option<(PathBuf, u64, char)>,
     color_requested: Option<(PathBuf, u64)>,
     fold_ranges_requested: Option<(PathBuf, u64)>,
@@ -2671,6 +2673,7 @@ impl Workbench {
             formatting_before_save: false,
             highlight_requested: None,
             link_requested: None,
+            linked_editing_requested: None,
             on_type_pending: None,
             color_requested: None,
             fold_ranges_requested: None,
@@ -7586,6 +7589,7 @@ impl Workbench {
     pub(super) fn reset_extension_folds(&mut self) {
         self.highlight_requested = None;
         self.link_requested = None;
+        self.linked_editing_requested = None;
         self.color_requested = None;
         self.fold_ranges_requested = None;
         for open in &mut self.docs {
@@ -7602,6 +7606,7 @@ impl Workbench {
             open.code_lenses_by_line.clear();
             open.doc_highlights.clear();
             open.doc_links.clear();
+            open.doc.clear_linked_editing();
             open.color_infos.clear();
             open.provider_fold_ranges.clear();
             open.provider_fold_ranges_version = None;

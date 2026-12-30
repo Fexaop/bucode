@@ -118,6 +118,14 @@ struct UndoEntry {
     after_rev: u64,
 }
 
+/// Active linked-editing ranges. Offsets are character offsets in the
+/// current buffer and index 0 is the reference range containing the cursor.
+#[derive(Clone, Debug)]
+struct LinkedEditState {
+    ranges: Vec<(usize, usize)>,
+    word_pattern: Option<Regex>,
+}
+
 #[derive(Clone, Debug)]
 pub struct FindMatch {
     pub start: Position,
@@ -241,6 +249,8 @@ pub struct TextDocument {
     changes: Vec<DocumentChange>,
     /// Active snippet tab stops, if a snippet is currently being edited.
     snippet: Option<ActiveSnippet>,
+    /// Active LSP linked-editing ranges mirrored while typing.
+    linked_edit: Option<LinkedEditState>,
 }
 
 fn normalize_newlines_cow(text: &str) -> Cow<'_, str> {
@@ -871,6 +881,58 @@ fn accept_tracked_edit(
     }
 }
 
+/// Map a tracked linked-editing range through one replacement. Insertions at
+/// either edge grow the range, mirroring VS Code's
+/// `AlwaysGrowsWhenTypingAtEdges` decoration stickiness.
+fn map_range_through_edit(
+    range_start: usize,
+    range_end: usize,
+    edit_start: usize,
+    edit_end: usize,
+    inserted_len: usize,
+) -> (usize, usize) {
+    let deleting = edit_end.saturating_sub(edit_start);
+    if deleting == 0 {
+        if edit_start < range_start {
+            return (range_start + inserted_len, range_end + inserted_len);
+        }
+        if edit_start > range_end {
+            return (range_start, range_end);
+        }
+        return (range_start, range_end + inserted_len);
+    }
+    let delta = inserted_len as isize - deleting as isize;
+    let new_start = if edit_end <= range_start {
+        (range_start as isize + delta).max(0) as usize
+    } else if edit_start >= range_end {
+        range_start
+    } else if edit_start <= range_start {
+        edit_start
+    } else {
+        range_start
+    };
+    let new_end = if edit_end <= range_start {
+        (range_end as isize + delta).max(0) as usize
+    } else if edit_start >= range_end {
+        range_end
+    } else if edit_end >= range_end {
+        edit_start + inserted_len
+    } else {
+        (range_end as isize + delta).max(0) as usize
+    };
+    if new_start > new_end {
+        (new_start, new_start)
+    } else {
+        (new_start, new_end)
+    }
+}
+
+fn linked_word_pattern_matches(pattern: &Regex, value: &str) -> bool {
+    pattern
+        .find(value)
+        .is_some_and(|matched| matched.start() == 0 && matched.end() == value.len())
+}
+
 impl TextDocument {
     pub fn empty() -> Self {
         Self::from_text(None, "")
@@ -905,6 +967,7 @@ impl TextDocument {
             next_revision: 1,
             changes: Vec::new(),
             snippet: None,
+            linked_edit: None,
         }
     }
 
@@ -951,6 +1014,7 @@ impl TextDocument {
         self.redo.clear();
         self.changes.clear();
         self.snippet = None;
+        self.linked_edit = None;
         self.version = self.version.wrapping_add(1);
         self.syntax
             .set_language(self.language, self.rope.line_count());
@@ -1475,6 +1539,7 @@ impl TextDocument {
     pub fn set_language(&mut self, lang: Language) {
         self.language = lang;
         self.syntax.set_language(lang, self.rope.line_count());
+        self.linked_edit = None;
     }
 
     // ---- cursor movement --------------------------------------------------
@@ -2108,6 +2173,22 @@ impl TextDocument {
     /// Returns the removed text and records a `DocumentChange`.
     fn replace_span(&mut self, start: Position, end: Position, text: &str) -> String {
         let (start, end) = self.clamp_range(start, end);
+        let start_offset = self.offset_of(start);
+        let end_offset = self.offset_of(end);
+        let inserted_len = text.chars().count();
+        if let Some(state) = self.linked_edit.as_mut() {
+            for (range_start, range_end) in &mut state.ranges {
+                let (new_start, new_end) = map_range_through_edit(
+                    *range_start,
+                    *range_end,
+                    start_offset,
+                    end_offset,
+                    inserted_len,
+                );
+                *range_start = new_start;
+                *range_end = new_end;
+            }
+        }
         self.replace_span_valid(start, end, text)
     }
 
@@ -2170,6 +2251,7 @@ impl TextDocument {
             Main(usize),
             RepeatStop(usize),
             Mirror(usize),
+            LinkedMirror,
         }
 
         struct PendingOp {
@@ -2184,6 +2266,14 @@ impl TextDocument {
         let edit_end_offset = self.offset_of(end);
         let inserted_chars = text.chars().count();
         let was_snippet_active = self.snippet.is_some();
+        let linked_before = self.linked_edit.take().and_then(|state| {
+            if was_snippet_active {
+                return None;
+            }
+            let &(ref_start, ref_end) = state.ranges.first()?;
+            let old_ref_text = self.rope.slice(ref_start, ref_end);
+            Some((state, old_ref_text))
+        });
 
         // Snapshot the snippet target and derive the new value before mutating
         // the document. Collapsed point stops cover their current value text
@@ -2278,6 +2368,122 @@ impl TextDocument {
             kind: main_kind,
         }];
 
+        // Linked editing: edits intersecting the reference range mirror the
+        // new reference value into every linked range in the same undo entry.
+        let mut linked_after: Option<LinkedEditState> = None;
+        let mut linked_ops: Vec<(usize, usize, PendingOp)> = Vec::new();
+        if let Some((state, old_ref_text)) = linked_before {
+            let (ref_start, ref_end) = state.ranges[0];
+            let intersects = if edit_start_offset == edit_end_offset {
+                ref_start <= edit_start_offset && edit_start_offset <= ref_end
+            } else {
+                edit_start_offset < ref_end && edit_end_offset > ref_start
+            };
+            if intersects {
+                let (new_rs, new_re) = map_range_through_edit(
+                    ref_start,
+                    ref_end,
+                    edit_start_offset,
+                    edit_end_offset,
+                    inserted_chars,
+                );
+                if new_re > new_rs {
+                    let new_ref = self.rope.slice(new_rs, new_re);
+                    let pattern_ok = state
+                        .word_pattern
+                        .as_ref()
+                        .is_none_or(|pattern| linked_word_pattern_matches(pattern, &new_ref));
+                    if pattern_ok {
+                        let old_len = ref_end - ref_start;
+                        let mut post_spans: Vec<(usize, usize)> =
+                            Vec::with_capacity(state.ranges.len());
+                        post_spans.push((new_rs, new_re));
+                        let mut valid = true;
+                        for &(ms, me) in state.ranges.iter().skip(1) {
+                            let overlap = if edit_start_offset == edit_end_offset {
+                                ms < edit_start_offset && edit_start_offset < me
+                            } else {
+                                edit_start_offset < me && edit_end_offset > ms
+                            };
+                            if overlap {
+                                valid = false;
+                                break;
+                            }
+                            let post_start = if edit_start_offset == edit_end_offset {
+                                if edit_start_offset <= ms {
+                                    ms + inserted_chars
+                                } else {
+                                    ms
+                                }
+                            } else if edit_end_offset <= ms {
+                                ((ms as isize) + main_delta).max(0) as usize
+                            } else if edit_start_offset >= me {
+                                ms
+                            } else {
+                                valid = false;
+                                break;
+                            };
+                            post_spans.push((post_start, post_start + old_len));
+                        }
+                        if valid {
+                            let new_ref_len = new_ref.chars().count();
+                            let link_delta = new_ref_len as isize - old_len as isize;
+                            let mut final_spans = Vec::with_capacity(post_spans.len());
+                            let before_ref = post_spans
+                                .iter()
+                                .skip(1)
+                                .filter(|&&(_, end)| end <= new_rs)
+                                .count();
+                            let ref_start_final =
+                                ((new_rs as isize) + before_ref as isize * link_delta).max(0)
+                                    as usize;
+                            final_spans.push((ref_start_final, ref_start_final + new_ref_len));
+                            for (index, &(post_start, _)) in
+                                post_spans.iter().enumerate().skip(1)
+                            {
+                                let before = post_spans
+                                    .iter()
+                                    .enumerate()
+                                    .skip(1)
+                                    .filter(|&(other, &(start, _))| {
+                                        other != index && start < post_start
+                                    })
+                                    .count();
+                                let final_start =
+                                    ((post_start as isize) + before as isize * link_delta).max(0)
+                                        as usize;
+                                final_spans.push((final_start, final_start + new_ref_len));
+                            }
+                            let mut ordered = final_spans.clone();
+                            ordered.sort_unstable();
+                            if ordered.windows(2).all(|pair| pair[0].1 <= pair[1].0) {
+                                if new_ref != old_ref_text {
+                                    for &(post_start, post_end) in post_spans.iter().skip(1) {
+                                        let replacement = new_ref.clone();
+                                        linked_ops.push((
+                                            post_start,
+                                            post_end,
+                                            PendingOp {
+                                                orig_start: post_start,
+                                                orig_end: post_end,
+                                                new_len: new_ref_len,
+                                                replacement,
+                                                kind: EditKind::LinkedMirror,
+                                            },
+                                        ));
+                                    }
+                                }
+                                linked_after = Some(LinkedEditState {
+                                    ranges: final_spans,
+                                    word_pattern: state.word_pattern,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // selection_after is relative to the document after the main edit;
         // track its offsets while the mirror/repeated-stop edits are applied.
         let sel_anchor = self.clamp_pos(selection_after.anchor);
@@ -2305,6 +2511,7 @@ impl TextDocument {
             };
             doc_ops.push((doc_start, doc_end, op));
         }
+        doc_ops.extend(linked_ops);
         doc_ops.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         for (doc_start, doc_end, op) in doc_ops {
             let start_pos = self.position_of_offset(doc_start);
@@ -2324,6 +2531,7 @@ impl TextDocument {
             });
             all_ops.push(op);
         }
+        self.linked_edit = linked_after;
 
         // Recompute all snippet stop/mirror offsets against the final document
         // in pre-edit coordinates. Offsets at an insertion point use left
@@ -2568,6 +2776,7 @@ impl TextDocument {
     pub fn insert_snippet(&mut self, snippet_text: &str, file_path: Option<&Path>) -> bool {
         let snippet = parse_snippet(snippet_text, file_path);
         self.snippet = None;
+        self.linked_edit = None;
         let (start, end) = match self.selected_range() {
             Some(range) => range,
             None => {
@@ -2630,6 +2839,90 @@ impl TextDocument {
         let cursor = self.cursor();
         self.set_cursor(cursor, false);
         true
+    }
+
+    /// Install LSP linked-editing ranges, with the reference range first.
+    /// Ranges must be non-empty, non-overlapping and contain identical text.
+    pub fn set_linked_editing(
+        &mut self,
+        ranges: &[(Position, Position)],
+        word_pattern: Option<&str>,
+    ) -> bool {
+        self.linked_edit = None;
+        if ranges.is_empty() || ranges.len() > 64 || self.snippet.is_some() {
+            return false;
+        }
+        let mut offsets = Vec::with_capacity(ranges.len());
+        for &(start, end) in ranges {
+            let start = self.offset_of(self.clamp_pos(start));
+            let end = self.offset_of(self.clamp_pos(end));
+            if start >= end {
+                return false;
+            }
+            offsets.push((start, end));
+        }
+        let reference = self.rope.slice(offsets[0].0, offsets[0].1);
+        if offsets
+            .iter()
+            .skip(1)
+            .any(|&(start, end)| self.rope.slice(start, end) != reference)
+        {
+            return false;
+        }
+        let mut ordered = offsets.clone();
+        ordered.sort_unstable();
+        if ordered.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return false;
+        }
+        let word_pattern = match word_pattern.filter(|pattern| !pattern.is_empty()) {
+            Some(pattern) => match Regex::new(pattern) {
+                Ok(regex) => Some(regex),
+                Err(_) => return false,
+            },
+            None => None,
+        };
+        self.linked_edit = Some(LinkedEditState {
+            ranges: offsets,
+            word_pattern,
+        });
+        true
+    }
+
+    pub fn clear_linked_editing(&mut self) {
+        self.linked_edit = None;
+    }
+
+    pub fn linked_editing_active(&self) -> bool {
+        self.linked_edit.is_some()
+    }
+
+    /// Current linked-editing ranges in document coordinates (reference first).
+    pub fn linked_editing_ranges(&self) -> Vec<(Position, Position)> {
+        let Some(state) = self.linked_edit.as_ref() else {
+            return Vec::new();
+        };
+        state
+            .ranges
+            .iter()
+            .map(|&(start, end)| {
+                (
+                    self.position_of_offset(start),
+                    self.position_of_offset(end),
+                )
+            })
+            .collect()
+    }
+
+    /// True when `pos` lies in the reference range (inclusive of edges).
+    pub fn linked_editing_reference_contains(&self, pos: Position) -> bool {
+        let Some(state) = self.linked_edit.as_ref() else {
+            return false;
+        };
+        let offset = self.offset_of(self.clamp_pos(pos));
+        state
+            .ranges
+            .first()
+            .is_some_and(|&(start, end)| start <= offset && offset <= end)
     }
 
     fn select_snippet_stop(&mut self, index: usize) {
@@ -4379,6 +4672,7 @@ impl TextDocument {
             prev_end = end;
         }
         self.snippet = None;
+        self.linked_edit = None;
         let before = self.selection;
         let before_rev = self.revision;
         let after_rev = self.next_revision;
@@ -9362,6 +9656,148 @@ mod tests {
         assert_eq!(m.text(), "<!---->");
         assert_eq!(m.cursor(), Position::new(0, 4));
         crate::model::syntax::set_runtime_language_configuration(id, None);
+    }
+
+    #[test]
+    fn linked_editing_mirrors_typing_replacement_and_undo_redo() {
+        let mut d = doc("foo = foo;");
+        assert!(d.set_linked_editing(
+            &[
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 6), Position::new(0, 9)),
+            ],
+            Some("^[A-Za-z_][A-Za-z0-9_]*$"),
+        ));
+        d.set_cursor(Position::new(0, 3), false);
+        d.type_char('x');
+        assert_eq!(d.text(), "foox = foox;");
+        assert_eq!(d.cursor(), Position::new(0, 4));
+        assert_eq!(
+            d.linked_editing_ranges(),
+            vec![
+                (Position::new(0, 0), Position::new(0, 4)),
+                (Position::new(0, 7), Position::new(0, 11)),
+            ]
+        );
+        assert!(d.undo());
+        assert_eq!(d.text(), "foo = foo;");
+        assert_eq!(
+            d.linked_editing_ranges(),
+            vec![
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 6), Position::new(0, 9)),
+            ]
+        );
+        assert!(d.redo());
+        assert_eq!(d.text(), "foox = foox;");
+        assert_eq!(
+            d.linked_editing_ranges(),
+            vec![
+                (Position::new(0, 0), Position::new(0, 4)),
+                (Position::new(0, 7), Position::new(0, 11)),
+            ]
+        );
+
+        // Replacing the reference selection mirrors the whole new value.
+        d.set_selection(Position::new(0, 0), Position::new(0, 4));
+        d.insert_text("bar");
+        assert_eq!(d.text(), "bar = bar;");
+        assert_eq!(
+            d.linked_editing_ranges(),
+            vec![
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 6), Position::new(0, 9)),
+            ]
+        );
+        d.delete_backward();
+        assert_eq!(d.text(), "ba = ba;");
+        assert_eq!(
+            d.linked_editing_ranges(),
+            vec![
+                (Position::new(0, 0), Position::new(0, 2)),
+                (Position::new(0, 5), Position::new(0, 7)),
+            ]
+        );
+    }
+
+    #[test]
+    fn linked_editing_grows_at_edges_and_clears_on_pattern_mismatch() {
+        let mut d = doc("foo foo");
+        assert!(d.set_linked_editing(
+            &[
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 4), Position::new(0, 7)),
+            ],
+            Some("^[a-z]+$"),
+        ));
+        d.set_cursor(Position::new(0, 0), false);
+        d.insert_text("x");
+        assert_eq!(d.text(), "xfoo xfoo");
+        assert_eq!(
+            d.linked_editing_ranges(),
+            vec![
+                (Position::new(0, 0), Position::new(0, 4)),
+                (Position::new(0, 5), Position::new(0, 9)),
+            ]
+        );
+        d.set_cursor(Position::new(0, 1), false);
+        d.insert_text("!");
+        assert_eq!(d.text(), "x!foo xfoo");
+        assert!(!d.linked_editing_active());
+        assert!(d.linked_editing_ranges().is_empty());
+    }
+
+    #[test]
+    fn linked_editing_rejects_invalid_ranges_and_clears_on_outside_edits() {
+        let mut d = doc("aaaaa");
+        assert!(!d.set_linked_editing(&[], None));
+        assert!(!d.set_linked_editing(
+            &[(
+                Position::new(0, 0),
+                Position::new(0, 3),
+            )],
+            Some("("),
+        ));
+        assert!(!d.set_linked_editing(
+            &[
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 2), Position::new(0, 5)),
+            ],
+            None,
+        ));
+        let mut o = doc("foo foo");
+        assert!(!o.set_linked_editing(
+            &[
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 4), Position::new(0, 6)),
+            ],
+            None,
+        ));
+        assert!(o.set_linked_editing(
+            &[
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 4), Position::new(0, 7)),
+            ],
+            None,
+        ));
+        o.set_cursor(Position::new(0, 4), false);
+        o.type_char('x');
+        assert_eq!(o.text(), "foo xfoo");
+        assert!(!o.linked_editing_active());
+
+        // Editing a mirror range also ends linked editing.
+        let mut m = doc("foo foo");
+        assert!(m.set_linked_editing(
+            &[
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 4), Position::new(0, 7)),
+            ],
+            None,
+        ));
+        m.set_cursor(Position::new(0, 5), false);
+        m.type_char('x');
+        assert_eq!(m.text(), "foo fxoo");
+        assert!(!m.linked_editing_active());
     }
 
 }

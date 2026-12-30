@@ -2033,6 +2033,7 @@ impl Workbench {
             | Tag::DocumentLink { path, .. }
             | Tag::OnTypeFormatting { path, .. }
             | Tag::SelectionRange { path, .. }
+            | Tag::LinkedEditingRange { path, .. }
             | Tag::DocumentColor { path, .. }
             | Tag::FoldingRange { path, .. }
             | Tag::SemanticTokens { path, .. }

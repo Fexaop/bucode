@@ -265,7 +265,8 @@ UI, folder/remote scopes, schema metadata/validation, profile sync, and
 | Semantic tokens | partial | Direct LSP full-document tokens (with server refresh requests) and extension-provider tokens styled with shared overlays; delta requests and token modifiers coverage incomplete. |
 | Inlay hints / code lenses | implemented | Direct LSP and extension providers render, refresh (including server refresh requests), participate in word-wrap width, execute commands, apply clickable inlay hint edits/commands or inlayHint/resolve, and resolve deferred code lenses via codeLens/resolve. |
 | Selection ranges / document links / document highlights | implemented | Direct LSP and extension providers cover smart-select chains, clickable file links with underlines, and cursor highlights. |
-| Call hierarchy / type hierarchy / linked editing | gap | Hierarchy palettes and linked-tag editing surfaces still to be added. |
+| Linked editing | implemented | `textDocument/linkedEditingRange` capability/request, range validation, `wordPattern` enforcement, atomic mirrored edits with undo/redo tracking, provider refresh/clear guards, and editor decorations; covered by model and mock-LSP headless tests. |
+| Call hierarchy / type hierarchy | gap | Hierarchy palettes and request surfaces still to be added. |
 | Built-in TS/JS/JSON/CSS/HTML/Markdown services | partial | Markdown preview and config schemas exist; bundled language-service parity is incomplete. |
 
 ## Workbench surfaces

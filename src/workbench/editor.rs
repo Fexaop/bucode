@@ -3281,6 +3281,7 @@ impl Workbench {
         let wrap = self.docs[idx].wrap.take();
         let doc_highlights = std::mem::take(&mut self.docs[idx].doc_highlights);
         let doc_links = std::mem::take(&mut self.docs[idx].doc_links);
+        let linked_ranges = self.docs[idx].doc.linked_editing_ranges();
         let color_infos = std::mem::take(&mut self.docs[idx].color_infos);
         let row_count = wrap.as_ref().map(|w| w.row_count()).unwrap_or(line_count);
         let first_row =
@@ -3597,11 +3598,12 @@ impl Workbench {
                 }
             }
         }
-        // Provider document highlights (background fills under the text) and
-        // document-link underlines. Wrapped rows intersect the range the same
-        // way selection and find rects do.
+        // Provider document highlights (background fills under the text),
+        // linked-editing boxes and document-link underlines. Wrapped rows
+        // intersect the range the same way selection and find rects do.
         let mut highlight_seen: HashMap<usize, usize> = HashMap::new();
         let mut link_seen: HashMap<usize, usize> = HashMap::new();
+        let mut linked_seen: HashMap<usize, usize> = HashMap::new();
         for rv in &rows {
             let y = rv.row as f32 * LINE_H - scroll_y;
             let hints = inlay_by_line
@@ -3612,6 +3614,53 @@ impl Workbench {
                 .get(&rv.line)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            for (li, &(start, end)) in linked_ranges.iter().enumerate() {
+                let sl = start.line;
+                let el = end.line;
+                if rv.line < sl || rv.line > el {
+                    continue;
+                }
+                let sc_raw = if rv.line == sl { start.col } else { 0 };
+                let ec_raw = if rv.line == el { end.col } else { rv.line_len };
+                if ec_raw <= rv.start_col || sc_raw >= rv.end_col {
+                    continue;
+                }
+                let sc = sc_raw.max(rv.start_col);
+                let ec = ec_raw.min(rv.end_col);
+                if ec <= sc {
+                    continue;
+                }
+                let d0 = segment_disp(rv, sc)
+                    + inlay_shift_before(hints, rv.start_col, sc)
+                    + code_lens_shift(lenses, rv);
+                let d1 = segment_disp(rv, ec)
+                    + inlay_shift_before(hints, rv.start_col, ec)
+                    + code_lens_shift(lenses, rv);
+                let d1 = d1.max(d0 + 1);
+                let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
+                let w = (d1 - d0) as f32 * char_w;
+                let seen = linked_seen.entry(li).or_insert(0);
+                let id = if *seen == 0 {
+                    format!("doc-linked-{li}")
+                } else {
+                    format!("doc-linked-{li}-{}", rv.row)
+                };
+                *seen += 1;
+                let class = if li == 0 {
+                    "doc-linked doc-linked-reference"
+                } else {
+                    "doc-linked"
+                };
+                rects.push(
+                    div()
+                        .id(id)
+                        .class(class)
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .h(px(LINE_H)),
+                );
+            }
             for (hi, hl) in doc_highlights.iter().enumerate() {
                 let sl = hl.range.start.line as usize;
                 let el = hl.range.end.line as usize;

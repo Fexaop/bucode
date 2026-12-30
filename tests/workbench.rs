@@ -23963,6 +23963,125 @@ fn lsp_document_highlights_and_links_render_and_open_target() {
 }
 
 #[test]
+fn lsp_linked_editing_renders_mirrors_edits_undo_and_clears_outside_reference() {
+    let dir = temp_dir("lsp-linked-editing");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "foo = foo + foo\nother = 1\n").unwrap();
+    let cfg = temp_config("lsp-linked-editing");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let linked = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.linked_editing_active()
+                && wb.docs[0].doc.linked_editing_ranges().len() == 3
+        });
+        assert!(
+            linked,
+            "linked editing ranges did not arrive; status={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.linked_editing_ranges(),
+            vec![
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 6), Position::new(0, 9)),
+                (Position::new(0, 12), Position::new(0, 15)),
+            ]
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "doc-linked-0").is_some());
+        assert!(cx.element_bounds(w, "doc-linked-1").is_some());
+        assert!(cx.element_bounds(w, "doc-linked-2").is_some());
+
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 3), false);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        type_str(cx, w, "x");
+        cx.draw(w);
+        let mirrored = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "foox = foox + foox\nother = 1\n"
+        });
+        assert!(
+            mirrored,
+            "linked edit did not mirror; text={:?} status={:?}",
+            wb(&h, cx).docs[0].doc.text(),
+            wb(&h, cx).status_message
+        );
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.linked_editing_ranges(),
+            vec![
+                (Position::new(0, 0), Position::new(0, 4)),
+                (Position::new(0, 7), Position::new(0, 11)),
+                (Position::new(0, 14), Position::new(0, 18)),
+            ]
+        );
+
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        let undone = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "foo = foo + foo\nother = 1\n"
+        });
+        assert!(
+            undone,
+            "linked edit undo failed; text={:?}",
+            wb(&h, cx).docs[0].doc.text()
+        );
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.linked_editing_ranges(),
+            vec![
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 6), Position::new(0, 9)),
+                (Position::new(0, 12), Position::new(0, 15)),
+            ]
+        );
+
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let cleared = pump_until(cx, w, &h, timeout, |wb| {
+            !wb.docs[0].doc.linked_editing_active()
+        });
+        assert!(
+            cleared,
+            "linked editing did not clear outside the reference range"
+        );
+        let requested = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("linked-editing:0:4"))
+        });
+        assert!(
+            requested,
+            "cursor move outside reference did not re-request; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn lsp_selection_range_provider_expands_and_shrinks() {
     use bucode::model::document::Selection;
 
