@@ -4280,12 +4280,37 @@ impl Workbench {
                     cx,
                 );
             }
-            ExtHostEvent::InlineChatStart { .. } => {}
+            ExtHostEvent::InlineChatStart {
+                message,
+                auto_send,
+                initial_range,
+                initial_selection,
+                position,
+                attachments,
+            } => {
+                self.inline_chat_start(
+                    message,
+                    auto_send,
+                    initial_range,
+                    initial_selection,
+                    position,
+                    attachments,
+                    cx,
+                );
+            }
             ExtHostEvent::ChatPart { request_id, part } => {
-                self.on_chat_part(request_id, part);
+                if self.is_inline_chat_request(request_id) {
+                    self.on_inline_chat_part(request_id, part);
+                } else {
+                    self.on_chat_part(request_id, part);
+                }
             }
             ExtHostEvent::ChatFollowups { request_id, items } => {
-                self.on_chat_followups(request_id, items);
+                if self.is_inline_chat_request(request_id) {
+                    self.on_inline_chat_followups(request_id, items);
+                } else {
+                    self.on_chat_followups(request_id, items);
+                }
             }
             ExtHostEvent::ChatDone {
                 request_id,
@@ -4294,7 +4319,11 @@ impl Workbench {
                 cancelled,
                 metadata: _,
             } => {
-                self.on_chat_done(request_id, ok, error, cancelled);
+                if self.is_inline_chat_request(request_id) {
+                    self.on_inline_chat_done(request_id, ok, error, cancelled);
+                } else {
+                    self.on_chat_done(request_id, ok, error, cancelled);
+                }
             }
             ExtHostEvent::Exited { code } => {
                 let owned = self.clear_ext_scope_for_exit();
@@ -4819,14 +4848,14 @@ impl Workbench {
         self.sync_exthost_debug();
     }
 
-    fn ext_position_of(doc: &TextDocument, pos: Position) -> ExtPosition {
+    pub(super) fn ext_position_of(doc: &TextDocument, pos: Position) -> ExtPosition {
         let line_idx = pos.line.min(doc.line_count().saturating_sub(1));
         let line = doc.line(line_idx);
         let col = pos.col.min(line.chars().count());
         ExtPosition::new(line_idx as u32, utf16_col(&line, col))
     }
 
-    fn ext_selection_of(doc: &TextDocument) -> ExtSelection {
+    pub(super) fn ext_selection_of(doc: &TextDocument) -> ExtSelection {
         let selection = doc.selection;
         ExtSelection::new(
             Self::ext_position_of(doc, selection.anchor),
@@ -4834,7 +4863,7 @@ impl Workbench {
         )
     }
 
-    fn doc_position_from_ext(doc: &TextDocument, pos: ExtPosition) -> Position {
+    pub(super) fn doc_position_from_ext(doc: &TextDocument, pos: ExtPosition) -> Position {
         let line_idx = (pos.line as usize).min(doc.line_count().saturating_sub(1));
         let line = doc.line(line_idx);
         let col = char_col_from_utf16(&line, pos.character);

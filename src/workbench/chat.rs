@@ -12,17 +12,17 @@ use pulldown_cmark::{
 use crate::services::exthost::{ExtChatFollowup, ExtChatPart, ExtChatPreviousRequest};
 
 use super::icons;
-use super::{FocusArea, Workbench, delete_word_backward, delete_word_forward};
+use super::{FocusArea, InlineChatState, Workbench, delete_word_backward, delete_word_forward};
 
 const MAX_CHAT_MESSAGES: usize = 200;
-const MAX_CHAT_PARTS: usize = 256;
-const MAX_CHAT_FOLLOWUPS: usize = 16;
-const MAX_CHAT_PART_TEXT_BYTES: usize = 256 * 1024;
-const MAX_CHAT_FIELD_BYTES: usize = 4 * 1024;
+pub(super) const MAX_CHAT_PARTS: usize = 256;
+pub(super) const MAX_CHAT_FOLLOWUPS: usize = 16;
+pub(super) const MAX_CHAT_PART_TEXT_BYTES: usize = 256 * 1024;
+pub(super) const MAX_CHAT_FIELD_BYTES: usize = 4 * 1024;
 const MAX_CHAT_ARGS: usize = 64;
 const MAX_CHAT_ARGS_BYTES: usize = 16 * 1024;
-const MAX_CHAT_INPUT_BYTES: usize = 64 * 1024;
-const MAX_CHAT_ERROR_BYTES: usize = 4 * 1024;
+pub(super) const MAX_CHAT_INPUT_BYTES: usize = 64 * 1024;
+pub(super) const MAX_CHAT_ERROR_BYTES: usize = 4 * 1024;
 const MAX_CHAT_SESSIONS: usize = 40;
 const MAX_CHAT_CONTEXT: usize = 8;
 const MAX_CHAT_TITLE_CHARS: usize = 48;
@@ -590,7 +590,7 @@ fn parse_markdown(text: &str) -> MarkdownDoc {
     }
 }
 
-fn bound_chat_bytes(text: &str, max_bytes: usize) -> String {
+pub(super) fn bound_chat_bytes(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
     }
@@ -633,7 +633,7 @@ fn bound_chat_args(args: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
     kept
 }
 
-fn push_bounded_chat_input(input: &mut String, text: &str) {
+pub(super) fn push_bounded_chat_input(input: &mut String, text: &str) {
     if text.is_empty() {
         return;
     }
@@ -726,6 +726,16 @@ impl ChatPart {
             kind: bound_chat_field(kind),
             text: bound_chat_text(text),
             ..Default::default()
+        }
+    }
+
+    /// Append streaming markdown text within the part bound and invalidate
+    /// the cached AST only when the text actually grew.
+    pub(super) fn append_markdown(&mut self, text: &str) {
+        let before = self.text.len();
+        append_bounded_chat_text(&mut self.text, text);
+        if self.text.len() != before {
+            self.markdown = None;
         }
     }
 
@@ -1713,126 +1723,7 @@ fn render_chat_transcript(
             let mut content = div().class("chat-message-content");
             for (j, part) in msg.parts.iter_mut().enumerate() {
                 let part_id = format!("{prefix}chat-part-{i}-{j}");
-                let doc = if part.kind == "markdown" {
-                    Some(part.markdown_doc())
-                } else {
-                    None
-                };
-                let entry = match part.kind.as_str() {
-                    "markdown" => {
-                        let doc = doc.as_ref().expect("markdown doc cached");
-                        div()
-                            .id(part_id)
-                            .class("chat-markdown")
-                            .child(render_markdown_doc(doc, cx))
-                    }
-                    "progress" => {
-                        let cancelled = part.text == "Cancelled";
-                        let class = if cancelled {
-                            "chat-progress chat-progress-cancelled"
-                        } else {
-                            "chat-progress"
-                        };
-                        div()
-                            .id(part_id)
-                            .class(class)
-                            .child(span().class("chat-progress-dot").child(""))
-                            .child(span().class("chat-progress-text").child(part.text.clone()))
-                    }
-                    "anchor" | "reference" => {
-                        let uri = part.uri.clone().unwrap_or_default();
-                        let label = if part.text.is_empty() {
-                            uri.clone()
-                        } else {
-                            part.text.clone()
-                        };
-                        let kind = part.kind.clone();
-                        let title = if uri.is_empty() {
-                            label.clone()
-                        } else {
-                            uri.clone()
-                        };
-                        let click_uri = uri.clone();
-                        div()
-                            .id(part_id)
-                            .class(format!("chat-link-chip chat-{kind}"))
-                            .title(title)
-                            .child(icons::icon(ICON_LINK_EXTERNAL).class("chat-link-icon"))
-                            .child(span().class("chat-link-label").child(label))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(path) =
-                                        crate::services::lsp::path_from_uri(&click_uri)
-                                    {
-                                        if !path.is_file() {
-                                            this.status_message = Some(format!(
-                                                "Cannot open {}: file not found",
-                                                path.display()
-                                            ));
-                                        } else if let Some(allowed) =
-                                            this.chat_reference_path_in_workspace(&path)
-                                        {
-                                            this.load_file(&allowed);
-                                            this.focus = FocusArea::Editor;
-                                        } else {
-                                            this.status_message = Some(format!(
-                                                "Cannot open {}: outside the workspace",
-                                                path.display()
-                                            ));
-                                        }
-                                    } else if !click_uri.is_empty() {
-                                        this.status_message =
-                                            Some(format!("Reference: {click_uri}"));
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                    }
-                    "button" => {
-                        let command = part.command.clone().unwrap_or_default();
-                        let label = if part.text.is_empty() {
-                            command.clone()
-                        } else {
-                            part.text.clone()
-                        };
-                        let title = if command.is_empty() {
-                            label.clone()
-                        } else {
-                            format!("Run {command}")
-                        };
-                        let args = part.args.clone();
-                        div()
-                            .id(part_id)
-                            .class("chat-button")
-                            .title(title)
-                            .child(icons::icon(icons::PLAY).class("chat-button-icon"))
-                            .child(span().class("chat-button-label").child(label))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if !command.is_empty() {
-                                        this.run_extension_command_with_args(
-                                            &command,
-                                            args.clone(),
-                                            cx,
-                                        );
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                    }
-                    "filetree" => div()
-                        .id(part_id)
-                        .class("chat-filetree")
-                        .child(pre().class("chat-filetree-pre").child(part.text.clone())),
-                    _ => div()
-                        .id(part_id)
-                        .class("chat-markdown chat-unknown")
-                        .child(part.text.clone()),
-                };
+                let entry = render_chat_part(part_id, part, "chat-markdown", cx);
                 content = content.child(entry);
             }
 
@@ -1912,6 +1803,134 @@ fn render_chat_transcript(
         .class(transcript_class)
         .attr("data-stick", "bottom")
         .child(thread)
+}
+
+/// Render one chat part with the shared transcript styling. Used by both the
+/// chat panel and the inline chat overlay so markdown, progress, link chips,
+/// action buttons, file trees and unknown parts behave identically.
+pub(super) fn render_chat_part(
+    part_id: String,
+    part: &mut ChatPart,
+    markdown_class: &'static str,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let doc = if part.kind == "markdown" {
+        Some(part.markdown_doc())
+    } else {
+        None
+    };
+    match part.kind.as_str() {
+        "markdown" => {
+            let doc = doc.as_ref().expect("markdown doc cached");
+            div()
+                .id(part_id)
+                .class(markdown_class)
+                .child(render_markdown_doc(doc, cx))
+        }
+        "progress" => {
+            let cancelled = part.text == "Cancelled";
+            let class = if cancelled {
+                "chat-progress chat-progress-cancelled"
+            } else {
+                "chat-progress"
+            };
+            div()
+                .id(part_id)
+                .class(class)
+                .child(span().class("chat-progress-dot").child(""))
+                .child(span().class("chat-progress-text").child(part.text.clone()))
+        }
+        "anchor" | "reference" => {
+            let uri = part.uri.clone().unwrap_or_default();
+            let label = if part.text.is_empty() {
+                uri.clone()
+            } else {
+                part.text.clone()
+            };
+            let kind = part.kind.clone();
+            let title = if uri.is_empty() {
+                label.clone()
+            } else {
+                uri.clone()
+            };
+            let click_uri = uri.clone();
+            div()
+                .id(part_id)
+                .class(format!("chat-link-chip chat-{kind}"))
+                .title(title)
+                .child(icons::icon(ICON_LINK_EXTERNAL).class("chat-link-icon"))
+                .child(span().class("chat-link-label").child(label))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(path) = crate::services::lsp::path_from_uri(&click_uri) {
+                            if !path.is_file() {
+                                this.status_message = Some(format!(
+                                    "Cannot open {}: file not found",
+                                    path.display()
+                                ));
+                            } else if let Some(allowed) =
+                                this.chat_reference_path_in_workspace(&path)
+                            {
+                                this.load_file(&allowed);
+                                this.focus = FocusArea::Editor;
+                            } else {
+                                this.status_message = Some(format!(
+                                    "Cannot open {}: outside the workspace",
+                                    path.display()
+                                ));
+                            }
+                        } else if !click_uri.is_empty() {
+                            this.status_message = Some(format!("Reference: {click_uri}"));
+                        }
+                        cx.notify();
+                    }),
+                )
+        }
+        "button" => {
+            let command = part.command.clone().unwrap_or_default();
+            let label = if part.text.is_empty() {
+                command.clone()
+            } else {
+                part.text.clone()
+            };
+            let title = if command.is_empty() {
+                label.clone()
+            } else {
+                format!("Run {command}")
+            };
+            let args = part.args.clone();
+            div()
+                .id(part_id)
+                .class("chat-button")
+                .title(title)
+                .child(icons::icon(icons::PLAY).class("chat-button-icon"))
+                .child(span().class("chat-button-label").child(label))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if !command.is_empty() {
+                            this.run_extension_command_with_args(
+                                &command,
+                                args.clone(),
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    }),
+                )
+        }
+        "filetree" => div()
+            .id(part_id)
+            .class("chat-filetree")
+            .child(pre().class("chat-filetree-pre").child(part.text.clone())),
+        _ => div()
+            .id(part_id)
+            .class("chat-markdown chat-unknown")
+            .child(part.text.clone()),
+    }
 }
 
 fn render_markdown_doc(doc: &MarkdownDoc, cx: &mut Context<Workbench>) -> Div {
@@ -2247,6 +2266,11 @@ impl Workbench {
         self.chat_mode_menu_open = false;
         self.chat_model_menu_open = false;
         self.chat_context.clear();
+        self.inline_chat = InlineChatState::default();
+        self.inline_chat_request_ids.clear();
+        if self.focus == FocusArea::InlineChat {
+            self.focus = FocusArea::Editor;
+        }
     }
 
     pub(super) fn chat_open(&mut self, cx: &mut Context<Self>) {

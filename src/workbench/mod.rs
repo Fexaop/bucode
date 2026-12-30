@@ -13,6 +13,7 @@ mod editor;
 mod extensions;
 mod git;
 mod icons;
+mod inline_chat;
 mod keybindings;
 mod lsp;
 mod multicursor;
@@ -89,6 +90,7 @@ pub use chat::{
     ChatContextItem, ChatFollowup, ChatMessage, ChatMode, ChatPart, ChatParticipantEntry,
     ChatRole, ChatSession,
 };
+pub use inline_chat::InlineChatState;
 use crate::services::watcher::{FileWatcher, WatchCallback, WatchEvent};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -138,6 +140,7 @@ pub enum FocusArea {
     Terminal,
     DebugConsole,
     Chat,
+    InlineChat,
     ScmInput,
     Settings,
     Keybindings,
@@ -2955,6 +2958,11 @@ pub struct Workbench {
     pub chat_mode_menu_open: bool,
     pub chat_model_menu_open: bool,
     pub chat_context: Vec<ChatContextItem>,
+    /// Editor inline chat session, fully separate from panel chat state.
+    pub inline_chat: InlineChatState,
+    /// Bounded recent inline request ids so late extension events after
+    /// done/cancel/close are swallowed instead of routed to panel chat.
+    inline_chat_request_ids: Vec<i64>,
     ext_request_counter: i64,
     /// Transient "Running extension command" status keyed by request id.
     ext_command_status: Option<(i64, String)>,
@@ -3284,6 +3292,8 @@ impl Workbench {
             chat_mode_menu_open: false,
             chat_model_menu_open: false,
             chat_context: Vec::new(),
+            inline_chat: InlineChatState::default(),
+            inline_chat_request_ids: Vec::new(),
             ext_request_counter: 0,
             ext_command_status: None,
             ext_tree_request_counter: 0,
@@ -3514,6 +3524,11 @@ impl Workbench {
     fn remove_doc_everywhere(&mut self, idx: usize) {
         if idx >= self.docs.len() {
             return;
+        }
+        if self.inline_chat.open
+            && self.inline_chat.doc_path.as_ref() == self.inline_doc_key(idx).as_ref()
+        {
+            self.close_inline_chat_state();
         }
         self.forget_deferred_doc(idx);
         self.clear_doc_backup(idx);
@@ -9420,6 +9435,7 @@ impl Workbench {
                 | FocusArea::Find
                 | FocusArea::Search
                 | FocusArea::ExtensionsSearch
+                | FocusArea::InlineChat
                 | FocusArea::ScmInput
         );
         let mut extra = self.ext_context_keys.clone();

@@ -911,6 +911,7 @@ impl Workbench {
             FocusArea::Terminal => self.terminal_key(e, window, cx),
             FocusArea::DebugConsole => self.debug_console_key(e, window, cx),
             FocusArea::Chat => self.chat_key(e, window, cx),
+            FocusArea::InlineChat => self.inline_chat_key(e, window, cx),
             FocusArea::ScmInput => self.scm_key(e, window, cx),
             FocusArea::Settings => self.settings_key(e, cx),
             FocusArea::Keybindings => self.keybindings_key(e, cx),
@@ -5143,6 +5144,9 @@ impl Workbench {
             if let Some(popup) = self.render_hover_popup(cx) {
                 viewport = viewport.child(popup);
             }
+        }
+        if let Some(card) = self.render_inline_chat_card(idx, group, focused, cx) {
+            viewport = viewport.child(card);
         }
 
         viewport
