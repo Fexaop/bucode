@@ -1112,6 +1112,85 @@ pub(super) fn canonical_path_key(path: &Path) -> PathBuf {
     canonicalize_with_missing(path).unwrap_or_else(|_| lexical_normalize(path))
 }
 
+/// Paths whose open/closed state can affect a chat edit payload. File targets
+/// are matched exactly, while delete/rename targets also cover any open
+/// document beneath that path (a directory operation).
+#[derive(Clone, Debug, Default)]
+pub(super) struct ChatEditScope {
+    exact_paths: Vec<PathBuf>,
+    subtree_roots: Vec<PathBuf>,
+}
+
+impl ChatEditScope {
+    pub(super) fn from_payload(
+        edits: &[ExtWorkspaceTextEdit],
+        file_operations: &[ExtFileOperation],
+        root: Option<&Path>,
+    ) -> Self {
+        let mut scope = Self::default();
+        for edit in edits {
+            if let Some(key) = chat_edit_scope_key(&edit.path, root) {
+                push_unique_path(&mut scope.exact_paths, key);
+            }
+        }
+        for operation in file_operations {
+            match operation {
+                ExtFileOperation::Create { path, .. } => {
+                    if let Some(key) = chat_edit_scope_key(path, root) {
+                        push_unique_path(&mut scope.exact_paths, key);
+                    }
+                }
+                ExtFileOperation::Delete { path, .. } => {
+                    if let Some(key) = chat_edit_scope_key(path, root) {
+                        push_unique_path(&mut scope.subtree_roots, key);
+                    }
+                }
+                ExtFileOperation::Rename {
+                    old_path, new_path, ..
+                } => {
+                    if let Some(key) = chat_edit_scope_key(old_path, root) {
+                        push_unique_path(&mut scope.subtree_roots, key);
+                    }
+                    if let Some(key) = chat_edit_scope_key(new_path, root) {
+                        push_unique_path(&mut scope.subtree_roots, key);
+                    }
+                }
+            }
+        }
+        scope
+    }
+
+    pub(super) fn contains(&self, key: &Path) -> bool {
+        self.exact_paths.iter().any(|path| path == key)
+            || self
+                .subtree_roots
+                .iter()
+                .any(|root| key == root || key.starts_with(root))
+    }
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, key: PathBuf) {
+    if !list.iter().any(|existing| existing == &key) {
+        list.push(key);
+    }
+}
+
+fn chat_edit_scope_key(raw: &Path, root: Option<&Path>) -> Option<PathBuf> {
+    if raw.as_os_str().is_empty() {
+        return None;
+    }
+    let joined;
+    let candidate = if raw.is_absolute() {
+        raw
+    } else if let Some(root) = root {
+        joined = root.join(raw);
+        joined.as_path()
+    } else {
+        return None;
+    };
+    Some(canonical_path_key(candidate))
+}
+
 /// Resolve a workspace-relative or absolute path and ensure the resulting
 /// canonical path (including symlink resolution of existing ancestors) stays
 /// inside the workspace root.
@@ -5964,15 +6043,49 @@ impl Workbench {
     /// was received are verified first so a stale proposal cannot mutate an
     /// open document, a file op, or disk. The caller keeps failures local to
     /// the card instead of touching the global status message.
+    #[cfg(test)]
     pub(super) fn apply_chat_edit_payload(
         &mut self,
         edits: &[ExtWorkspaceTextEdit],
         file_operations: &[ExtFileOperation],
         base_versions: &[(PathBuf, u64)],
     ) -> Result<(), String> {
+        self.apply_chat_edit_payload_inner(edits, file_operations, base_versions, None)
+    }
+
+    /// Apply a chat edit card with the per-open-document identity snapshot
+    /// captured when the part arrived, so closed-and-reopened documents are
+    /// stale even when the new instance reuses the old version number.
+    pub(super) fn apply_chat_edit_payload_with_snapshot(
+        &mut self,
+        edits: &[ExtWorkspaceTextEdit],
+        file_operations: &[ExtFileOperation],
+        base_versions: &[(PathBuf, u64)],
+        base_instances: &[(PathBuf, u64)],
+    ) -> Result<(), String> {
+        self.apply_chat_edit_payload_inner(
+            edits,
+            file_operations,
+            base_versions,
+            Some(base_instances),
+        )
+    }
+
+    fn apply_chat_edit_payload_inner(
+        &mut self,
+        edits: &[ExtWorkspaceTextEdit],
+        file_operations: &[ExtFileOperation],
+        base_versions: &[(PathBuf, u64)],
+        base_instances: Option<&[(PathBuf, u64)]>,
+    ) -> Result<(), String> {
         if edits.is_empty() && file_operations.is_empty() {
             return Err("chat edit has no changes".to_string());
         }
+        let scope = ChatEditScope::from_payload(
+            edits,
+            file_operations,
+            self.workspace.root.as_deref(),
+        );
         for (key, expected_version) in base_versions {
             let open = self.docs.iter().find(|open| {
                 open.doc
@@ -5989,6 +6102,39 @@ impl Workbench {
             if open.doc.version != *expected_version {
                 return Err(format!(
                     "edit is stale: {} changed since it was proposed",
+                    key.display()
+                ));
+            }
+            if let Some(instances) = base_instances {
+                let Some((_, expected_instance)) =
+                    instances.iter().find(|(path, _)| path == key)
+                else {
+                    return Err(format!(
+                        "edit is stale: {} has no base snapshot",
+                        key.display()
+                    ));
+                };
+                if open.instance_id != *expected_instance {
+                    return Err(format!(
+                        "edit is stale: {} was closed and reopened since it was proposed",
+                        key.display()
+                    ));
+                }
+            }
+        }
+        // A document opened in the affected scope after the card was received
+        // was absent from the snapshot and must invalidate the proposal too.
+        for open in &self.docs {
+            let Some(path) = open.doc.path.as_ref() else {
+                continue;
+            };
+            let key = canonical_path_key(path);
+            if !scope.contains(&key) {
+                continue;
+            }
+            if !base_versions.iter().any(|(known, _)| known == &key) {
+                return Err(format!(
+                    "edit is stale: {} was opened after it was proposed",
                     key.display()
                 ));
             }

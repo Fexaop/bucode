@@ -208,14 +208,19 @@ impl OpenDoc {
         untitled: Option<String>,
         restore_token: Option<u64>,
     ) -> Self {
+        static NEXT_OPEN_DOC_INSTANCE: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
         let max_line_cols = compute_max_line_cols(&doc);
         let history_version = doc.version;
+        let instance_id = NEXT_OPEN_DOC_INSTANCE
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             doc,
             scroll_x,
             scroll_y,
             untitled,
             restore_token,
+            instance_id,
             backup_version: None,
             max_line_cols,
             minimap: None,
@@ -920,6 +925,10 @@ pub struct OpenDoc {
     /// Set while this is a deferred-restore placeholder awaiting its
     /// background load result. Cleared when the real document is installed.
     pub restore_token: Option<u64>,
+    /// Monotonic identity for this open-document instance. Chat edit cards
+    /// snapshot it so closing and reopening a file at the same version is
+    /// still detected as stale before applying.
+    pub(super) instance_id: u64,
     /// Document version captured in the hot-exit backup file, if one exists.
     pub(super) backup_version: Option<u64>,
     /// Cached maximum display width over the first 5,000 lines; clamp_scroll

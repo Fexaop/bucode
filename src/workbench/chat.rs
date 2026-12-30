@@ -16,7 +16,7 @@ use crate::services::exthost::{
     MAX_CHAT_PART_EDIT_URI_BYTES, MAX_CHAT_PART_FILE_OPS, MAX_CHAT_PART_PATH_BYTES,
 };
 
-use super::extensions::canonical_path_key;
+use super::extensions::{ChatEditScope, canonical_path_key};
 use super::icons;
 use super::{FocusArea, InlineChatState, Workbench, delete_word_backward, delete_word_forward};
 
@@ -751,6 +751,9 @@ pub struct ChatPart {
     /// Open-document versions captured when an edit part is received, so a
     /// later Apply can detect stale edits before mutating anything.
     pub base_versions: Vec<(PathBuf, u64)>,
+    /// Open-document instance identities captured alongside `base_versions`,
+    /// distinguishing a closed-and-reopened document with the same version.
+    pub(super) base_instances: Vec<(PathBuf, u64)>,
     /// Workbench-scoped id used to find this part across active/non-active
     /// sessions and inline chat without depending on a request id.
     pub(super) edit_id: Option<u64>,
@@ -772,6 +775,7 @@ impl std::fmt::Debug for ChatPart {
             .field("edit_status", &self.edit_status)
             .field("edit_error", &self.edit_error)
             .field("base_versions", &self.base_versions)
+            .field("base_instances", &self.base_instances)
             .field("edit_id", &self.edit_id)
             .field("markdown_cached", &self.markdown.is_some())
             .finish()
@@ -827,6 +831,7 @@ impl From<ExtChatPart> for ChatPart {
             edit_status: ChatEditStatus::Pending,
             edit_error: None,
             base_versions: Vec::new(),
+            base_instances: Vec::new(),
             edit_id: None,
             markdown: None,
         }
@@ -890,13 +895,17 @@ pub(super) fn validated_chat_part(part: ExtChatPart) -> Option<ChatPart> {
             return None;
         }
     } else {
-        if part.kind == "textEdit" {
-            let Some(uri) = part.uri.as_deref() else {
-                return None;
-            };
-            if !chat_edit_uri_within_bounds(uri) {
-                return None;
+        // Any present edit URI must be a bounded file target. textEdit also
+        // requires one; workspaceEdit may omit it, but must never silently
+        // truncate or accept a non-file URI.
+        match part.uri.as_deref() {
+            Some(uri) => {
+                if !chat_edit_uri_within_bounds(uri) {
+                    return None;
+                }
             }
+            None if part.kind == "textEdit" => return None,
+            None => {}
         }
         let mut text_bytes = 0usize;
         for edit in &part.edits {
@@ -2211,7 +2220,7 @@ fn render_chat_edit_part(
             div()
                 .id(format!("{part_id}-edit-file-{index}"))
                 .class("chat-edit-file")
-                .title(path.to_string_lossy().into_owned())
+                .title(display.clone())
                 .child(
                     div()
                         .class("chat-edit-file-head")
@@ -3133,64 +3142,48 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Capture current versions of open documents touched by an edit part.
-    /// Only open docs are recorded; unopened/outside paths are left to Apply's
+    /// Capture open-document versions touched by an edit part, including
+    /// open documents beneath directory delete/rename targets. Only open docs
+    /// are recorded; unopened/outside paths are left to Apply's
     /// workspace-containment and preflight checks. This is a cold receipt-path
     /// scan of a tiny bounded touched-path list (no document text copies).
+    #[cfg(test)]
     pub(super) fn capture_chat_edit_base_versions(
         &self,
         edits: &[ExtWorkspaceTextEdit],
         file_operations: &[ExtFileOperation],
     ) -> Vec<(PathBuf, u64)> {
-        let mut touched: Vec<&Path> =
-            Vec::with_capacity(edits.len() + file_operations.len() * 2);
-        for edit in edits {
-            touched.push(edit.path.as_path());
-        }
-        for operation in file_operations {
-            match operation {
-                ExtFileOperation::Create { path, .. }
-                | ExtFileOperation::Delete { path, .. } => touched.push(path.as_path()),
-                ExtFileOperation::Rename {
-                    old_path, new_path, ..
-                } => {
-                    touched.push(old_path.as_path());
-                    touched.push(new_path.as_path());
-                }
-            }
-        }
-        let root = self.workspace.root.as_deref();
+        self.capture_chat_edit_snapshot(edits, file_operations).0
+    }
+
+    /// Capture versions and per-instance open-document identities in the
+    /// payload's affected scope so Apply can reject stale, closed, reopened,
+    /// changed, and newly opened documents before mutating anything.
+    pub(super) fn capture_chat_edit_snapshot(
+        &self,
+        edits: &[ExtWorkspaceTextEdit],
+        file_operations: &[ExtFileOperation],
+    ) -> (Vec<(PathBuf, u64)>, Vec<(PathBuf, u64)>) {
+        let scope = ChatEditScope::from_payload(
+            edits,
+            file_operations,
+            self.workspace.root.as_deref(),
+        );
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut base_versions = Vec::new();
-        for raw in touched {
-            if raw.as_os_str().is_empty() {
-                continue;
-            }
-            // Validation requires absolute paths, but remain defensive about
-            // workspace-relative inputs from other internal callers.
-            let joined;
-            let candidate = if raw.is_absolute() {
-                raw
-            } else if let Some(root) = root {
-                joined = root.join(raw);
-                joined.as_path()
-            } else {
+        let mut base_instances = Vec::new();
+        for open in &self.docs {
+            let Some(path) = open.doc.path.as_ref() else {
                 continue;
             };
-            let key = canonical_path_key(candidate);
-            if !seen.insert(key.clone()) {
+            let key = canonical_path_key(path);
+            if !scope.contains(&key) || !seen.insert(key.clone()) {
                 continue;
             }
-            if let Some(open) = self.docs.iter().find(|open| {
-                open.doc
-                    .path
-                    .as_ref()
-                    .is_some_and(|path| canonical_path_key(path) == key)
-            }) {
-                base_versions.push((key, open.doc.version));
-            }
+            base_versions.push((key.clone(), open.doc.version));
+            base_instances.push((key, open.instance_id));
         }
-        base_versions
+        (base_versions, base_instances)
     }
 
     fn chat_edit_part_mut(&mut self, edit_id: u64) -> Option<&mut ChatPart> {
@@ -3226,14 +3219,19 @@ impl Workbench {
                 part.edits.clone(),
                 part.file_operations.clone(),
                 part.base_versions.clone(),
+                part.base_instances.clone(),
             ))
         });
-        let Some((edits, file_operations, base_versions)) = payload else {
+        let Some((edits, file_operations, base_versions, base_instances)) = payload else {
             cx.notify();
             return;
         };
-        let result =
-            self.apply_chat_edit_payload(&edits, &file_operations, &base_versions);
+        let result = self.apply_chat_edit_payload_with_snapshot(
+            &edits,
+            &file_operations,
+            &base_versions,
+            &base_instances,
+        );
         if let Some(part) = self.chat_edit_part_mut(edit_id) {
             if part.edit_status == ChatEditStatus::Pending {
                 match result {
@@ -3299,10 +3297,12 @@ impl Workbench {
             {
                 return;
             }
-            part.base_versions = self.capture_chat_edit_base_versions(
+            let (base_versions, base_instances) = self.capture_chat_edit_snapshot(
                 &part.edits,
                 &part.file_operations,
             );
+            part.base_versions = base_versions;
+            part.base_instances = base_instances;
             self.chat_edit_counter = self.chat_edit_counter.saturating_add(1);
             part.edit_id = Some(self.chat_edit_counter);
             part.edit_status = ChatEditStatus::Pending;
@@ -3357,7 +3357,9 @@ impl Workbench {
         error: Option<String>,
         cancelled: bool,
     ) {
+        let mut matched_panel_request = false;
         if let Some(msg) = self.chat_message_mut_by_request(request_id) {
+            matched_panel_request = true;
             msg.pending = false;
             if cancelled {
                 transition_pending_chat_edits(
@@ -3390,15 +3392,20 @@ impl Workbench {
                 msg.followups.clear();
             }
         }
-        if self.chat_active_request == Some(request_id) {
+        let active_matched = self.chat_active_request == Some(request_id);
+        if active_matched {
             self.chat_active_request = None;
         }
+        let mut parked_active_matched = false;
         for session in self.chat_sessions.iter_mut() {
             if session.active_request == Some(request_id) {
                 session.active_request = None;
+                parked_active_matched = true;
             }
         }
-        if cancelled {
+        // Late events for an evicted inline request id must not touch the
+        // panel's status message when they match no panel request.
+        if cancelled && (matched_panel_request || active_matched || parked_active_matched) {
             self.status_message = Some("Chat request cancelled".to_string());
         }
     }
@@ -5131,6 +5138,33 @@ fn main() {}
             assert!(validated_chat_part(bad).is_none());
         }
 
+        // workspaceEdit validates any present URI with the same file-target
+        // policy: non-file and oversized URIs drop the whole part instead of
+        // truncating or accepting it.
+        let oversized_uri = format!("file:///{}", "a".repeat(MAX_CHAT_PART_EDIT_URI_BYTES));
+        for uri in [
+            "untitled:Untitled-1".to_string(),
+            "vscode://remote/file.rs".to_string(),
+            "relative/file.rs".to_string(),
+            "file://".to_string(),
+            oversized_uri,
+        ] {
+            let bad = ExtChatPart {
+                kind: "workspaceEdit".to_string(),
+                uri: Some(uri),
+                edits: vec![edit.clone()],
+                ..Default::default()
+            };
+            assert!(validated_chat_part(bad).is_none());
+        }
+        assert!(validated_chat_part(ExtChatPart {
+            kind: "workspaceEdit".to_string(),
+            uri: Some(chat_file_uri(&edit_path)),
+            edits: vec![edit.clone()],
+            ..Default::default()
+        })
+        .is_some());
+
         // Empty edit parts, including an isDone-only marker, are skipped.
         for kind in ["textEdit", "workspaceEdit"] {
             let empty = ExtChatPart {
@@ -5240,6 +5274,90 @@ fn main() {}
             &[],
         );
         assert_eq!(base, vec![(key, version)]);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn chat_edit_base_versions_capture_directory_targets() {
+        let cfg = temp_config("edit-base-dir");
+        let root = cfg.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let src = root.join("src");
+        let nested = src.join("nested");
+        let moved = root.join("moved");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&moved).unwrap();
+        let a = nested.join("a.rs");
+        let b = src.join("b.rs");
+        let other = root.join("other.rs");
+        let existing = moved.join("existing.rs");
+        for (path, text) in [
+            (&a, "a\n"),
+            (&b, "b\n"),
+            (&other, "other\n"),
+            (&existing, "existing\n"),
+        ] {
+            std::fs::write(path, text).unwrap();
+        }
+        let mut wb = Workbench::new_with_config(Some(&root), Some(cfg.join("config")));
+        wb.load_file(&a);
+        wb.load_file(&b);
+        wb.load_file(&other);
+        wb.load_file(&existing);
+        let key = |path: &Path| canonical_path_key(path);
+        let version = |path: &Path| {
+            wb.docs
+                .iter()
+                .find(|open| {
+                    open.doc
+                        .path
+                        .as_ref()
+                        .is_some_and(|open_path| canonical_path_key(open_path) == path)
+                })
+                .unwrap()
+                .doc
+                .version
+        };
+        let key_a = key(&a);
+        let key_b = key(&b);
+        let key_existing = key(&existing);
+
+        // Directory Delete captures every open document under the target.
+        let delete = wb.capture_chat_edit_base_versions(
+            &[],
+            &[ExtFileOperation::Delete {
+                path: src.clone(),
+                recursive: true,
+                ignore_if_not_exists: false,
+            }],
+        );
+        assert_eq!(
+            delete,
+            vec![
+                (key_a.clone(), version(&key_a)),
+                (key_b.clone(), version(&key_b)),
+            ]
+        );
+
+        // Directory Rename covers open documents under both old and new paths.
+        let rename = wb.capture_chat_edit_base_versions(
+            &[],
+            &[ExtFileOperation::Rename {
+                old_path: src.clone(),
+                new_path: moved.clone(),
+                overwrite: false,
+                ignore_if_exists: false,
+            }],
+        );
+        assert_eq!(
+            rename,
+            vec![
+                (key_a.clone(), version(&key_a)),
+                (key_b.clone(), version(&key_b)),
+                (key_existing.clone(), version(&key_existing)),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
@@ -5448,6 +5566,429 @@ fn main() {}
     }
 
     #[test]
+    fn chat_edit_directory_ops_reject_changed_open_docs() {
+        let cfg = temp_config("edit-dir-stale");
+        let root = cfg.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let src = root.join("src");
+        let nested = src.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("demo.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let moved = root.join("moved");
+        let config = cfg.join("config");
+
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(900.0), px(650.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(Some(&root), Some(config.clone())))
+                })
+                .unwrap();
+            h.root()
+                .update(cx, |wb, cx| {
+                    wb.load_file(&file);
+                    wb.status_message = Some("global status stays".to_string());
+                    let key = canonical_path_key(&file);
+
+                    // Directory Delete captures the open doc under its target
+                    // and rejects once that doc changes after receipt.
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        201,
+                    ));
+                    wb.on_chat_part(
+                        201,
+                        ExtChatPart {
+                            kind: "workspaceEdit".to_string(),
+                            file_operations: vec![ExtFileOperation::Delete {
+                                path: src.clone(),
+                                recursive: true,
+                                ignore_if_not_exists: false,
+                            }],
+                            ..Default::default()
+                        },
+                    );
+                    let card = &wb.chat_messages[0].parts[0];
+                    assert_eq!(
+                        card.base_versions,
+                        vec![(key.clone(), wb.docs[0].doc.version)]
+                    );
+                    assert_eq!(card.base_instances.len(), 1);
+                    let delete_id = card.edit_id.unwrap();
+                    wb.docs[0].doc.apply_edit(
+                        crate::model::document::Position::new(0, 0),
+                        crate::model::document::Position::new(0, 0),
+                        "// changed\n",
+                    );
+                    let changed = wb.docs[0].doc.text();
+                    wb.apply_chat_edit(delete_id, cx);
+                    let card = &wb.chat_messages[0].parts[0];
+                    assert_eq!(card.edit_status, ChatEditStatus::Failed);
+                    assert!(card
+                        .edit_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("changed since it was proposed")));
+                    assert_eq!(wb.docs[0].doc.text(), changed);
+                    assert!(src.is_dir());
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {}\n");
+                    assert_eq!(
+                        wb.status_message.as_deref(),
+                        Some("global status stays")
+                    );
+
+                    // Directory Rename rejects the same stale condition and
+                    // leaves both old and destination paths untouched.
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        202,
+                    ));
+                    wb.on_chat_part(
+                        202,
+                        ExtChatPart {
+                            kind: "workspaceEdit".to_string(),
+                            file_operations: vec![ExtFileOperation::Rename {
+                                old_path: src.clone(),
+                                new_path: moved.clone(),
+                                overwrite: false,
+                                ignore_if_exists: false,
+                            }],
+                            ..Default::default()
+                        },
+                    );
+                    let card = &wb.chat_messages[1].parts[0];
+                    assert_eq!(
+                        card.base_versions,
+                        vec![(key, wb.docs[0].doc.version)]
+                    );
+                    let rename_id = card.edit_id.unwrap();
+                    wb.docs[0].doc.apply_edit(
+                        crate::model::document::Position::new(0, 0),
+                        crate::model::document::Position::new(0, 0),
+                        "// changed again\n",
+                    );
+                    let changed_again = wb.docs[0].doc.text();
+                    wb.apply_chat_edit(rename_id, cx);
+                    let card = &wb.chat_messages[1].parts[0];
+                    assert_eq!(card.edit_status, ChatEditStatus::Failed);
+                    assert!(card
+                        .edit_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("changed since it was proposed")));
+                    assert_eq!(wb.docs[0].doc.text(), changed_again);
+                    assert!(src.is_dir());
+                    assert!(!moved.exists());
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {}\n");
+                    assert_eq!(
+                        wb.status_message.as_deref(),
+                        Some("global status stays")
+                    );
+                });
+        });
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn chat_edit_rejects_reopened_document_at_same_version() {
+        let cfg = temp_config("edit-reopen");
+        let root = cfg.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let file = root.join("demo.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let config = cfg.join("config");
+
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(900.0), px(650.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(Some(&root), Some(config.clone())))
+                })
+                .unwrap();
+            h.root()
+                .update(cx, |wb, cx| {
+                    wb.load_file(&file);
+                    assert_eq!(wb.docs[0].doc.version, 0);
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        301,
+                    ));
+                    wb.on_chat_part(
+                        301,
+                        ExtChatPart {
+                            kind: "textEdit".to_string(),
+                            uri: Some(chat_file_uri(&file)),
+                            edits: vec![chat_ext_edit(&file, (0, 0), (0, 2), "pub ")],
+                            ..Default::default()
+                        },
+                    );
+                    let card = &wb.chat_messages[0].parts[0];
+                    assert_eq!(card.base_versions.len(), 1);
+                    assert_eq!(card.base_versions[0].1, 0);
+                    assert_eq!(card.base_instances.len(), 1);
+                    let id = card.edit_id.unwrap();
+
+                    // Close and reopen: a fresh open-document instance at the
+                    // same version 0 must still invalidate the card.
+                    wb.docs.clear();
+                    wb.active = None;
+                    wb.load_file(&file);
+                    assert_eq!(wb.docs.len(), 1);
+                    assert_eq!(wb.docs[0].doc.version, 0);
+
+                    wb.apply_chat_edit(id, cx);
+                    let card = &wb.chat_messages[0].parts[0];
+                    assert_eq!(card.edit_status, ChatEditStatus::Failed);
+                    assert!(card
+                        .edit_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("closed and reopened")));
+                    assert_eq!(wb.docs[0].doc.text(), "fn main() {}\n");
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {}\n");
+                });
+        });
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn chat_edit_rejects_documents_opened_after_receipt_in_scope() {
+        let cfg = temp_config("edit-new-open");
+        let root = cfg.join("ws");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let root = root.canonicalize().unwrap();
+        let src = root.join("src");
+        let a = src.join("a.rs");
+        let demo = root.join("demo.rs");
+        let other = root.join("other.rs");
+        let new_file = root.join("new.rs");
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&demo, "fn main() {}\n").unwrap();
+        std::fs::write(&other, "other\n").unwrap();
+        let config = cfg.join("config");
+
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(900.0), px(650.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(Some(&root), Some(config.clone())))
+                })
+                .unwrap();
+            h.root()
+                .update(cx, |wb, cx| {
+                    // Exact Create target opened after receipt: rejected
+                    // before overwriting the newly opened file.
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        401,
+                    ));
+                    wb.on_chat_part(
+                        401,
+                        ExtChatPart {
+                            kind: "workspaceEdit".to_string(),
+                            file_operations: vec![ExtFileOperation::Create {
+                                path: new_file.clone(),
+                                overwrite: true,
+                                ignore_if_exists: false,
+                            }],
+                            ..Default::default()
+                        },
+                    );
+                    let id = wb.chat_messages[0].parts[0].edit_id.unwrap();
+                    assert!(wb.chat_messages[0].parts[0].base_versions.is_empty());
+                    std::fs::write(&new_file, "keep\n").unwrap();
+                    wb.load_file(&new_file);
+                    wb.apply_chat_edit(id, cx);
+                    let card = &wb.chat_messages[0].parts[0];
+                    assert_eq!(card.edit_status, ChatEditStatus::Failed);
+                    assert!(card
+                        .edit_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("opened after it was proposed")));
+                    assert_eq!(std::fs::read_to_string(&new_file).unwrap(), "keep\n");
+                    assert_eq!(wb.docs[0].doc.text(), "keep\n");
+
+                    // Subtree Delete target opened after receipt: rejected
+                    // before deleting the directory.
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        402,
+                    ));
+                    wb.on_chat_part(
+                        402,
+                        ExtChatPart {
+                            kind: "workspaceEdit".to_string(),
+                            file_operations: vec![ExtFileOperation::Delete {
+                                path: src.clone(),
+                                recursive: true,
+                                ignore_if_not_exists: false,
+                            }],
+                            ..Default::default()
+                        },
+                    );
+                    let id = wb.chat_messages[1].parts[0].edit_id.unwrap();
+                    assert!(wb.chat_messages[1].parts[0].base_versions.is_empty());
+                    wb.load_file(&a);
+                    wb.apply_chat_edit(id, cx);
+                    let card = &wb.chat_messages[1].parts[0];
+                    assert_eq!(card.edit_status, ChatEditStatus::Failed);
+                    assert!(card
+                        .edit_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("opened after it was proposed")));
+                    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\n");
+                    assert!(src.is_dir());
+                    assert_eq!(wb.docs[1].doc.text(), "a\n");
+
+                    // A document opened outside the payload scope does not
+                    // block a valid edit.
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        403,
+                    ));
+                    wb.on_chat_part(
+                        403,
+                        ExtChatPart {
+                            kind: "textEdit".to_string(),
+                            uri: Some(chat_file_uri(&demo)),
+                            edits: vec![chat_ext_edit(&demo, (0, 0), (0, 2), "pub ")],
+                            ..Default::default()
+                        },
+                    );
+                    let id = wb.chat_messages[2].parts[0].edit_id.unwrap();
+                    wb.load_file(&other);
+                    wb.apply_chat_edit(id, cx);
+                    assert_eq!(
+                        wb.chat_messages[2].parts[0].edit_status,
+                        ChatEditStatus::Applied
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(&demo).unwrap(),
+                        "pub  main() {}\n"
+                    );
+                    assert_eq!(std::fs::read_to_string(&other).unwrap(), "other\n");
+                });
+        });
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn chat_edit_directory_rename_applies_and_groups_undo_once() {
+        let cfg = temp_config("edit-dir-rename");
+        let root = cfg.join("ws");
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("nested")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let src = root.join("src");
+        let file = src.join("nested").join("demo.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let moved = root.join("moved");
+        let moved_file = moved.join("nested").join("demo.rs");
+        let config = cfg.join("config");
+
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(900.0), px(650.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(Some(&root), Some(config.clone())))
+                })
+                .unwrap();
+            h.root()
+                .update(cx, |wb, cx| {
+                    wb.load_file(&file);
+                    wb.status_message = Some("global status stays".to_string());
+                    wb.chat_messages.push(ChatMessage::assistant(
+                        "acme.chat".to_string(),
+                        None,
+                        501,
+                    ));
+                    wb.on_chat_part(
+                        501,
+                        ExtChatPart {
+                            kind: "workspaceEdit".to_string(),
+                            file_operations: vec![ExtFileOperation::Rename {
+                                old_path: src.clone(),
+                                new_path: moved.clone(),
+                                overwrite: false,
+                                ignore_if_exists: false,
+                            }],
+                            edits: vec![
+                                chat_ext_edit(&file, (0, 0), (0, 0), "pub "),
+                                chat_ext_edit(&file, (0, 3), (0, 7), "main2"),
+                            ],
+                            ..Default::default()
+                        },
+                    );
+                    let card = &wb.chat_messages[0].parts[0];
+                    assert_eq!(
+                        card.base_versions,
+                        vec![(canonical_path_key(&file), wb.docs[0].doc.version)]
+                    );
+                    assert_eq!(card.base_instances.len(), 1);
+                    let id = card.edit_id.unwrap();
+
+                    wb.apply_chat_edit(id, cx);
+                    assert_eq!(
+                        wb.chat_messages[0].parts[0].edit_status,
+                        ChatEditStatus::Applied
+                    );
+                    assert!(wb.chat_messages[0].parts[0].edit_error.is_none());
+                    assert_eq!(wb.docs.len(), 1);
+                    assert_eq!(
+                        wb.docs[0].doc.path.as_deref(),
+                        Some(moved_file.as_path())
+                    );
+                    assert_eq!(wb.docs[0].doc.text(), "pub fn main2() {}\n");
+                    assert!(!src.exists());
+                    assert_eq!(
+                        std::fs::read_to_string(&moved_file).unwrap(),
+                        "fn main() {}\n"
+                    );
+                    assert_eq!(
+                        wb.status_message.as_deref(),
+                        Some("global status stays")
+                    );
+                    // Both text edits in one chat edit form one undo step.
+                    assert!(wb.docs[0].doc.undo());
+                    assert_eq!(wb.docs[0].doc.text(), "fn main() {}\n");
+                    assert!(!wb.docs[0].doc.undo());
+                });
+        });
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
     fn chat_edit_done_only_changes_pending_cards() {
         let cfg = temp_config("edit-done");
         let path = PathBuf::from("/tmp/bucode-chat-edit-done/demo.rs");
@@ -5469,7 +6010,12 @@ fn main() {}
             .collect();
         assert_eq!(ids.len(), 2);
         wb.chat_messages[0].parts[0].edit_status = ChatEditStatus::Applied;
+        wb.status_message = Some("global status stays".to_string());
         wb.on_chat_done(7, true, None, true);
+        assert_eq!(
+            wb.status_message.as_deref(),
+            Some("Chat request cancelled")
+        );
         let find = |wb: &Workbench, id: u64| -> ChatEditStatus {
             wb.chat_messages[0]
                 .parts
@@ -5508,6 +6054,24 @@ fn main() {}
         assert_eq!(failed.edit_status, ChatEditStatus::Failed);
         assert_eq!(failed.edit_error.as_deref(), Some("backend error"));
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn chat_edit_display_path_sanitizes_control_chars_and_shortens() {
+        let root = Path::new("/tmp/bucode-ws");
+        let path = Path::new("/tmp/bucode-ws/src/\u{1b}[31mevil\nname.rs");
+        let display = chat_edit_display_path(path, Some(root));
+        assert_eq!(display, "src/ [31mevil name.rs");
+        assert!(!display.chars().any(char::is_control));
+
+        let long = format!("/tmp/bucode-ws/{}", "a".repeat(400));
+        let shortened = chat_edit_display_path(Path::new(&long), Some(root));
+        assert!(shortened.ends_with('\u{2026}'));
+        assert!(shortened.chars().count() <= 241);
+
+        let display = chat_edit_display_path(Path::new("/outside/\u{7f}dir/file.rs"), None);
+        assert_eq!(display, "/outside/ dir/file.rs");
+        assert!(!display.chars().any(char::is_control));
     }
 
     #[test]

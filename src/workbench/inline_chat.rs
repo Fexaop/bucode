@@ -393,10 +393,12 @@ impl Workbench {
             if self.inline_chat.parts.len() >= MAX_CHAT_PARTS {
                 return;
             }
-            part.base_versions = self.capture_chat_edit_base_versions(
+            let (base_versions, base_instances) = self.capture_chat_edit_snapshot(
                 &part.edits,
                 &part.file_operations,
             );
+            part.base_versions = base_versions;
+            part.base_instances = base_instances;
             self.chat_edit_counter = self.chat_edit_counter.saturating_add(1);
             part.edit_id = Some(self.chat_edit_counter);
             part.edit_status = ChatEditStatus::Pending;
@@ -881,6 +883,8 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::exthost::ExtHostEvent;
+    use crate::workbench::{ChatMessage, ChatRole};
 
     fn participant(id: &str, name: &str, full_name: &str, commands: &[&str]) -> ChatParticipantEntry {
         ChatParticipantEntry {
@@ -1111,6 +1115,111 @@ mod tests {
                         wb.status_message.as_deref(),
                         Some("global status stays")
                     );
+                });
+        });
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn inline_evicted_request_late_done_does_not_touch_panel_or_status() {
+        let cfg = std::env::temp_dir().join(format!(
+            "bucode-inline-evict-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let config = cfg.join("config");
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(900.0), px(650.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(None, Some(config.clone())))
+                })
+                .unwrap();
+            h.root()
+                .update(cx, |wb, cx| {
+                    let base = 5000i64;
+                    for offset in 0..=MAX_INLINE_KNOWN_REQUESTS as i64 {
+                        wb.record_inline_chat_request(base + offset);
+                    }
+                    let evicted = base;
+                    let newest = base + MAX_INLINE_KNOWN_REQUESTS as i64;
+                    assert!(!wb.is_inline_chat_request(evicted));
+                    assert!(wb.is_inline_chat_request(newest));
+
+                    wb.inline_chat.open = true;
+                    wb.inline_chat.request_id = Some(newest);
+                    wb.inline_chat.pending = true;
+                    wb.inline_chat
+                        .parts
+                        .push(ChatPart::from_text("markdown", "inline stays"));
+                    wb.chat_messages.push(ChatMessage {
+                        role: ChatRole::Assistant,
+                        participant: Some("acme.chat".to_string()),
+                        command: None,
+                        parts: vec![ChatPart::from_text("markdown", "panel stays")],
+                        pending: true,
+                        request_id: Some(7),
+                        error: None,
+                        followups: Vec::new(),
+                    });
+                    wb.chat_active_request = Some(7);
+                    wb.status_message = Some("global status stays".to_string());
+
+                    wb.on_exthost_event(
+                        ExtHostEvent::ChatDone {
+                            request_id: evicted,
+                            ok: false,
+                            error: Some("late inline failure".to_string()),
+                            cancelled: true,
+                            metadata: serde_json::Value::Null,
+                        },
+                        cx,
+                    );
+
+                    // After eviction the late inline done falls through to
+                    // panel routing, matches no panel request, and is inert.
+                    assert_eq!(
+                        wb.status_message.as_deref(),
+                        Some("global status stays")
+                    );
+                    assert_eq!(wb.chat_messages.len(), 1);
+                    assert!(wb.chat_messages[0].pending);
+                    assert_eq!(wb.chat_messages[0].parts[0].text, "panel stays");
+                    assert_eq!(wb.chat_active_request, Some(7));
+                    assert!(wb.inline_chat.open);
+                    assert_eq!(wb.inline_chat.request_id, Some(newest));
+                    assert!(wb.inline_chat.pending);
+                    assert_eq!(wb.inline_chat.parts[0].text, "inline stays");
+
+                    // A matched panel completion still updates panel state and
+                    // the status message.
+                    wb.on_exthost_event(
+                        ExtHostEvent::ChatDone {
+                            request_id: 7,
+                            ok: true,
+                            error: None,
+                            cancelled: true,
+                            metadata: serde_json::Value::Null,
+                        },
+                        cx,
+                    );
+                    assert_eq!(
+                        wb.status_message.as_deref(),
+                        Some("Chat request cancelled")
+                    );
+                    assert!(!wb.chat_messages[0].pending);
+                    assert!(wb.chat_messages[0]
+                        .parts
+                        .iter()
+                        .any(|part| part.kind == "progress" && part.text == "Cancelled"));
+                    assert_eq!(wb.chat_active_request, None);
                 });
         });
         let _ = std::fs::remove_dir_all(&cfg);
