@@ -11,6 +11,7 @@ use crate::model::diff::{
     DiffCell, DiffRowKind, InlineSpan, LineDiff, MergeChoice, MergeDocument, MergeSegment,
     MergeSegmentKind,
 };
+use crate::model::git;
 
 use super::icons;
 use super::{FocusArea, LINE_H, Workbench};
@@ -20,6 +21,25 @@ const DIFF_TOOLBAR_H: f32 = 36.0;
 const DIFF_HEADER_H: f32 = 24.0;
 const MERGE_TOOLBAR_H: f32 = 36.0;
 const MERGE_HEADER_H: f32 = 24.0;
+
+/// Which Git partial-staging operation a diff editor is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitDiffMode {
+    /// Index (left) vs working tree (right): stage or revert hunks.
+    StageWorking,
+    /// HEAD (left) vs index (right): unstage hunks.
+    UnstageStaged,
+}
+
+/// Git context attached to a diff opened from the Source Control panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitDiffContext {
+    pub repo_root: PathBuf,
+    pub rel_path: PathBuf,
+    pub mode: GitDiffMode,
+    /// True when the left side has no blob (untracked or newly added file).
+    pub old_is_null: bool,
+}
 
 /// State for a single diff editor tab.
 #[derive(Clone, Debug)]
@@ -36,6 +56,8 @@ pub struct DiffEditorState {
     pub active_hunk: usize,
     pub inline: bool,
     pub scroll_y: f32,
+    /// Set when this diff was opened from Source Control for partial staging.
+    pub git: Option<GitDiffContext>,
 }
 
 impl DiffEditorState {
@@ -61,6 +83,7 @@ impl DiffEditorState {
             active_hunk: 0,
             inline: false,
             scroll_y: 0.0,
+            git: None,
         }
     }
 
@@ -471,6 +494,253 @@ impl Workbench {
         ));
         self.focus = FocusArea::Diff;
         cx.notify();
+    }
+
+    /// Open the working-tree change for a Source Control path: index (left)
+    /// against the file on disk (right), with hunk stage/revert actions.
+    pub fn open_git_working_diff(
+        &mut self,
+        root: &Path,
+        rel_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let top = match git::repo_root(root) {
+            Ok(top) => top,
+            Err(err) => {
+                self.status_message = Some(err);
+                cx.notify();
+                return false;
+            }
+        };
+        let index = match git::index_file(&top, rel_path) {
+            Ok(index) => index,
+            Err(err) => {
+                self.status_message = Some(err);
+                cx.notify();
+                return false;
+            }
+        };
+        let working = std::fs::read_to_string(top.join(rel_path)).unwrap_or_default();
+        let old_is_null = index.is_none();
+        let left_text = index.unwrap_or_default();
+        self.clear_other_global_views_for_diff();
+        let mut state = DiffEditorState::new(
+            format!("{} (Index)", rel_path.display()),
+            left_text,
+            None,
+            format!("{} (Working Tree)", rel_path.display()),
+            working,
+            Some(top.join(rel_path)),
+        );
+        state.git = Some(GitDiffContext {
+            repo_root: top,
+            rel_path: rel_path.to_path_buf(),
+            mode: GitDiffMode::StageWorking,
+            old_is_null,
+        });
+        self.diff_editor = Some(state);
+        self.focus = FocusArea::Diff;
+        cx.notify();
+        true
+    }
+
+    /// Open the staged change for a Source Control path: HEAD (left) against
+    /// the index (right), with hunk unstage actions.
+    pub fn open_git_staged_diff(
+        &mut self,
+        root: &Path,
+        rel_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let top = match git::repo_root(root) {
+            Ok(top) => top,
+            Err(err) => {
+                self.status_message = Some(err);
+                cx.notify();
+                return false;
+            }
+        };
+        let head = match git::head_file(&top, rel_path) {
+            Ok(head) => head,
+            Err(err) => {
+                self.status_message = Some(err);
+                cx.notify();
+                return false;
+            }
+        };
+        let index = match git::index_file(&top, rel_path) {
+            Ok(index) => index,
+            Err(err) => {
+                self.status_message = Some(err);
+                cx.notify();
+                return false;
+            }
+        };
+        let old_is_null = head.is_none();
+        let left_text = head.unwrap_or_default();
+        let right_text = index.unwrap_or_default();
+        self.clear_other_global_views_for_diff();
+        let mut state = DiffEditorState::new(
+            format!("{} (HEAD)", rel_path.display()),
+            left_text,
+            None,
+            format!("{} (Index)", rel_path.display()),
+            right_text,
+            None,
+        );
+        state.git = Some(GitDiffContext {
+            repo_root: top,
+            rel_path: rel_path.to_path_buf(),
+            mode: GitDiffMode::UnstageStaged,
+            old_is_null,
+        });
+        self.diff_editor = Some(state);
+        self.focus = FocusArea::Diff;
+        cx.notify();
+        true
+    }
+
+    fn reopen_git_diff(
+        &mut self,
+        context: &GitDiffContext,
+        active_hunk: usize,
+        cx: &mut Context<Self>,
+    ) {
+        match context.mode {
+            GitDiffMode::StageWorking => {
+                self.open_git_working_diff(&context.repo_root, &context.rel_path, cx);
+            }
+            GitDiffMode::UnstageStaged => {
+                self.open_git_staged_diff(&context.repo_root, &context.rel_path, cx);
+            }
+        }
+        if let Some(editor) = self.diff_editor.as_mut() {
+            if !editor.diff.hunks.is_empty() {
+                editor.active_hunk = active_hunk.min(editor.diff.hunks.len() - 1);
+            }
+        }
+        cx.notify();
+    }
+
+    fn git_diff_patch_labels(context: &GitDiffContext) -> (String, String) {
+        let rel = context.rel_path.display();
+        let old = if context.old_is_null {
+            "/dev/null".to_string()
+        } else {
+            format!("a/{rel}")
+        };
+        (old, format!("b/{rel}"))
+    }
+
+    /// Stage the active hunk into the Git index.
+    pub fn diff_stage_hunk(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.diff_editor.as_ref() else {
+            return;
+        };
+        let Some(context) = editor.git.clone() else {
+            self.status_message = Some("Open a Source Control diff to stage hunks".into());
+            cx.notify();
+            return;
+        };
+        if context.mode != GitDiffMode::StageWorking {
+            self.status_message = Some("This diff cannot stage hunks".into());
+            cx.notify();
+            return;
+        }
+        let active = editor.active_hunk;
+        let (old_label, new_label) = Self::git_diff_patch_labels(&context);
+        let Some(patch) = editor
+            .diff
+            .hunk_patch(active, &old_label, &new_label, 3)
+        else {
+            self.status_message = Some("No difference to stage".into());
+            cx.notify();
+            return;
+        };
+        match git::stage_patch(&context.repo_root, &patch) {
+            Ok(message) => {
+                self.status_message = Some(message);
+                self.reopen_git_diff(&context, active, cx);
+                self.refresh_git(cx);
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Stage hunk failed: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Unstage the active hunk from the Git index.
+    pub fn diff_unstage_hunk(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.diff_editor.as_ref() else {
+            return;
+        };
+        let Some(context) = editor.git.clone() else {
+            self.status_message = Some("Open a staged Source Control diff to unstage hunks".into());
+            cx.notify();
+            return;
+        };
+        if context.mode != GitDiffMode::UnstageStaged {
+            self.status_message = Some("This diff cannot unstage hunks".into());
+            cx.notify();
+            return;
+        }
+        let active = editor.active_hunk;
+        let (old_label, new_label) = Self::git_diff_patch_labels(&context);
+        let Some(patch) = editor
+            .diff
+            .hunk_patch(active, &old_label, &new_label, 3)
+        else {
+            self.status_message = Some("No difference to unstage".into());
+            cx.notify();
+            return;
+        };
+        match git::unstage_patch(&context.repo_root, &patch) {
+            Ok(message) => {
+                self.status_message = Some(message);
+                self.reopen_git_diff(&context, active, cx);
+                self.refresh_git(cx);
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Unstage hunk failed: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Revert the active hunk in the working tree back to the index version.
+    pub fn diff_revert_hunk(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.diff_editor.as_mut() else {
+            return;
+        };
+        let Some(context) = editor.git.clone() else {
+            self.status_message = Some("Open a Source Control diff to revert hunks".into());
+            cx.notify();
+            return;
+        };
+        if context.mode != GitDiffMode::StageWorking {
+            self.status_message = Some("This diff cannot revert hunks".into());
+            cx.notify();
+            return;
+        }
+        let active = editor.active_hunk;
+        let Some(updated) = editor.diff.accept_hunk_into_right(active) else {
+            self.status_message = Some("No difference to revert".into());
+            cx.notify();
+            return;
+        };
+        let path = context.repo_root.join(&context.rel_path);
+        match std::fs::write(&path, updated) {
+            Ok(()) => {
+                self.status_message = Some(format!("Reverted hunk in {}", context.rel_path.display()));
+                self.reopen_git_diff(&context, active, cx);
+                self.refresh_git(cx);
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Revert hunk failed: {err}"));
+                cx.notify();
+            }
+        }
     }
 
     /// Open a three-way merge editor from `PATH1 PATH2 BASE RESULT`.
@@ -919,6 +1189,7 @@ impl Workbench {
         let right_dirty = editor.right_dirty();
         let left_label = editor.left_label.clone();
         let right_label = editor.right_label.clone();
+        let git_mode = editor.git.as_ref().map(|context| context.mode);
         let title = format!("Diff: {left_label} ↔ {right_label}");
         let info = if editor.diff.truncated {
             "Diff truncated (file too large)".to_string()
@@ -964,7 +1235,36 @@ impl Workbench {
                     .title("Apply the right side of the current change to the left")
                     .on_click(cx.listener(|this, _, _, cx| this.diff_accept_right_into_left(cx)))
                     .child("Accept Right"),
-            )
+            );
+        let toolbar = match git_mode {
+            Some(GitDiffMode::StageWorking) => toolbar
+                .child(
+                    div()
+                        .id("diff-stage-hunk")
+                        .class("diff-btn")
+                        .title("Stage the current hunk")
+                        .on_click(cx.listener(|this, _, _, cx| this.diff_stage_hunk(cx)))
+                        .child("Stage Hunk"),
+                )
+                .child(
+                    div()
+                        .id("diff-revert-hunk")
+                        .class("diff-btn")
+                        .title("Revert the current hunk in the working tree")
+                        .on_click(cx.listener(|this, _, _, cx| this.diff_revert_hunk(cx)))
+                        .child("Revert Hunk"),
+                ),
+            Some(GitDiffMode::UnstageStaged) => toolbar.child(
+                div()
+                    .id("diff-unstage-hunk")
+                    .class("diff-btn")
+                    .title("Unstage the current hunk")
+                    .on_click(cx.listener(|this, _, _, cx| this.diff_unstage_hunk(cx)))
+                    .child("Unstage Hunk"),
+            ),
+            None => toolbar,
+        };
+        let toolbar = toolbar
             .child(
                 div()
                     .id("diff-swap")

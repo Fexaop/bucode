@@ -603,6 +603,29 @@ impl Workbench {
         }
     }
 
+    /// Open a Source Control row: tracked changes open the index/working-tree
+    /// or HEAD/index diff for partial staging, while untracked files and
+    /// conflicts open the working file directly.
+    fn open_git_change(
+        &mut self,
+        group_id: &str,
+        change: &GitChange,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.workspace.root.clone() else {
+            return;
+        };
+        match group_id {
+            "index" => {
+                self.open_git_staged_diff(&root, &change.path, cx);
+            }
+            "workingTree" if change.status != '?' => {
+                self.open_git_working_diff(&root, &change.path, cx);
+            }
+            _ => self.open_git_file(&change.path),
+        }
+    }
+
     fn apply_scm_provider_keys(&self, ctx: &mut KeyContext) {
         ctx.extra.insert(
             "scmProvider".to_string(),
@@ -1394,10 +1417,12 @@ impl Workbench {
                     if depth > 0 {
                         row = row.pl(px(12.0 + depth as f32 * 12.0));
                     }
+                    let click_group = group_id.to_string();
+                    let click_change = change.clone();
                     row = row.on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.open_git_file(&path);
+                            this.open_git_change(&click_group, &click_change, cx);
                             cx.notify();
                         }),
                     );

@@ -112,6 +112,57 @@ fn run_git_command(root: &Path, args: &[&str], c_locale: bool) -> Result<String,
         .map(|stdout| String::from_utf8_lossy(&stdout).into_owned())
 }
 
+/// Run git with arbitrary arguments and feed `stdin` to the process. Used by
+/// `git apply --cached` for partial staging; stdin is written on a scoped
+/// thread so large patches cannot deadlock against git's stderr pipe.
+fn run_git_raw_with_stdin<I, S>(
+    root: &Path,
+    args: I,
+    stdin: &[u8],
+    c_locale: bool,
+) -> Result<Vec<u8>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut command = git_command(root, c_locale);
+    let mut first: Option<String> = None;
+    for arg in args {
+        let arg = arg.as_ref();
+        if first.is_none() {
+            first = Some(arg.to_string_lossy().into_owned());
+        }
+        command.arg(arg);
+    }
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| format!("git: {e}"))?;
+    let mut child_stdin = child.stdin.take();
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            if let Some(mut pipe) = child_stdin.take() {
+                let _ = pipe.write_all(stdin);
+            }
+        });
+        let output = child.wait_with_output();
+        let _ = writer.join();
+        output
+    })
+    .map_err(|e| format!("git: {e}"))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            format!("git {} failed", first.unwrap_or_default())
+        } else {
+            err
+        })
+    }
+}
+
 fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
     run_git_command(root, args, false)
 }
@@ -477,6 +528,77 @@ fn repo_path(top: &Path, path: &Path) -> Result<PathBuf, String> {
         return Err(format!("invalid repository path: {}", path.display()));
     }
     Ok(full)
+}
+
+/// Resolve the repository top-level directory for `root`.
+pub fn repo_root(root: &Path) -> Result<PathBuf, String> {
+    repo_top_level(root)
+}
+
+/// Read a file from the index (`git show :path`). Returns `None` when the
+/// path is not in the index yet (for example an untracked file).
+pub fn index_file(root: &Path, path: impl AsRef<Path>) -> Result<Option<String>, String> {
+    let path = path.as_ref();
+    let top = repo_top_level(root)?;
+    repo_path(&top, path)?;
+    let mut spec = OsString::from(":");
+    spec.push(path.as_os_str());
+    match run_git_raw(
+        &top,
+        [OsStr::new("show"), spec.as_os_str()],
+        false,
+    ) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Read a file from `HEAD` (`git show HEAD:path`). Returns `None` for files
+/// that do not exist in `HEAD` (new files or an unborn branch).
+pub fn head_file(root: &Path, path: impl AsRef<Path>) -> Result<Option<String>, String> {
+    let path = path.as_ref();
+    let top = repo_top_level(root)?;
+    repo_path(&top, path)?;
+    let mut spec = OsString::from("HEAD:");
+    spec.push(path.as_os_str());
+    match run_git_raw(
+        &top,
+        [OsStr::new("show"), spec.as_os_str()],
+        false,
+    ) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Apply a unified diff patch to the Git index only. `reverse` reverts the
+/// change in the index (used for partial unstaging).
+pub fn apply_patch_cached(
+    root: &Path,
+    patch: &str,
+    reverse: bool,
+) -> Result<(), String> {
+    let top = repo_top_level(root)?;
+    let mut args: Vec<&OsStr> = vec![
+        OsStr::new("apply"),
+        OsStr::new("--cached"),
+        OsStr::new("--whitespace=nowarn"),
+    ];
+    if reverse {
+        args.push(OsStr::new("--reverse"));
+    }
+    args.push(OsStr::new("-"));
+    run_git_raw_with_stdin(&top, args, patch.as_bytes(), false).map(|_| ())
+}
+
+/// Stage one hunk patch into the index.
+pub fn stage_patch(root: &Path, patch: &str) -> Result<String, String> {
+    apply_patch_cached(root, patch, false).map(|()| "Staged hunk".to_string())
+}
+
+/// Unstage one hunk patch from the index.
+pub fn unstage_patch(root: &Path, patch: &str) -> Result<String, String> {
+    apply_patch_cached(root, patch, true).map(|()| "Unstaged hunk".to_string())
 }
 
 pub fn stage(root: &Path, path: impl AsRef<Path>) -> Result<String, String> {
@@ -1340,6 +1462,55 @@ mod tests {
         discard(&root, &raw_path, true).unwrap();
         assert!(!root.join(&raw_path).exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_staging_applies_and_reverses_single_hunk_in_index() {
+        if !git_available() {
+            return;
+        }
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("bucode-git-partial-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        init_test_repo(&dir);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        stage(&dir, "a.txt").unwrap();
+        commit(&dir, "initial").unwrap();
+
+        std::fs::write(dir.join("a.txt"), "one\nTWO\nthree\nfour\nFIVE\n").unwrap();
+        let old = index_file(&dir, "a.txt").unwrap().unwrap();
+        let new = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+        let diff = crate::model::diff::LineDiff::from_texts(&old, &new);
+        assert_eq!(diff.hunks.len(), 2);
+        let patch = diff.hunk_patch(0, "a/a.txt", "b/a.txt", 3).unwrap();
+        stage_patch(&dir, &patch).unwrap();
+        let staged_text = index_file(&dir, "a.txt").unwrap().unwrap();
+        assert_eq!(staged_text, "one\nTWO\nthree\nfour\nfive\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\nTWO\nthree\nfour\nFIVE\n"
+        );
+        let status = query_status_core(&dir);
+        assert_eq!(status.staged.len(), 1, "{status:?}");
+        assert_eq!(status.unstaged.len(), 1, "{status:?}");
+
+        // Reverse the staged hunk against HEAD to unstage just that hunk.
+        let head = head_file(&dir, "a.txt").unwrap().unwrap();
+        let staged_diff = crate::model::diff::LineDiff::from_texts(&head, &staged_text);
+        assert_eq!(staged_diff.hunks.len(), 1);
+        let patch = staged_diff.hunk_patch(0, "a/a.txt", "b/a.txt", 3).unwrap();
+        unstage_patch(&dir, &patch).unwrap();
+        assert_eq!(
+            index_file(&dir, "a.txt").unwrap().unwrap(),
+            "one\ntwo\nthree\nfour\nfive\n"
+        );
+        assert!(query_status_core(&dir).staged.is_empty());
+
+        // Untracked files have no index or HEAD blob.
+        assert_eq!(index_file(&dir, "new.txt").unwrap(), None);
+        assert_eq!(head_file(&dir, "new.txt").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

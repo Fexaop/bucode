@@ -351,6 +351,149 @@ impl LineDiff {
     pub fn revert_hunk_in_right(&self, hunk_index: usize) -> Option<String> {
         self.accept_hunk_into_right(hunk_index)
     }
+
+    /// Build a unified-diff patch for a single hunk with `context` unchanged
+    /// lines on each side. `old_label`/`new_label` are written verbatim in
+    /// the `---`/`+++` headers; pass `/dev/null` for added or deleted files.
+    /// This is used for Git partial staging, where the patch is applied to
+    /// the index rather than to a working-tree file.
+    pub fn hunk_patch(
+        &self,
+        hunk_index: usize,
+        old_label: &str,
+        new_label: &str,
+        context: usize,
+    ) -> Option<String> {
+        let hunk = self.hunks.get(hunk_index)?;
+        let mut start_row = hunk.row_range.start.min(self.rows.len());
+        let mut remaining = context;
+        while start_row > 0 && remaining > 0 {
+            if self.rows[start_row - 1].kind != DiffRowKind::Equal {
+                break;
+            }
+            start_row -= 1;
+            remaining -= 1;
+        }
+        let mut end_row = hunk.row_range.end.min(self.rows.len());
+        let mut remaining = context;
+        while end_row < self.rows.len() && remaining > 0 {
+            if self.rows[end_row].kind != DiffRowKind::Equal {
+                break;
+            }
+            end_row += 1;
+            remaining -= 1;
+        }
+        let rows = &self.rows[start_row..end_row];
+        let old_start = rows
+            .iter()
+            .find_map(|row| row.left.as_ref().map(|cell| cell.line))
+            .unwrap_or(hunk.old_range.start);
+        let new_start = rows
+            .iter()
+            .find_map(|row| row.right.as_ref().map(|cell| cell.line))
+            .unwrap_or(hunk.new_range.start);
+        let old_len = rows.iter().filter(|row| row.left.is_some()).count();
+        let new_len = rows.iter().filter(|row| row.right.is_some()).count();
+        let old_header_start = if old_len == 0 {
+            old_start
+        } else {
+            old_start + 1
+        };
+        let new_header_start = if new_len == 0 {
+            new_start
+        } else {
+            new_start + 1
+        };
+        let old_path = old_label.strip_prefix("a/").unwrap_or(old_label);
+        let new_path = new_label.strip_prefix("b/").unwrap_or(new_label);
+        let header_old = if old_label == "/dev/null" {
+            new_path
+        } else {
+            old_path
+        };
+        let header_new = if new_label == "/dev/null" {
+            old_path
+        } else {
+            new_path
+        };
+        let mut patch = String::new();
+        patch.push_str(&format!("diff --git a/{header_old} b/{header_new}\n"));
+        if old_label == "/dev/null" {
+            patch.push_str("new file mode 100644\n");
+        }
+        if new_label == "/dev/null" {
+            patch.push_str("deleted file mode 100644\n");
+        }
+        patch.push_str(&format!("--- {old_label}\n+++ {new_label}\n"));
+        patch.push_str(&format!(
+            "@@ -{old_header_start},{old_len} +{new_header_start},{new_len} @@\n"
+        ));
+        let old_last_no_newline = !self.old_trailing_newline && self.old_lines.len() > 0;
+        let new_last_no_newline = !self.new_trailing_newline && self.new_lines.len() > 0;
+        for row in rows {
+            match row.kind {
+                DiffRowKind::Equal => {
+                    if let Some(cell) = row.left.as_ref().or(row.right.as_ref()) {
+                        patch.push(' ');
+                        patch.push_str(&cell.text);
+                        patch.push('\n');
+                        let old_end = row
+                            .left
+                            .as_ref()
+                            .is_some_and(|c| c.line + 1 == self.old_lines.len());
+                        let new_end = row
+                            .right
+                            .as_ref()
+                            .is_some_and(|c| c.line + 1 == self.new_lines.len());
+                        if (old_end && old_last_no_newline)
+                            || (new_end && new_last_no_newline)
+                        {
+                            patch.push_str("\\ No newline at end of file\n");
+                        }
+                    }
+                }
+                DiffRowKind::Modified => {
+                    if let Some(left) = row.left.as_ref() {
+                        patch.push('-');
+                        patch.push_str(&left.text);
+                        patch.push('\n');
+                        if left.line + 1 == self.old_lines.len() && old_last_no_newline {
+                            patch.push_str("\\ No newline at end of file\n");
+                        }
+                    }
+                    if let Some(right) = row.right.as_ref() {
+                        patch.push('+');
+                        patch.push_str(&right.text);
+                        patch.push('\n');
+                        if right.line + 1 == self.new_lines.len() && new_last_no_newline {
+                            patch.push_str("\\ No newline at end of file\n");
+                        }
+                    }
+                }
+                DiffRowKind::Removed => {
+                    if let Some(left) = row.left.as_ref() {
+                        patch.push('-');
+                        patch.push_str(&left.text);
+                        patch.push('\n');
+                        if left.line + 1 == self.old_lines.len() && old_last_no_newline {
+                            patch.push_str("\\ No newline at end of file\n");
+                        }
+                    }
+                }
+                DiffRowKind::Added => {
+                    if let Some(right) = row.right.as_ref() {
+                        patch.push('+');
+                        patch.push_str(&right.text);
+                        patch.push('\n');
+                        if right.line + 1 == self.new_lines.len() && new_last_no_newline {
+                            patch.push_str("\\ No newline at end of file\n");
+                        }
+                    }
+                }
+            }
+        }
+        Some(patch)
+    }
 }
 
 fn split_lines(text: &str) -> (Vec<String>, bool) {
@@ -768,6 +911,38 @@ mod tests {
         let diff = LineDiff::from_texts("a", "a\n");
         assert_eq!(diff.hunks.len(), 1);
         assert_eq!(diff.accept_hunk_into_right(0).unwrap(), "a");
+    }
+
+    #[test]
+    fn hunk_patch_formats_unified_diff_with_context_and_new_files() {
+        let old = "one\ntwo\nthree\nfour\nfive\n";
+        let new = "one\nTWO\nthree\nfour\nFIVE\n";
+        let diff = LineDiff::from_texts(old, new);
+        assert_eq!(diff.hunks.len(), 2);
+        let patch = diff.hunk_patch(0, "a/f.txt", "b/f.txt", 1).unwrap();
+        assert!(patch.contains("--- a/f.txt\n+++ b/f.txt\n"), "{patch}");
+        assert!(
+            patch.contains("@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n"),
+            "{patch}"
+        );
+        let patch = diff.hunk_patch(1, "a/f.txt", "b/f.txt", 1).unwrap();
+        assert!(
+            patch.contains("@@ -4,2 +4,2 @@\n four\n-five\n+FIVE\n"),
+            "{patch}"
+        );
+
+        let added = LineDiff::from_texts("", "a\nb\n");
+        let patch = added.hunk_patch(0, "/dev/null", "b/new.txt", 3).unwrap();
+        assert!(patch.contains("new file mode 100644\n"), "{patch}");
+        assert!(
+            patch.contains("--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+a\n+b\n"),
+            "{patch}"
+        );
+
+        let no_newline = LineDiff::from_texts("a", "b");
+        let patch = no_newline.hunk_patch(0, "a/f.txt", "b/f.txt", 0).unwrap();
+        assert!(patch.contains("-a\n\\ No newline at end of file\n"), "{patch}");
+        assert!(patch.contains("+b\n\\ No newline at end of file\n"), "{patch}");
     }
 
     #[test]

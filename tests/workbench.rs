@@ -28215,3 +28215,115 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn source_control_diff_stages_unstages_and_reverts_single_hunks() {
+    if !require_git("source_control_diff_stages_unstages_and_reverts_single_hunks") {
+        return;
+    }
+    let dir = temp_dir("scm-partial");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-q", "-m", "initial"]);
+    std::fs::write(dir.join("a.txt"), "one\nTWO\nthree\nfour\nFIVE\n").unwrap();
+    let cfg = temp_config("scm-partial");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        let loaded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.is_repo && wb.git_status.unstaged.len() == 1
+        });
+        assert!(loaded, "git status did not load: {:?}", wb(&h, cx).git_status);
+        cx.simulate_key_with(w, "", "g", true, true);
+        cx.draw(w);
+        let row = cx.element_bounds(w, "scm-change-0").expect("working row");
+        cx.simulate_click(w, row.origin.x + 30.0, row.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let diff = wb.diff_editor.as_ref().expect("working diff opened");
+            assert_eq!(diff.git.as_ref().map(|g| g.mode), Some(bucode::workbench::GitDiffMode::StageWorking));
+            assert_eq!(diff.diff.hunks.len(), 2);
+        }
+        assert!(cx.element_bounds(w, "diff-stage-hunk").is_some());
+        assert!(cx.element_bounds(w, "diff-revert-hunk").is_some());
+
+        // Stage the first hunk only.
+        let stage = cx.element_bounds(w, "diff-stage-hunk").unwrap();
+        cx.simulate_click(w, stage.origin.x + 10.0, stage.origin.y + 8.0);
+        cx.draw(w);
+        let staged = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.staged.len() == 1 && wb.git_status.unstaged.len() == 1
+        });
+        assert!(staged, "first hunk was not staged: {:?}", wb(&h, cx).git_status);
+        assert_eq!(
+            run(&["show", ":a.txt"]),
+            "one\nTWO\nthree\nfour\nfive\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\nTWO\nthree\nfour\nFIVE\n"
+        );
+        assert_eq!(
+            wb(&h, cx).diff_editor.as_ref().unwrap().diff.hunks.len(),
+            1
+        );
+
+        // Open the staged row and unstage the staged hunk.
+        let staged_row = cx.element_bounds(w, "scm-staged-0").expect("staged row");
+        cx.simulate_click(w, staged_row.origin.x + 30.0, staged_row.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let diff = wb.diff_editor.as_ref().expect("staged diff opened");
+            assert_eq!(diff.git.as_ref().map(|g| g.mode), Some(bucode::workbench::GitDiffMode::UnstageStaged));
+            assert_eq!(diff.diff.hunks.len(), 1);
+        }
+        let unstage = cx.element_bounds(w, "diff-unstage-hunk").unwrap();
+        cx.simulate_click(w, unstage.origin.x + 10.0, unstage.origin.y + 8.0);
+        cx.draw(w);
+        let unstaged = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.staged.is_empty() && wb.git_status.unstaged.len() == 1
+        });
+        assert!(unstaged, "staged hunk was not unstaged: {:?}", wb(&h, cx).git_status);
+        assert_eq!(
+            run(&["show", ":a.txt"]),
+            "one\ntwo\nthree\nfour\nfive\n"
+        );
+
+        // Reopen the working diff and revert the first hunk in the file.
+        let row = cx.element_bounds(w, "scm-change-0").expect("working row again");
+        cx.simulate_click(w, row.origin.x + 30.0, row.origin.y + 10.0);
+        cx.draw(w);
+        let revert = cx.element_bounds(w, "diff-revert-hunk").unwrap();
+        cx.simulate_click(w, revert.origin.x + 10.0, revert.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\ntwo\nthree\nfour\nFIVE\n"
+        );
+        assert_eq!(
+            wb(&h, cx).diff_editor.as_ref().unwrap().diff.hunks.len(),
+            1
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
