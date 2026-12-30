@@ -1248,6 +1248,10 @@ fn vscode_color_var(key: &str) -> Option<&'static str> {
         "editor.findMatchBackground" | "editor.findMatchHighlightBackground" => "find-match",
         "editor.findMatchBorder" | "editor.findMatchHighlightBorder" => "find-current-border",
         "editorBracketMatch.border" => "bracket-match",
+        "editorIndentGuide.background" | "editorIndentGuide.background1" => "indent-guide",
+        "editorIndentGuide.activeBackground" | "editorIndentGuide.activeBackground1" => {
+            "indent-guide-active"
+        }
         "focusBorder"
         | "sideBar.border"
         | "panel.border"

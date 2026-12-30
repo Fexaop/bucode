@@ -185,6 +185,11 @@ pub struct Settings {
     pub word_wrap: bool,
     /// `editor.minimap.enabled`: draw the minimap column.
     pub minimap: bool,
+    /// `editor.guides.indentation`: draw vertical indentation guides.
+    pub indent_guides: bool,
+    /// `editor.guides.highlightActiveIndentation`: highlight the active
+    /// indentation guide (VS Code also accepts `"always"`/`"lag"`).
+    pub highlight_active_indent: bool,
     /// `editor.lineNumbers`: show the gutter.
     pub line_numbers: bool,
     /// `breadcrumbs.enabled`: show the breadcrumb row.
@@ -249,6 +254,8 @@ impl Default for Settings {
             icon_theme: "Bucode Classic".to_string(),
             word_wrap: false,
             minimap: true,
+            indent_guides: true,
+            highlight_active_indent: true,
             line_numbers: true,
             breadcrumbs: true,
             status_bar_visible: true,
@@ -576,6 +583,26 @@ impl Settings {
                 self.minimap = b;
             }
         }
+        if let Some(val) = Self::lookup(v, &["editor.guides.indentation"]) {
+            if let Some(b) = val.as_bool() {
+                self.indent_guides = b;
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.guides.highlightActiveIndentation"]) {
+            match val {
+                Value::Bool(b) => self.highlight_active_indent = *b,
+                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "always" | "true" | "lag" => self.highlight_active_indent = true,
+                    "false" | "never" => self.highlight_active_indent = false,
+                    _ => warnings.push(
+                        "editor.guides.highlightActiveIndentation: expected bool, \"always\", \"lag\", or \"false\"".into(),
+                    ),
+                },
+                _ => warnings.push(
+                    "editor.guides.highlightActiveIndentation: expected bool or string".into(),
+                ),
+            }
+        }
         if let Some(val) = Self::lookup(v, &["editor.lineNumbers", "lineNumbers", "line_numbers"]) {
             self.line_numbers = match val {
                 Value::Bool(b) => *b,
@@ -785,6 +812,14 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
         &["editor.wordWrap", "wordWrap", "word_wrap"],
     ),
     ("editor.minimap.enabled", &["editor.minimap.enabled", "minimap"]),
+    (
+        "editor.guides.indentation",
+        &["editor.guides.indentation"],
+    ),
+    (
+        "editor.guides.highlightActiveIndentation",
+        &["editor.guides.highlightActiveIndentation"],
+    ),
     (
         "editor.lineNumbers",
         &["editor.lineNumbers", "lineNumbers", "line_numbers"],
@@ -2031,6 +2066,53 @@ mod tests {
             warnings
                 .iter()
                 .any(|w| w.contains("explorer.incrementalNaming")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn indent_guide_settings_parse_bool_and_vscode_string_modes() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.guides.indentation": false,
+                "editor.guides.highlightActiveIndentation": "lag",
+                "[rust]": { "editor.guides.indentation": true },
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!s.indent_guides);
+        assert!(s.highlight_active_indent);
+        assert_eq!(s.language_bool("rust", "editor.guides.indentation"), Some(true));
+
+        for (raw, expected) in [
+            (serde_json::json!("always"), true),
+            (serde_json::json!("true"), true),
+            (serde_json::json!("false"), false),
+            (serde_json::json!("never"), false),
+            (serde_json::json!(false), false),
+            (serde_json::json!(true), true),
+        ] {
+            let mut warnings = Vec::new();
+            let s = Settings::from_value(
+                &serde_json::json!({ "editor.guides.highlightActiveIndentation": raw }),
+                &mut warnings,
+            );
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(s.highlight_active_indent, expected);
+        }
+
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({ "editor.guides.highlightActiveIndentation": "sometimes" }),
+            &mut warnings,
+        );
+        assert!(s.highlight_active_indent);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("highlightActiveIndentation")),
             "{warnings:?}"
         );
     }

@@ -50,6 +50,58 @@ struct RowView {
     text: Rc<String>,
 }
 
+/// Maximum display columns scanned for leading indentation per visible row.
+/// Long whitespace-only runs beyond this cannot produce visible guides after
+/// the viewport width cap and must not make rendering O(line length).
+const MAX_INDENT_SCAN_DISP: usize = 4096;
+/// Hard cap on guide lines emitted for one row (covers very narrow glyphs).
+const MAX_GUIDES_PER_ROW: usize = 256;
+
+/// Display width of a line's leading spaces/tabs, bounded to `limit_disp`
+/// display columns (stops once it reaches the limit; callers only draw
+/// guides inside the visible viewport range).
+fn leading_indent_display(text: &str, limit_disp: usize) -> usize {
+    let limit_disp = limit_disp.max(TAB_WIDTH);
+    let mut disp = 0usize;
+    for ch in text.chars() {
+        match ch {
+            ' ' => disp += 1,
+            '\t' => disp += TAB_WIDTH - (disp % TAB_WIDTH),
+            _ => break,
+        }
+        if disp >= limit_disp {
+            break;
+        }
+    }
+    disp
+}
+
+/// Guide column highlighted for the active line: the deepest indentation
+/// stop strictly inside the line's leading indentation.
+fn active_indent_guide_col(indent_disp: usize) -> Option<usize> {
+    (indent_disp > 0).then(|| ((indent_disp - 1) / TAB_WIDTH) * TAB_WIDTH)
+}
+
+/// Indent guide colors derived from the active color theme.
+fn indent_guide_colors(theme: &ColorTheme) -> (Rgba, Rgba) {
+    let (guide, active) = match theme.kind {
+        Theme::Light => (rgb(0x000000).opacity(0.09), rgb(0x000000).opacity(0.36)),
+        Theme::HighContrast => (rgb(0xd4d4d4).opacity(0.3), rgb(0xffffff).opacity(0.8)),
+        _ => (rgb(0xffffff).opacity(0.09), rgb(0xffffff).opacity(0.36)),
+    };
+    let color = |var: &str, fallback: Rgba| -> Rgba {
+        theme
+            .vars
+            .get(var)
+            .and_then(|s| parse_color(s))
+            .unwrap_or(fallback)
+    };
+    (
+        color("indent-guide", guide),
+        color("indent-guide-active", active),
+    )
+}
+
 /// Display column of raw column `col` measured from the start of the row
 /// segment (tabs expand from the segment start, matching wrap layout).
 fn segment_disp(rv: &RowView, col: usize) -> usize {
@@ -3699,6 +3751,79 @@ impl Workbench {
             }
         }
 
+        // Indentation guides (under selection rects and text). One canvas
+        // overlay avoids allocating per-guide divs on every frame.
+        if self.doc_bool_setting(idx, "editor.guides.indentation", self.settings.indent_guides) {
+            let highlight_active = self.doc_bool_setting(
+                idx,
+                "editor.guides.highlightActiveIndentation",
+                self.settings.highlight_active_indent,
+            );
+            let char_w_safe = char_w.max(1.0);
+            let max_scan_disp = (((scroll_x + vp_w) / char_w_safe).ceil() as usize)
+                .saturating_add(TAB_WIDTH)
+                .clamp(TAB_WIDTH, MAX_INDENT_SCAN_DISP);
+            let active_col = if highlight_active {
+                let indent = rows
+                    .iter()
+                    .find(|rv| rv.first_seg && rv.line == cursor.line)
+                    .map(|rv| leading_indent_display(rv.text.as_str(), max_scan_disp))
+                    .or_else(|| {
+                        let line = self.docs[idx].doc.line(cursor.line);
+                        Some(leading_indent_display(&line, max_scan_disp))
+                    })
+                    .unwrap_or(0);
+                active_indent_guide_col(indent)
+            } else {
+                None
+            };
+            let min_disp = ((scroll_x - TEXT_PAD).max(0.0) / char_w_safe).floor() as usize;
+            let first_stop = min_disp.div_ceil(TAB_WIDTH) * TAB_WIDTH;
+            let mut guides: Vec<(f32, f32, bool)> = Vec::new();
+            for rv in &rows {
+                if !rv.first_seg {
+                    continue;
+                }
+                let indent = leading_indent_display(rv.text.as_str(), max_scan_disp);
+                if indent == 0 {
+                    continue;
+                }
+                let y = rv.row as f32 * LINE_H - scroll_y;
+                let mut stop = first_stop;
+                let mut emitted = 0usize;
+                while stop < indent && emitted < MAX_GUIDES_PER_ROW {
+                    let x = text_left + stop as f32 * char_w;
+                    if x > vp_w {
+                        break;
+                    }
+                    if x >= gutter_w - 0.5 {
+                        guides.push((x, y, active_col == Some(stop)));
+                    }
+                    stop += TAB_WIDTH;
+                    emitted += 1;
+                }
+            }
+            if !guides.is_empty() {
+                let (guide_color, active_color) = indent_guide_colors(&self.active_color_theme);
+                let guide_id = group_scoped_id("editor-guides", group);
+                layers.push(
+                    canvas(move |bounds, painter| {
+                        for &(gx, gy, active) in &guides {
+                            painter.fill(
+                                Bounds {
+                                    origin: point(bounds.origin.x + gx, bounds.origin.y + gy),
+                                    size: size(1.0, LINE_H),
+                                },
+                                if active { active_color } else { guide_color },
+                            );
+                        }
+                    })
+                    .id(guide_id)
+                    .class("editor-guides"),
+                );
+            }
+        }
+
         // selection and find highlight rectangles (under the text)
         let mut rects: Vec<Div> = Vec::new();
         let extra_selection_count = self.docs[idx].extra_selections.len();
@@ -5252,6 +5377,27 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leading_indent_display_handles_spaces_tabs_and_scan_limit() {
+        assert_eq!(leading_indent_display("", 100), 0);
+        assert_eq!(leading_indent_display("foo", 100), 0);
+        assert_eq!(leading_indent_display("    foo", 100), 4);
+        assert_eq!(leading_indent_display("\tfoo", 100), 4);
+        assert_eq!(leading_indent_display("  \tfoo", 100), 4);
+        assert_eq!(leading_indent_display("\t\tfoo", 100), 8);
+        assert_eq!(leading_indent_display("        ", 6), 6);
+        assert_eq!(leading_indent_display("  \tfoo", 2), 4);
+    }
+
+    #[test]
+    fn active_indent_guide_col_uses_deepest_leading_stop() {
+        assert_eq!(active_indent_guide_col(0), None);
+        assert_eq!(active_indent_guide_col(2), Some(0));
+        assert_eq!(active_indent_guide_col(4), Some(0));
+        assert_eq!(active_indent_guide_col(8), Some(4));
+        assert_eq!(active_indent_guide_col(12), Some(8));
+    }
 
     #[test]
     fn inlay_hint_shift_uses_padding_and_columns() {

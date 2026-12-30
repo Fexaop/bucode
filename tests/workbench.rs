@@ -27429,3 +27429,29 @@ exports.deactivate = function () {};
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn indent_guides_canvas_renders_and_respects_setting() {
+    let dir = temp_dir("indent-guides");
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "fn main() {\n    let x = 1;\n}\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        assert!(cx.element_bounds(w, "editor-guides").is_some());
+        h.update(cx, |wb, _, cx| {
+            wb.settings.indent_guides = false;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-guides").is_none());
+        h.update(cx, |wb, _, cx| {
+            wb.settings.indent_guides = true;
+            wb.settings.highlight_active_indent = false;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-guides").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
