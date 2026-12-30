@@ -2864,6 +2864,7 @@ pub struct Workbench {
     git_root: Option<PathBuf>,
     git_generation: u64,
     git_action_generation: u64,
+    git_conflict_generation: u64,
 
     pub exthost: Option<ExtensionHost>,
     exthost_root: Option<PathBuf>,
@@ -3201,6 +3202,7 @@ impl Workbench {
             git_root: None,
             git_generation: 0,
             git_action_generation: 0,
+            git_conflict_generation: 0,
             exthost: None,
             exthost_root: None,
             exthost_ready: false,
@@ -7447,6 +7449,7 @@ impl Workbench {
                 self.focused_view = None;
                 self.refresh_git(cx);
             }
+            "git.open_merge_editor" => self.open_git_merge_editor_command(cx),
             "git.refresh" => self.refresh_git(cx),
             "git.fetch" => self.run_git_action(git::GitAction::Fetch, cx),
             "git.pull" => self.run_git_action(git::GitAction::Pull, cx),

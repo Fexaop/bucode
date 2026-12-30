@@ -199,6 +199,7 @@ impl Workbench {
             // closed).
             self.git_generation += 1;
             self.git_action_generation += 1;
+            self.git_conflict_generation += 1;
             if root.is_some() {
                 self.refresh_git(cx);
             }
@@ -438,6 +439,111 @@ impl Workbench {
         } else {
             self.status_message =
                 Some(format!("{} no longer exists", rel_path.display()));
+        }
+    }
+
+    /// Load the index stages for a conflicted path on a worker thread and open
+    /// the three-way merge editor. Falls back to opening the working file when
+    /// stages are unavailable.
+    pub(super) fn open_git_merge_for_path(
+        &mut self,
+        rel_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.workspace.root.clone() else {
+            return;
+        };
+        if let Some(editor) = self.merge_editor.as_ref() {
+            if editor.git_conflict.as_deref() == Some(rel_path.as_path()) {
+                self.focus = FocusArea::Merge;
+                cx.notify();
+                return;
+            }
+        }
+        self.git_conflict_generation += 1;
+        let generation = self.git_conflict_generation;
+        let expected_root = root.clone();
+        let sender = cx.ui_sender();
+        let weak = cx.weak_entity();
+        let worker_root = root.clone();
+        let worker_path = rel_path.clone();
+        let _ = thread::Builder::new()
+            .name("bucode-git-conflict".into())
+            .spawn(move || {
+                let result = git::conflict_stages(&worker_root, &worker_path);
+                sender.send(move |app| {
+                    weak.update(app, |wb, cx| {
+                        if generation != wb.git_conflict_generation
+                            || wb.workspace.root.as_deref() != Some(expected_root.as_path())
+                        {
+                            return;
+                        }
+                        match result {
+                            Ok(stages) => {
+                                wb.show_git_conflict_merge(&worker_path, stages, cx)
+                            }
+                            Err(err) => {
+                                wb.status_message = Some(format!("git: {err}"));
+                                wb.open_git_file(&worker_path);
+                                cx.notify();
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn show_git_conflict_merge(
+        &mut self,
+        rel_path: &Path,
+        stages: git::ConflictStages,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.workspace.root.clone() else {
+            return;
+        };
+        let full = git::resolve_workspace_path(&root, rel_path);
+        self.open_merge_texts(
+            &full,
+            stages.ours.as_deref().unwrap_or(""),
+            stages.theirs.as_deref().unwrap_or(""),
+            stages.base.as_deref().unwrap_or(""),
+            Some(rel_path.to_path_buf()),
+            cx,
+        );
+    }
+
+    /// `git.openMergeEditor`: open the merge editor for the active conflicted
+    /// document, or the first conflict when none is active.
+    pub(super) fn open_git_merge_editor_command(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.root.clone() else {
+            self.status_message = Some("Open a Git repository to resolve conflicts".into());
+            cx.notify();
+            return;
+        };
+        if let Some(editor) = self.merge_editor.as_ref() {
+            if editor.git_conflict.is_some() {
+                self.focus = FocusArea::Merge;
+                cx.notify();
+                return;
+            }
+        }
+        let active_path = self.active_doc().and_then(|doc| doc.doc.path.clone());
+        let target = active_path
+            .as_deref()
+            .and_then(|path| {
+                self.git_status.conflicts.iter().find_map(|change| {
+                    let full = git::resolve_workspace_path(&root, &change.path);
+                    (full == path).then(|| change.path.clone())
+                })
+            })
+            .or_else(|| self.git_status.conflicts.first().map(|c| c.path.clone()));
+        match target {
+            Some(path) => self.open_git_merge_for_path(path, cx),
+            None => {
+                self.status_message = Some("No merge conflicts to resolve".into());
+                cx.notify();
+            }
         }
     }
 
@@ -1066,13 +1172,19 @@ impl Workbench {
                 "scm-btn scm-row-action",
                 cx,
             );
+            let is_conflict = !staged && !is_changes;
+            let open_path = path.clone();
             let mut row = div()
                 .id(row_id)
                 .class("scm-row")
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        this.open_git_file(&path);
+                        if is_conflict {
+                            this.open_git_merge_for_path(open_path.clone(), cx);
+                        } else {
+                            this.open_git_file(&open_path);
+                        }
                         cx.notify();
                     }),
                 );
@@ -1100,6 +1212,24 @@ impl Workbench {
             row = row.child(div().class("scm-row-spacer"));
             for el in row_inline {
                 row = row.child(el);
+            }
+            if is_conflict {
+                let p = change.path.clone();
+                row = row.child(
+                    div()
+                        .id(format!("scm-merge-editor-{i}"))
+                        .class("scm-btn")
+                        .title("Open in Merge Editor")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_git_merge_for_path(p.clone(), cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(icons::icon(icons::GIT_MERGE)),
+                );
             }
             if staged {
                 let p = change.path.clone();

@@ -40,7 +40,7 @@ Every ID in `src/model/commands.rs` (`COMMANDS`) is listed below by group.
 **Run** — `run.start`, `debug.open`, `debug.select_configuration`, `debug.add_watch`, `debug.open_launch`, `debug.create_launch`, `debug.add_inline_breakpoint`, `debug.remove_all_breakpoints`, `run.run_without_debugging`, `run.stop`, `run.restart`, `debug.continue`, `debug.toggle_breakpoint`, `debug.step_over`, `debug.step_into`, `debug.step_out`, `debug.pause`
 **Extensions** — `extensions.install_vsix`
 **Preferences** — `preferences.open_settings`, `preferences.open_settings_ui`, `preferences.open_workspace_settings`, `preferences.open_keybindings_ui`, `preferences.open_keybindings`, `preferences.color_theme`, `preferences.icon_theme`
-**Source control** — `git.refresh`, `git.fetch`, `git.pull`, `git.push`, `git.stash`, `git.stash_apply`, `git.stash_pop`, `git.stash_drop`, `git.create_branch`, `git.checkout`, `git.merge`, `git.merge_abort`, `git.rebase`, `git.rebase_continue`, `git.rebase_skip`, `git.rebase_abort`
+**Source control** — `git.open_merge_editor`, `git.refresh`, `git.fetch`, `git.pull`, `git.push`, `git.stash`, `git.stash_apply`, `git.stash_pop`, `git.stash_drop`, `git.create_branch`, `git.checkout`, `git.merge`, `git.merge_abort`, `git.rebase`, `git.rebase_continue`, `git.rebase_skip`, `git.rebase_abort`
 **Terminal** — `terminal.toggle`, `terminal.new`, `terminal.new_with_profile`, `terminal.select_default_profile`, `terminal.find`
 **Diff** — `diff.compare_saved`, `diff.compare_clipboard`, `diff.next_hunk`, `diff.prev_hunk`, `diff.accept_left`, `diff.accept_right`, `diff.swap_sides`, `diff.toggle_inline`, `diff.close`
 **Merge** — `merge.next_conflict`, `merge.prev_conflict`, `merge.accept_current`, `merge.accept_incoming`, `merge.accept_both`, `merge.accept_base`, `merge.accept_all_current`, `merge.accept_all_incoming`, `merge.toggle_base`, `merge.complete`, `merge.save`, `merge.close`
@@ -104,6 +104,7 @@ keybindings, menus, and extension command references.
 | `workbench.view.search`, `workbench.action.findInFiles` | `view.search` | implemented |
 | `workbench.action.replaceInFiles` | `view.replace` | implemented |
 | `workbench.view.scm` | `view.source_control` | implemented |
+| `git.openMergeEditor` | `git.open_merge_editor` | implemented |
 | `workbench.view.extensions` | `view.extensions` | implemented |
 | `workbench.view.debug`, `debug.openView` | `debug.open` | implemented |
 | `workbench.action.openSettings`, `workbench.action.openGlobalSettings` | `preferences.open_settings_ui` | implemented |
@@ -341,7 +342,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Quick input / palette / confirm dialogs | partial | Single/multi pick, extension pick/input, confirm flows; shared single-line editing with cursor/selection/word motion and deletion; full VS Code QuickPick events/buttons and input validation partial. |
 | Notifications | partial | Severity, actions, dedupe, notification center history with severity filter/clear/read state, persisted do-not-show-again, source labels, notification-location progress toasts with cancellation; per-toast timers/settings and source attribution for extension API messages gaps. |
 | Output channels | partial | Separate bounded per-channel buffers with selector, extension append/clear/show selection, per-channel filter/level/timestamp/word-wrap/scroll-lock state, clear, and channel removal; extension-driven disposal events remain a gap. |
-| Source control | partial | Core git CLI flows: statuses, staging, commit, branches, branch create/checkout/merge/rebase with continue/skip/abort and in-progress operation state, stash push/apply/pop/drop (indexed), diff preview, SCM menus and `Git:` palette commands; partial staging, multi-repo, and conflict editor integration gaps. |
+| Source control | partial | Core git CLI flows: statuses, staging, commit, branches, branch create/checkout/merge/rebase with continue/skip/abort and in-progress operation state, stash push/apply/pop/drop (indexed), diff preview, SCM menus and `Git:` palette commands, conflict rows/command opening the three-way merge editor from index stages and staging the resolved result on complete; partial staging, multi-repo, and conflict bulk-resolution gaps. |
 | Debug | partial | Primary session plus compounds, breakpoints, variables, watch, console, exceptionInfo/loadedSources and capabilities events; remaining reverse requests and settings UI gaps. |
 | Terminal | partial | PTY-backed VT100, tabs via task/extension terminals, platform `profiles.*`/`defaultProfile.*` settings with profile picker and default-profile persistence, find widget with case toggle/next/previous match highlighting and scrollback navigation; splits, reflow, mouse reporting gaps. |
 | Tasks | partial | `tasks.json` with per-task platform overrides, local `problemMatcher` declarations/inline/built-in catalogs producing Problems diagnostics, `applyTo` open/closed/all document filtering, `fileLocation: ["search", {include, exclude}]` resolution, extension matchers, custom execution; extension task dependency composition gap. |

@@ -1254,6 +1254,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "git.open_merge_editor",
+        title: "Open in Merge Editor",
+        group: CommandGroup::SourceControl,
+        keybinding: None,
+    },
+    Command {
         id: "git.refresh",
         title: "Refresh",
         group: CommandGroup::SourceControl,
@@ -1602,6 +1608,9 @@ pub fn canonical_command_id(id: &str) -> &str {
         "workbench.action.selectIconTheme" => "preferences.icon_theme",
         "workbench.action.showAboutDialog" => "help.about",
 
+        // Source control
+        "git.openMergeEditor" => "git.open_merge_editor",
+
         // Terminal
         "workbench.action.terminal.toggleTerminal" => "terminal.toggle",
         "workbench.action.terminal.new" => "terminal.new",
@@ -1811,6 +1820,7 @@ mod tests {
             ("workbench.action.toggleSidebarVisibility", "view.toggle_sidebar"),
             ("workbench.action.findInFiles", "view.search"),
             ("workbench.action.replaceInFiles", "view.replace"),
+            ("git.openMergeEditor", "git.open_merge_editor"),
             ("workbench.action.terminal.toggleTerminal", "terminal.toggle"),
             ("workbench.action.terminal.newWithProfile", "terminal.new_with_profile"),
             ("workbench.action.terminal.selectDefaultShell", "terminal.select_default_profile"),

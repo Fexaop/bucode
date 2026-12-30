@@ -26678,6 +26678,120 @@ fn diff_editor_navigation_accept_swap_inline_save_and_compare() {
 }
 
 #[test]
+fn scm_conflict_opens_merge_editor_and_stages_resolved_result() {
+    if !require_git("scm_conflict_opens_merge_editor_and_stages_resolved_result") {
+        return;
+    }
+    let dir = temp_dir("scm-conflict-merge");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-q", "-m", "base"]);
+    let main_branch = run(&["symbolic-ref", "--short", "HEAD"]).trim().to_string();
+    run(&["checkout", "-q", "-b", "topic"]);
+    std::fs::write(dir.join("a.txt"), "theirs\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-q", "-m", "topic"]);
+    run(&["checkout", "-q", &main_branch]);
+    std::fs::write(dir.join("a.txt"), "ours\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-q", "-m", "ours"]);
+    let merge = std::process::Command::new("git")
+        .args(["merge", "topic"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "merge should conflict");
+
+    let cfg = temp_config("scm-conflict-merge");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        let loaded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.is_repo && wb.git_status.conflicts.len() == 1
+        });
+        assert!(loaded, "conflict status did not load: {:?}", wb(&h, cx).git_status);
+        cx.simulate_key_with(w, "", "g", true, true);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "scm-merge-editor-0").is_some());
+        let open = cx.element_bounds(w, "scm-merge-editor-0").unwrap();
+        cx.simulate_click(w, open.origin.x + 6.0, open.origin.y + 6.0);
+        cx.draw(w);
+        let opened = pump_until(cx, w, &h, timeout, |wb| wb.merge_editor.is_some());
+        assert!(
+            opened,
+            "merge editor did not open: status {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let editor = wb.merge_editor.as_ref().unwrap();
+            assert_eq!(editor.git_conflict.as_deref(), Some(Path::new("a.txt")));
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Merge);
+            assert!(editor.merge.conflict_count >= 1);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "tab-merge").is_some());
+
+        // Reopen through the VS Code command alias.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("merge.close", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).merge_editor.is_none());
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("git.openMergeEditor", window, cx);
+        });
+        cx.draw(w);
+        let reopened = pump_until(cx, w, &h, timeout, |wb| wb.merge_editor.is_some());
+        assert!(reopened, "merge editor did not reopen via alias");
+
+        // Resolve with incoming, complete and stage the result.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("merge.accept_all_incoming", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("merge.complete", window, cx);
+        });
+        cx.draw(w);
+        let staged = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.conflicts.is_empty()
+                && wb.git_status
+                    .staged
+                    .iter()
+                    .any(|change| change.path == Path::new("a.txt"))
+        });
+        assert!(
+            staged,
+            "resolved conflict was not staged: {:?} / status {:?}",
+            wb(&h, cx).git_status,
+            wb(&h, cx).status_message
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "theirs\n");
+        let cached = run(&["diff", "--cached", "--name-only"]);
+        assert!(cached.lines().any(|line| line == "a.txt"), "{cached}");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn merge_editor_navigates_resolves_compares_base_and_completes() {
     let dir = temp_dir("merge-editor");
     let current = dir.join("current.txt");

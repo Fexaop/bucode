@@ -58,6 +58,16 @@ impl GitStatus {
     }
 }
 
+/// Three-way index stages for an unmerged path. Missing stages are `None`
+/// (for example add/add conflicts have no base, modify/delete conflicts have
+/// no incoming side).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConflictStages {
+    pub base: Option<String>,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
+}
+
 fn git_command(root: &Path, c_locale: bool) -> Command {
     let mut command = Command::new("git");
     // Pass paths through literally so filenames containing glob or pathspec
@@ -477,6 +487,34 @@ fn repo_path(top: &Path, path: &Path) -> Result<PathBuf, String> {
         return Err(format!("invalid repository path: {}", path.display()));
     }
     Ok(full)
+}
+
+fn stage_spec(stage: u8, path: &Path) -> OsString {
+    let mut spec = OsString::from(format!(":{stage}:"));
+    spec.push(path.as_os_str());
+    spec
+}
+
+fn show_conflict_stage(root: &Path, stage: u8, path: &Path) -> Option<String> {
+    let spec = stage_spec(stage, path);
+    run_git_raw(root, [OsStr::new("show"), spec.as_os_str()], false)
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Read the base/ours/theirs index stages of a conflicted path. Paths are
+/// repository-root relative, matching `git status` output. Runs on a worker
+/// thread when called from the SCM UI.
+pub fn conflict_stages(root: &Path, path: &Path) -> Result<ConflictStages, String> {
+    let top = repo_top_level(root)?;
+    repo_path(&top, path)?;
+    let base = show_conflict_stage(&top, 1, path);
+    let ours = show_conflict_stage(&top, 2, path);
+    let theirs = show_conflict_stage(&top, 3, path);
+    if base.is_none() && ours.is_none() && theirs.is_none() {
+        return Err(format!("{} has no merge conflict stages", path.display()));
+    }
+    Ok(ConflictStages { base, ours, theirs })
 }
 
 pub fn stage(root: &Path, path: impl AsRef<Path>) -> Result<String, String> {
@@ -1413,5 +1451,46 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn conflict_stages_reads_base_ours_and_theirs() {
+        if !git_available() {
+            return;
+        }
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("bucode-git-stages-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let status = Command::new("git").args(args).current_dir(&dir).status().unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-q", "-m", "base"]);
+        let main_branch = query_status_core(&dir).branch.unwrap();
+        create_branch(&dir, "topic").unwrap();
+        std::fs::write(dir.join("a.txt"), "theirs\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-q", "-m", "topic"]);
+        checkout_branch(&dir, &main_branch).unwrap();
+        std::fs::write(dir.join("a.txt"), "ours\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-q", "-m", "main"]);
+        let merged = merge_branch(&dir, "topic").unwrap();
+        assert!(merged.contains("conflicts"), "{merged}");
+        let stages = conflict_stages(&dir, Path::new("a.txt")).unwrap();
+        assert_eq!(stages.base.as_deref(), Some("base\n"));
+        assert_eq!(stages.ours.as_deref(), Some("ours\n"));
+        assert_eq!(stages.theirs.as_deref(), Some("theirs\n"));
+        // A clean path (or a path that does not exist) has no conflict stages.
+        assert!(conflict_stages(&dir, Path::new("missing.txt")).is_err());
+        merge_abort(&dir).unwrap();
+        assert!(conflict_stages(&dir, Path::new("a.txt")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

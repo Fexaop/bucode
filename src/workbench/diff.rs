@@ -117,6 +117,9 @@ pub struct MergeEditorState {
     pub active_conflict: usize,
     pub show_base: bool,
     pub scroll_y: f32,
+    /// Repository-relative path for a git conflict opened from SCM; when
+    /// present, completing the merge stages the resolved result.
+    pub git_conflict: Option<PathBuf>,
     layout: Vec<MergeViewRow>,
 }
 
@@ -129,6 +132,7 @@ impl MergeEditorState {
         current_text: &str,
         incoming_text: &str,
         base_text: &str,
+        git_conflict: Option<PathBuf>,
     ) -> Self {
         let merge = MergeDocument::new(base_text, current_text, incoming_text);
         let layout = merge_row_layout(&merge);
@@ -145,6 +149,7 @@ impl MergeEditorState {
             active_conflict: 0,
             show_base: false,
             scroll_y: 0.0,
+            git_conflict,
             layout,
         }
     }
@@ -511,6 +516,37 @@ impl Workbench {
             &current_text,
             &incoming_text,
             &base_text,
+            None,
+        ));
+        self.focus = FocusArea::Merge;
+        cx.notify();
+        true
+    }
+
+    /// Open a three-way merge from in-memory texts. Git conflict stages may
+    /// omit a side (add/add has no base, modify/delete has no incoming or
+    /// current file), so missing sides are passed as empty text. When
+    /// `git_conflict` is set, completing the merge stages that repo-relative
+    /// path.
+    pub fn open_merge_texts(
+        &mut self,
+        result_path: &Path,
+        current_text: &str,
+        incoming_text: &str,
+        base_text: &str,
+        git_conflict: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.clear_other_global_views_for_merge();
+        self.merge_editor = Some(MergeEditorState::new(
+            result_path.to_path_buf(),
+            result_path.to_path_buf(),
+            result_path.to_path_buf(),
+            result_path.to_path_buf(),
+            current_text,
+            incoming_text,
+            base_text,
+            git_conflict,
         ));
         self.focus = FocusArea::Merge;
         cx.notify();
@@ -853,9 +889,20 @@ impl Workbench {
             return;
         }
         let text = editor.merge.resolved_text();
-        match std::fs::write(&editor.result_path, text) {
+        let result_path = editor.result_path.clone();
+        let git_conflict = if require_resolved {
+            editor.git_conflict.clone()
+        } else {
+            None
+        };
+        match std::fs::write(&result_path, text) {
             Ok(()) => {
-                self.status_message = Some(format!("Saved merge result to {}", editor.result_path.display()));
+                if let Some(path) = git_conflict {
+                    self.run_git_action(super::git::GitAction::Stage(path), cx);
+                } else {
+                    self.status_message =
+                        Some(format!("Saved merge result to {}", result_path.display()));
+                }
             }
             Err(err) => {
                 self.status_message = Some(format!("Merge save failed: {err}"));
