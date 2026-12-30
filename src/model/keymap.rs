@@ -194,6 +194,27 @@ fn display_key(key: &str) -> String {
     }
 }
 
+/// Debug session state exposed through the `debugState` context key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DebugContextState {
+    #[default]
+    Inactive,
+    Initializing,
+    Running,
+    Stopped,
+}
+
+impl DebugContextState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Initializing => "initializing",
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
 /// Key state used by `when` clauses.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeyContext {
@@ -217,6 +238,9 @@ pub struct KeyContext {
     pub editor_word_wrap: bool,
     pub panel_maximized: bool,
     pub in_zen_mode: bool,
+    pub in_debug_mode: bool,
+    pub debug_state: DebugContextState,
+    pub debug_type: Option<String>,
     pub resource_language: String,
     pub resource_scheme: String,
     pub resource_filename: String,
@@ -818,6 +842,19 @@ impl KeyContext {
             "editorWordWrap" => boolean(self.editor_word_wrap),
             "panelMaximized" => boolean(self.panel_maximized),
             "inZenMode" | "zenMode" => boolean(self.in_zen_mode),
+            "inDebugMode" => boolean(
+                self.in_debug_mode || self.debug_state != DebugContextState::Inactive,
+            ),
+            "debugState" => string(self.debug_state.as_str()),
+            "debugType" => self
+                .debug_type
+                .as_deref()
+                .filter(|kind| !kind.is_empty())
+                .map(|kind| WhenValue::Str(kind.to_string())),
+            "shellExecutionSupported"
+            | "processExecutionSupported"
+            | "customExecutionSupported" => boolean(true),
+            "notebookEditorFocused" => boolean(false),
             "resourceLangId" | "editorLangId" => string(&self.resource_language),
             "resourceScheme" => string(&self.resource_scheme),
             "resourceFilename" => string(&self.resource_filename),
@@ -1780,6 +1817,84 @@ mod tests {
             Lookup::Exact("file.save_all".into())
         );
         assert_eq!(km.display_for("file.save_all"), Some("Ctrl+K S"));
+    }
+
+    #[test]
+    fn debug_and_task_context_keys_evaluate_when_clauses() {
+        let inactive = KeyContext::default();
+        assert!(!inactive.eval("inDebugMode"));
+        assert!(inactive.eval("!inDebugMode"));
+        assert!(inactive.eval("debugState == inactive"));
+        assert!(!inactive.eval("debugState == running"));
+        assert!(!inactive.eval("debugType"));
+        assert!(inactive.eval("!debugType"));
+        assert!(inactive.eval("debugType != node"));
+        assert!(inactive.eval("shellExecutionSupported"));
+        assert!(inactive.eval("processExecutionSupported"));
+        assert!(inactive.eval("customExecutionSupported"));
+        assert!(inactive.eval(
+            "shellExecutionSupported && processExecutionSupported && customExecutionSupported"
+        ));
+        assert!(!inactive.eval("notebookEditorFocused"));
+        assert!(inactive.eval("!notebookEditorFocused"));
+
+        let active = KeyContext {
+            in_debug_mode: true,
+            debug_state: DebugContextState::Stopped,
+            debug_type: Some("node".into()),
+            ..Default::default()
+        };
+        assert!(active.eval("inDebugMode"));
+        assert!(active.eval("debugState == stopped"));
+        assert!(active.eval("debugState != running"));
+        assert!(active.eval("debugState != inactive"));
+        assert!(active.eval("debugType == node"));
+        assert!(active.eval("debugType != python"));
+        assert!(active.eval("debugType =~ /^nod/"));
+
+        for (state, name) in [
+            (DebugContextState::Inactive, "inactive"),
+            (DebugContextState::Initializing, "initializing"),
+            (DebugContextState::Running, "running"),
+            (DebugContextState::Stopped, "stopped"),
+        ] {
+            assert_eq!(state.as_str(), name);
+            let ctx = KeyContext {
+                debug_state: state,
+                ..Default::default()
+            };
+            assert!(ctx.eval(&format!("debugState == {name}")));
+            assert_eq!(
+                ctx.eval("inDebugMode"),
+                state != DebugContextState::Inactive
+            );
+        }
+    }
+
+    #[test]
+    fn set_context_extra_overrides_builtin_debug_and_capability_keys() {
+        let mut ctx = KeyContext {
+            in_debug_mode: true,
+            debug_state: DebugContextState::Running,
+            debug_type: Some("node".into()),
+            ..Default::default()
+        };
+        assert!(ctx.eval("inDebugMode && debugType == node"));
+
+        ctx.extra.insert("inDebugMode".into(), serde_json::json!(false));
+        ctx.extra.insert("debugState".into(), serde_json::json!("stopped"));
+        ctx.extra.insert("debugType".into(), serde_json::json!("python"));
+        ctx.extra
+            .insert("shellExecutionSupported".into(), serde_json::json!(false));
+        ctx.extra
+            .insert("notebookEditorFocused".into(), serde_json::json!(true));
+
+        assert!(ctx.eval("!inDebugMode"));
+        assert!(ctx.eval("debugState == stopped"));
+        assert!(ctx.eval("debugType == python"));
+        assert!(ctx.eval("!shellExecutionSupported"));
+        assert!(ctx.eval("processExecutionSupported && customExecutionSupported"));
+        assert!(ctx.eval("notebookEditorFocused"));
     }
 
     #[test]

@@ -38,7 +38,9 @@ use crate::model::document::{
 };
 use crate::model::extension_state::ExtensionState;
 use crate::model::git::GitStatus;
-use crate::model::keymap::{Chord, ExtensionKeybinding, KeyContext, Keymap, parse_sequence};
+use crate::model::keymap::{
+    Chord, DebugContextState, ExtensionKeybinding, KeyContext, Keymap, parse_sequence,
+};
 use crate::model::debug::normalize_debug_path;
 use crate::model::session::{
     PersistedDataBreakpoint, PersistedExceptionFilter, PersistedFunctionBreakpoint,
@@ -5961,6 +5963,59 @@ impl Workbench {
 
     // ---- settings / keymap -------------------------------------------------
 
+    /// Resolve VS Code's debug context keys from the active debug session.
+    /// A selected compound child takes precedence while it is active; when it
+    /// is not, fall back to the active primary session and then any active
+    /// compound child.
+    fn debug_context_keys(&self) -> (bool, DebugContextState, Option<String>) {
+        let active_status = |status: DebugStatus| {
+            matches!(
+                status,
+                DebugStatus::Starting | DebugStatus::Running | DebugStatus::Paused
+            )
+        };
+        if !self.debug.is_active() {
+            return (false, DebugContextState::Inactive, None);
+        }
+        let selected = self
+            .debug
+            .selected_session
+            .and_then(|index| self.debug.compound_children.get(index))
+            .filter(|child| active_status(child.status));
+        let (status, debug_type) = if let Some(child) = selected {
+            (child.status, Some(child.kind.as_str()))
+        } else if active_status(self.debug.status) {
+            (
+                self.debug.status,
+                self.debug.session_type.as_deref().or_else(|| {
+                    self.debug
+                        .active_config
+                        .as_ref()
+                        .map(|config| config.kind.as_str())
+                }),
+            )
+        } else if let Some(child) = self
+            .debug
+            .compound_children
+            .iter()
+            .find(|child| active_status(child.status))
+        {
+            (child.status, Some(child.kind.as_str()))
+        } else {
+            return (false, DebugContextState::Inactive, None);
+        };
+        let state = match status {
+            DebugStatus::Starting => DebugContextState::Initializing,
+            DebugStatus::Running => DebugContextState::Running,
+            DebugStatus::Paused => DebugContextState::Stopped,
+            DebugStatus::Idle | DebugStatus::Terminated => DebugContextState::Inactive,
+        };
+        let debug_type = debug_type
+            .filter(|kind| !kind.is_empty())
+            .map(str::to_string);
+        (true, state, debug_type)
+    }
+
     pub fn key_context(&self) -> KeyContext {
         let focus = self.focus;
         let active = self.active_doc();
@@ -6034,6 +6089,7 @@ impl Workbench {
         extra.insert("isMacintosh".to_string(), serde_json::json!(false));
         extra.insert("isMac".to_string(), serde_json::json!(false));
         extra.insert("isRemote".to_string(), serde_json::json!(false));
+        let (in_debug_mode, debug_state, debug_type) = self.debug_context_keys();
         KeyContext {
             editor_text_focus: focus == FocusArea::Editor,
             editor_focus: matches!(focus, FocusArea::Editor | FocusArea::Find),
@@ -6067,6 +6123,9 @@ impl Workbench {
                 .is_some_and(|idx| self.doc_word_wrap(idx)),
             panel_maximized: self.panel_maximized,
             in_zen_mode: self.zen_mode,
+            in_debug_mode,
+            debug_state,
+            debug_type,
             resource_language: language,
             resource_scheme: scheme,
             resource_filename: filename,
@@ -7929,6 +7988,65 @@ mod tests {
                 assert!(wb.lsp_clients.is_empty());
             }
         });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn key_context_exposes_debug_and_capability_keys() {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "bucode-wb-context-{}-{id}",
+            std::process::id()
+        ));
+        let cfg = base.join("cfg");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let mut wb = Workbench::new_with_config(None, Some(cfg));
+
+        let ctx = wb.key_context();
+        assert!(ctx.eval("!inDebugMode"));
+        assert!(ctx.eval("debugState == inactive"));
+        assert!(ctx.eval("!debugType"));
+        assert!(ctx.eval(
+            "shellExecutionSupported && processExecutionSupported && customExecutionSupported"
+        ));
+        assert!(ctx.eval("!notebookEditorFocused"));
+        // Built-in debug/capability keys are resolved from fields/constants
+        // rather than inserted into the cloned extension context map.
+        assert!(ctx.extra.get("inDebugMode").is_none());
+        assert!(ctx.extra.get("debugState").is_none());
+        assert!(ctx.extra.get("debugType").is_none());
+        assert!(ctx.extra.get("shellExecutionSupported").is_none());
+
+        wb.debug.status = DebugStatus::Starting;
+        wb.debug.session_type = Some("node".into());
+        let ctx = wb.key_context();
+        assert!(ctx.eval("inDebugMode"));
+        assert!(ctx.eval("debugState == initializing"));
+        assert!(ctx.eval("debugType == node"));
+
+        wb.debug.status = DebugStatus::Running;
+        let ctx = wb.key_context();
+        assert!(ctx.eval("inDebugMode"));
+        assert!(ctx.eval("debugState == running"));
+        assert!(ctx.eval("debugType == node"));
+
+        wb.debug.status = DebugStatus::Paused;
+        let ctx = wb.key_context();
+        assert!(ctx.eval("inDebugMode"));
+        assert!(ctx.eval("debugState == stopped"));
+        assert!(ctx.eval("debugType == node"));
+
+        // A finished session (even with a stale session_type) publishes
+        // inactive/false and omits debugType.
+        wb.debug.status = DebugStatus::Terminated;
+        let ctx = wb.key_context();
+        assert!(ctx.eval("!inDebugMode"));
+        assert!(ctx.eval("debugState == inactive"));
+        assert!(ctx.eval("!debugType"));
+        assert!(ctx.eval("debugType != node"));
+
+        drop(wb);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
