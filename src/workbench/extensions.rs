@@ -3689,7 +3689,6 @@ impl Workbench {
                     push_bounded_webview_history(&mut panel.received_messages, message);
                 }
                 self.push_output(format!("[webview {panel_id}] {summary}"));
-                self.status_message = Some(format!("Webview message: {summary}"));
             }
             ExtHostEvent::WebviewReveal { panel_id } => {
                 if self.ext_webviews.contains_key(&panel_id) {
@@ -3727,7 +3726,6 @@ impl Workbench {
                     push_bounded_webview_history(&mut view.received_messages, message);
                 }
                 self.push_output(format!("[webview view {view_id}] {summary}"));
-                self.status_message = Some(format!("Webview view message: {summary}"));
             }
             ExtHostEvent::WebviewViewShow { view_id } => {
                 if let Some(contribution) = self
@@ -4386,12 +4384,10 @@ impl Workbench {
             cx.notify();
             return;
         };
-        let summary = bound_webview_message_log(&message);
         if let Some(view) = self.ext_webview_views.get_mut(view_id) {
             push_bounded_webview_history(&mut view.sent_messages, message.clone());
         }
         host.webview_view_message(view_id, message);
-        self.status_message = Some(format!("Webview view sent: {summary}"));
         cx.notify();
     }
 
@@ -4406,12 +4402,10 @@ impl Workbench {
             cx.notify();
             return;
         };
-        let summary = bound_webview_message_log(&message);
         if let Some(panel) = self.ext_webviews.get_mut(panel_id) {
             push_bounded_webview_history(&mut panel.sent_messages, message.clone());
         }
         host.webview_message(panel_id, message);
-        self.status_message = Some(format!("Webview sent: {summary}"));
         cx.notify();
     }
 

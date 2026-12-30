@@ -182,6 +182,16 @@ html, body {
   color: var(--fg);
 }
 
+.title-nav-btn.disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.title-nav-btn.disabled:hover {
+  background: transparent;
+  color: var(--fg-dim);
+}
+
 .title-search {
   color: var(--fg-dim);
   font-size: 14px;
@@ -194,22 +204,6 @@ html, body {
   max-width: 360px;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.title-update-btn {
-  padding: 3px 9px;
-  margin-right: 8px;
-  border-radius: 3px;
-  background: var(--accent);
-  color: var(--active-fg);
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.title-update-btn:hover {
-  background: var(--accent-hover);
 }
 
 .title-layout-actions {
@@ -1652,6 +1646,10 @@ html, body {
 
 .status-item.status-ext-item {
   max-width: 220px;
+  /* Keep status items readable instead of shrinking every label into a
+     few characters when extensions contribute many entries. Overflow is
+     clipped by the status container in priority order. */
+  flex: 0 0 auto;
 }
 
 .status-item.status-message {

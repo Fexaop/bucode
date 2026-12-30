@@ -73,6 +73,8 @@ impl Workbench {
         } else {
             "bucode".to_string()
         };
+        let can_go_back = self.navigation.can_go_back();
+        let can_go_forward = self.navigation.can_go_forward();
         let center = div()
             .id("title-center")
             .class("title-center")
@@ -86,15 +88,37 @@ impl Workbench {
             .child(
                 div()
                     .id("title-back")
-                    .class("title-nav-btn")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .class(if can_go_back {
+                        "title-nav-btn"
+                    } else {
+                        "title-nav-btn disabled"
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.go_back();
+                            cx.notify();
+                        }),
+                    )
                     .child(icons::icon(icons::ARROW_LEFT)),
             )
             .child(
                 div()
                     .id("title-forward")
-                    .class("title-nav-btn")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .class(if can_go_forward {
+                        "title-nav-btn"
+                    } else {
+                        "title-nav-btn disabled"
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.go_forward();
+                            cx.notify();
+                        }),
+                    )
                     .child(icons::icon(icons::ARROW_RIGHT)),
             )
             .child(div().class("title-search").child(icons::icon(icons::SEARCH)))
@@ -102,17 +126,6 @@ impl Workbench {
 
         let controls = div()
             .class("window-controls")
-            .child(
-                div()
-                    .id("title-update")
-                    .class("title-update-btn")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.status_message = Some("bucode is up to date".to_string());
-                        cx.notify();
-                    }))
-                    .child("Update"),
-            )
             .child(
                 div()
                     .class("title-layout-actions")

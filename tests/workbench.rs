@@ -12948,7 +12948,8 @@ fn vscode_chrome_layout_menus_activity_explorer_statusbar_and_one_dark() {
         assert!(cx.element_bounds(w, "title-center").is_some());
         assert!(cx.element_bounds(w, "title-back").is_some());
         assert!(cx.element_bounds(w, "title-forward").is_some());
-        assert!(cx.element_bounds(w, "title-update").is_some());
+        // Auto-update is not implemented yet; do not show a fake Update button.
+        assert!(cx.element_bounds(w, "title-update").is_none());
         // Activity bar: top views + Run + bottom remote/accounts/gear.
         let explorer = cx.element_bounds(w, "activity-Explorer").unwrap();
         let settings = cx.element_bounds(w, "activity-Settings").unwrap();
@@ -21925,6 +21926,108 @@ exports.activate = function () {
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn titlebar_back_and_forward_buttons_navigate_history() {
+    let dir = temp_dir("titlebar-nav");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, "alpha\nline two\nline three\n").unwrap();
+    std::fs::write(&b, "beta\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&a));
+        let w = h.id;
+        cx.draw(w);
+        let back = cx.element_bounds(w, "title-back").expect("back button");
+        cx.simulate_click(w, back.origin.x + back.size.width / 2.0, back.origin.y + back.size.height / 2.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(a.as_path()));
+
+        h.update(cx, |wb, _, cx| {
+            let idx = wb.active.unwrap();
+            wb.docs[idx].doc.set_cursor(Position::new(2, 0), false);
+            cx.notify();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, cx| {
+            wb.load_file(&b);
+            cx.notify();
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(b.as_path()));
+
+        let back = cx.element_bounds(w, "title-back").expect("back button");
+        cx.simulate_click(w, back.origin.x + back.size.width / 2.0, back.origin.y + back.size.height / 2.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.active_doc().unwrap().doc.path.as_deref(), Some(a.as_path()));
+            assert_eq!(wb.active_doc().unwrap().doc.cursor(), Position::new(2, 0));
+        }
+
+        let forward = cx.element_bounds(w, "title-forward").expect("forward button");
+        cx.simulate_click(
+            w,
+            forward.origin.x + forward.size.width / 2.0,
+            forward.origin.y + forward.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(b.as_path()));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn status_bar_extension_items_do_not_shrink_into_unreadable_labels() {
+    let dir = temp_dir("statusbar-crowded");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        let item = |text: &str, priority: i32| bucode::workbench::ExtStatusItem {
+            text: text.to_string(),
+            visible: true,
+            alignment: 1,
+            priority,
+            ..Default::default()
+        };
+        h.update(cx, |wb, _, cx| {
+            wb.ext_status_items.clear();
+            for i in 0..10 {
+                wb.ext_status_items.insert(
+                    format!("crowd-{i}"),
+                    item(&format!("Status Item {i:02} Ready"), 100 - i),
+                );
+            }
+            cx.notify();
+        });
+        cx.draw(w);
+        let first = cx
+            .element_bounds(w, "status-ext-crowd-0")
+            .expect("first status item");
+        assert!(
+            first.size.width >= 100.0,
+            "status item shrank instead of clipping overflow: {:?}",
+            first
+        );
+        let second = cx
+            .element_bounds(w, "status-ext-crowd-1")
+            .expect("second status item");
+        assert!(
+            second.size.width >= 100.0,
+            "second status item shrank: {:?}",
+            second
+        );
+        let cursor = cx.element_bounds(w, "status-cursor").expect("cursor item");
+        assert!(
+            cursor.origin.x + cursor.size.width <= 1281.0,
+            "right-side status items overflowed: {:?}",
+            cursor
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
