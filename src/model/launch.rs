@@ -181,7 +181,7 @@ fn scalar_string(value: &Value) -> Option<String> {
     }
 }
 
-fn parse_input(value: &Value, source: Option<&Path>) -> Option<LaunchInput> {
+pub(crate) fn parse_input(value: &Value, source: Option<&Path>) -> Option<LaunchInput> {
     let obj = value.as_object()?;
     let id = obj.get("id").and_then(Value::as_str)?.trim().to_string();
     if id.is_empty() {
@@ -514,65 +514,72 @@ pub fn substitute_launch_vars_with_inputs(
     resolve_string(text, &ctx)
 }
 
+/// Collect `${input:id}` placeholders from a string in encounter order,
+/// deduplicated via `seen`.
+pub(crate) fn collect_input_refs(
+    text: &str,
+    out: &mut Vec<String>,
+    seen: &mut BTreeSet<String>,
+) {
+    let mut rest = text;
+    while let Some(start) = rest.find("${input:") {
+        let after = &rest[start + "${input:".len()..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        let id = after[..end].trim().to_string();
+        if !id.is_empty() && seen.insert(id.clone()) {
+            out.push(id);
+        }
+        rest = &after[end + 1..];
+    }
+}
+
+fn walk_input_refs(
+    value: &Value,
+    out: &mut Vec<String>,
+    seen: &mut BTreeSet<String>,
+) {
+    match value {
+        Value::String(text) => collect_input_refs(text, out, seen),
+        Value::Array(items) => {
+            for item in items {
+                walk_input_refs(item, out, seen);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                walk_input_refs(item, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Placeholder input ids referenced by a configuration, in encounter order and
 /// deduplicated.
 pub fn config_input_refs(config: &LaunchConfig) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut push_str = |text: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>| {
-        let mut rest = text;
-        while let Some(start) = rest.find("${input:") {
-            let after = &rest[start + "${input:".len()..];
-            let Some(end) = after.find('}') else {
-                break;
-            };
-            let id = after[..end].trim().to_string();
-            if !id.is_empty() && seen.insert(id.clone()) {
-                out.push(id);
-            }
-            rest = &after[end + 1..];
-        }
-    };
-    fn walk(
-        value: &Value,
-        out: &mut Vec<String>,
-        seen: &mut BTreeSet<String>,
-        push_str: &mut impl FnMut(&str, &mut Vec<String>, &mut BTreeSet<String>),
-    ) {
-        match value {
-            Value::String(text) => push_str(text, out, seen),
-            Value::Array(items) => {
-                for item in items {
-                    walk(item, out, seen, push_str);
-                }
-            }
-            Value::Object(map) => {
-                for item in map.values() {
-                    walk(item, out, seen, push_str);
-                }
-            }
-            _ => {}
-        }
-    }
     for part in &config.adapter_command {
-        push_str(part, &mut out, &mut seen);
+        collect_input_refs(part, &mut out, &mut seen);
     }
     if let Some(program) = &config.program {
-        push_str(program, &mut out, &mut seen);
+        collect_input_refs(program, &mut out, &mut seen);
     }
     for arg in &config.args {
-        push_str(arg, &mut out, &mut seen);
+        collect_input_refs(arg, &mut out, &mut seen);
     }
     if let Some(cwd) = &config.cwd {
-        push_str(cwd, &mut out, &mut seen);
+        collect_input_refs(cwd, &mut out, &mut seen);
     }
     for value in config.env.values() {
-        push_str(value, &mut out, &mut seen);
+        collect_input_refs(value, &mut out, &mut seen);
     }
     for member in &config.compound {
-        push_str(member, &mut out, &mut seen);
+        collect_input_refs(member, &mut out, &mut seen);
     }
-    walk(&config.raw, &mut out, &mut seen, &mut push_str);
+    walk_input_refs(&config.raw, &mut out, &mut seen);
     out
 }
 

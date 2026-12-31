@@ -28215,3 +28215,146 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn debugger_prelaunch_task_inputs_prompt_and_substitute_fields() {
+    use bucode::workbench::{DebugStatus, InputPurpose, Overlay, PaletteMode};
+
+    let dir = temp_dir("debug-prelaunch-inputs");
+    let file = dir.join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let cfg = temp_config("debug-prelaunch-inputs");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let launch = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [{
+            "name": "Task Input Launch",
+            "type": "mock",
+            "request": "launch",
+            "program": "${file}",
+            "preLaunchTask": "Build Inputs",
+            "env": { "MOCK_DAP_LOG": log_path.display().to_string() },
+            "stopOnEntry": true
+        }]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&launch).unwrap(),
+    )
+    .unwrap();
+    let tasks = serde_json::json!({
+        "version": "2.0.0",
+        "inputs": [
+            {
+                "id": "tag",
+                "type": "promptString",
+                "description": "Build tag",
+                "default": "alpha"
+            },
+            {
+                "id": "mode",
+                "type": "pickString",
+                "description": "Build mode",
+                "options": [
+                    { "label": "Fast", "value": "fast" },
+                    { "label": "Slow", "value": "slow" }
+                ],
+                "default": "slow"
+            }
+        ],
+        "tasks": [{
+            "label": "Build Inputs",
+            "type": "shell",
+            "command": "printf '%s:%s' '${input:tag}' '${input:mode}' > task_input.txt",
+            "options": { "cwd": "${workspaceFolder}" }
+        }]
+    });
+    std::fs::write(
+        dir.join(".vscode/tasks.json"),
+        serde_json::to_string_pretty(&tasks).unwrap(),
+    )
+    .unwrap();
+    let marker = dir.join("task_input.txt");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        match &wb(&h, cx).overlay {
+            Overlay::Input(state) => {
+                assert_eq!(state.title, "Build tag");
+                assert_eq!(state.value, "alpha");
+                assert_eq!(state.purpose, InputPurpose::DebugLaunchInput);
+            }
+            other => panic!("expected task promptString overlay, got {other:?}"),
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert!(wb.debug.pending_prelaunch.is_none());
+            assert!(!wb.debug.is_active());
+            assert_eq!(wb.debug.status, DebugStatus::Idle);
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("cancelled"))
+            );
+        }
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        assert!(matches!(&wb(&h, cx).overlay, Overlay::Input(_)));
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        match &wb(&h, cx).overlay {
+            Overlay::Palette(state) => {
+                assert_eq!(state.mode, PaletteMode::DebugInputPick);
+                assert_eq!(state.selected, 1, "default task pickString option is preselected");
+            }
+            other => panic!("expected task pickString palette, got {other:?}"),
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let launched = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.session_name.as_deref() == Some("Task Input Launch")
+                && wb.debug.pending_prelaunch.is_none()
+                && std::fs::read_to_string(&marker).ok().as_deref() == Some("alpha:slow")
+        });
+        assert!(
+            launched,
+            "task inputs did not resolve into preLaunchTask fields: status={:?} marker={:?} overlay={:?} message={:?}",
+            wb(&h, cx).debug.status,
+            std::fs::read_to_string(&marker).ok(),
+            wb(&h, cx).overlay,
+            wb(&h, cx).status_message
+        );
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        assert_eq!(
+            records.iter().filter(|record| record["event"] == "launch").count(),
+            1,
+            "adapter should launch after task inputs resolve: {records:?}"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

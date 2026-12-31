@@ -8,6 +8,7 @@ use fancy_regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::launch::{collect_input_refs, parse_input, LaunchInput};
 use super::settings::parse_jsonc;
 
 /// Which documents a problem matcher may attach diagnostics to.
@@ -274,6 +275,43 @@ impl TaskDefinition {
             && self.command.is_none()
             && self.process.is_none()
     }
+}
+
+/// Parsed `tasks.json` content: task definitions plus their shared `inputs`.
+#[derive(Clone, Debug, Default)]
+pub struct TaskWorkspace {
+    pub tasks: Vec<TaskDefinition>,
+    pub inputs: Vec<LaunchInput>,
+}
+
+/// `${input:id}` placeholders referenced by a task, in encounter order and
+/// deduplicated.
+pub fn task_input_refs(task: &TaskDefinition) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push = |text: &str| collect_input_refs(text, &mut out, &mut seen);
+    if let Some(command) = &task.command {
+        push(command);
+    }
+    if let Some(command_line) = &task.command_line {
+        push(command_line);
+    }
+    for arg in &task.args {
+        push(arg);
+    }
+    if let Some(cwd) = &task.cwd {
+        push(&cwd.to_string_lossy());
+    }
+    for value in task.env.values() {
+        push(value);
+    }
+    if let Some(shell_path) = &task.shell_path {
+        push(shell_path);
+    }
+    for arg in &task.shell_args {
+        push(arg);
+    }
+    out
 }
 
 fn parse_depends_on(value: Option<&Value>) -> Vec<String> {
@@ -1158,6 +1196,23 @@ pub fn parse_tasks_json_for_platform(
     text: &str,
     platform: TaskPlatform,
 ) -> Result<Vec<TaskDefinition>, String> {
+    Ok(parse_tasks_workspace_for_platform(text, platform, None)?.tasks)
+}
+
+/// Parse a JSONC `tasks.json` file into tasks and shared input definitions.
+pub fn parse_tasks_workspace(
+    text: &str,
+    source: Option<&Path>,
+) -> Result<TaskWorkspace, String> {
+    parse_tasks_workspace_for_platform(text, TaskPlatform::current(), source)
+}
+
+/// Parse tasks and inputs while selecting a fixed platform override.
+pub fn parse_tasks_workspace_for_platform(
+    text: &str,
+    platform: TaskPlatform,
+    source: Option<&Path>,
+) -> Result<TaskWorkspace, String> {
     let value = parse_jsonc(text).map_err(|e| format!("{e}"))?;
     let matchers = ProblemMatcherContext::from_config(&value, platform);
     let mut tasks = value
@@ -1189,33 +1244,60 @@ pub fn parse_tasks_json_for_platform(
             }
         }
     }
-    Ok(tasks)
+    let inputs = value
+        .get("inputs")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| parse_input(item, source))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(TaskWorkspace { tasks, inputs })
 }
 
-/// Load tasks from `.vscode/tasks.json` then `.bucode/tasks.json`
-/// (`.bucode` entries override by label).
-pub fn load_task_definitions(root: &Path) -> Result<Vec<TaskDefinition>, String> {
+/// Load tasks and inputs from `.vscode/tasks.json` then
+/// `.bucode/tasks.json` (`.bucode` entries override by label/id).
+pub fn load_task_workspace(root: &Path) -> Result<TaskWorkspace, String> {
     let candidates = [
         root.join(".vscode").join("tasks.json"),
         root.join(".bucode").join("tasks.json"),
     ];
-    let mut tasks: Vec<TaskDefinition> = Vec::new();
+    let mut workspace = TaskWorkspace::default();
     for path in candidates {
         let Ok(text) = super::read_text_file_limited(&path, super::MAX_WORKSPACE_TEXT_BYTES)
         else {
             continue;
         };
-        let parsed = parse_tasks_json(&text)
+        let parsed = parse_tasks_workspace(&text, Some(&path))
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        for task in parsed {
-            if let Some(existing) = tasks.iter_mut().find(|item| item.label == task.label) {
+        for task in parsed.tasks {
+            if let Some(existing) = workspace
+                .tasks
+                .iter_mut()
+                .find(|item| item.label == task.label)
+            {
                 *existing = task;
             } else {
-                tasks.push(task);
+                workspace.tasks.push(task);
+            }
+        }
+        for input in parsed.inputs {
+            if let Some(existing) = workspace.inputs.iter_mut().find(|item| item.id == input.id) {
+                *existing = input;
+            } else {
+                workspace.inputs.push(input);
             }
         }
     }
-    Ok(tasks)
+    Ok(workspace)
+}
+
+/// Load tasks from `.vscode/tasks.json` then `.bucode/tasks.json`
+/// (`.bucode` entries override by label).
+pub fn load_task_definitions(root: &Path) -> Result<Vec<TaskDefinition>, String> {
+    Ok(load_task_workspace(root)?.tasks)
 }
 
 /// Find a task by label for `preLaunchTask` execution.
@@ -1563,7 +1645,15 @@ pub fn resolve_task_plan_tree(
     root: &Path,
     label: &str,
 ) -> Result<Option<TaskPlan>, String> {
-    let tasks = load_task_definitions(root)?;
+    let workspace = load_task_workspace(root)?;
+    resolve_task_plan_tree_from_tasks(&workspace.tasks, label)
+}
+
+/// Resolve a task plan against already-loaded task definitions.
+pub fn resolve_task_plan_tree_from_tasks(
+    tasks: &[TaskDefinition],
+    label: &str,
+) -> Result<Option<TaskPlan>, String> {
     if !tasks.iter().any(|task| task.label == label) {
         return Ok(None);
     }
@@ -1572,7 +1662,7 @@ pub fn resolve_task_plan_tree(
         .map(|task| (task.label.as_str(), task))
         .collect();
     let mut resolver = TaskPlanResolver {
-        tasks: &tasks,
+        tasks,
         by_label,
         cache: BTreeMap::new(),
         resolving: Vec::new(),
@@ -2268,6 +2358,88 @@ mod tests {
         .unwrap();
         let err = resolve_task_plan(&dir, "A").unwrap_err();
         assert!(err.contains("unknown task 'Nope'"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_task_inputs_and_references_with_workspace_overrides() {
+        let text = r#"{
+            "version": "2.0.0",
+            "inputs": [
+                {
+                    "id": "target",
+                    "type": "pickString",
+                    "description": "Build target",
+                    "options": ["debug", { "label": "Release", "value": "release" }],
+                    "default": "debug"
+                },
+                { "id": "out", "type": "promptString", "password": true }
+            ],
+            "tasks": [{
+                "label": "Build",
+                "type": "shell",
+                "command": "cargo",
+                "args": ["build", "--profile", "${input:target}", "${input:target}"],
+                "options": {
+                    "cwd": "${workspaceFolder}/${input:out}",
+                    "env": { "OUT": "${input: out}" }
+                }
+            }]
+        }"#;
+        let workspace = parse_tasks_workspace(text, None).unwrap();
+        assert_eq!(workspace.tasks.len(), 1);
+        assert_eq!(workspace.inputs.len(), 2);
+        assert_eq!(workspace.inputs[0].kind, "pickString");
+        assert_eq!(workspace.inputs[0].options[1].value, "release");
+        assert!(workspace.inputs[1].password);
+        assert_eq!(
+            task_input_refs(&workspace.tasks[0]),
+            vec!["target".to_string(), "out".to_string()]
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-task-inputs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        std::fs::create_dir_all(dir.join(".bucode")).unwrap();
+        std::fs::write(
+            dir.join(".vscode/tasks.json"),
+            r#"{
+                "inputs": [
+                    { "id": "target", "type": "promptString", "default": "debug" },
+                    { "id": "unused", "type": "promptString" }
+                ],
+                "tasks": [{ "label": "Build", "command": "old" }]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".bucode/tasks.json"),
+            r#"{
+                "inputs": [
+                    { "id": "target", "type": "pickString", "options": ["release"] }
+                ],
+                "tasks": [{
+                    "label": "Build",
+                    "command": "build",
+                    "args": ["${input:target}"]
+                }]
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_task_workspace(&dir).unwrap();
+        assert_eq!(loaded.tasks.len(), 1);
+        assert_eq!(loaded.tasks[0].command.as_deref(), Some("build"));
+        assert_eq!(loaded.inputs.len(), 2);
+        let target = loaded
+            .inputs
+            .iter()
+            .find(|input| input.id == "target")
+            .unwrap();
+        assert_eq!(target.kind, "pickString");
+        assert_eq!(target.options[0].value, "release");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
