@@ -27,6 +27,7 @@ mod problems;
 mod settings;
 mod sidebar;
 mod statusbar;
+mod tasks;
 mod text_input;
 mod themes;
 mod titlebar;
@@ -1249,6 +1250,7 @@ pub enum PaletteMode {
     TypeHierarchy,
     DebugConfigs,
     DebugInputPick,
+    Tasks,
     ReopenWith,
     QuickPick,
 }
@@ -1370,6 +1372,7 @@ pub enum PalettePayload {
         utf16_col: u32,
     },
     Hierarchy(usize),
+    Task(String),
     ExtQuickPick(usize),
     ReopenWith {
         path: PathBuf,
@@ -2856,6 +2859,9 @@ pub struct Workbench {
     /// read-only signature while the status bar still hits the cache.
     diagnostic_counts_cache: std::cell::Cell<Option<(usize, usize)>>,
     pub task_problem_matcher: Option<crate::model::task::TaskProblemMatcherSet>,
+    local_task_run: Option<tasks::LocalTaskRun>,
+    task_picker_tasks: Vec<crate::model::task::TaskDefinition>,
+    task_execution_counter: u64,
     terminal_generation: u64,
 
     watcher: Option<FileWatcher>,
@@ -3215,6 +3221,9 @@ impl Workbench {
             task_terminals: Vec::new(),
             task_diagnostics: HashMap::new(),
             task_problem_matcher: None,
+            local_task_run: None,
+            task_picker_tasks: Vec::new(),
+            task_execution_counter: 0,
             terminal_generation: 0,
             watcher: None,
             watcher_root: None,
@@ -7550,6 +7559,10 @@ impl Workbench {
             "debug.open_launch" => self.debug_open_launch_json(window, cx),
             "debug.create_launch" => self.debug_create_launch_json(cx),
             "debug.remove_all_breakpoints" => self.debug_remove_all_breakpoints(cx),
+            "tasks.run" => {
+                let label = args.first().and_then(Value::as_str).map(str::to_string);
+                self.run_task_command(label.as_deref(), cx);
+            }
             "run.start" => self.debug_run_start(false, cx),
             "run.run_without_debugging" => self.debug_run_start(true, cx),
             "run.stop" => self.debug_stop(cx),

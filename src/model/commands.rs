@@ -9,6 +9,7 @@ pub enum CommandGroup {
     View,
     Go,
     Run,
+    Tasks,
     Terminal,
     Explorer,
     SourceControl,
@@ -38,6 +39,7 @@ impl Command {
             CommandGroup::View => "View",
             CommandGroup::Go => "Go",
             CommandGroup::Run => "Run",
+            CommandGroup::Tasks => "Tasks",
             CommandGroup::Terminal => "Terminal",
             CommandGroup::Explorer => "Explorer",
             CommandGroup::SourceControl => "Git",
@@ -1363,6 +1365,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "tasks.run",
+        title: "Run Task",
+        group: CommandGroup::Tasks,
+        keybinding: None,
+    },
+    Command {
         id: "terminal.toggle",
         title: "Toggle Terminal",
         group: CommandGroup::Terminal,
@@ -1616,6 +1624,9 @@ pub fn canonical_command_id(id: &str) -> &str {
         "workbench.action.selectIconTheme" => "preferences.icon_theme",
         "workbench.action.showAboutDialog" => "help.about",
 
+        // Tasks
+        "workbench.action.tasks.runTask" => "tasks.run",
+
         // Terminal
         "workbench.action.terminal.toggleTerminal" => "terminal.toggle",
         "workbench.action.terminal.new" => "terminal.new",
@@ -1835,6 +1846,7 @@ mod tests {
             ("workbench.action.toggleSidebarVisibility", "view.toggle_sidebar"),
             ("workbench.action.findInFiles", "view.search"),
             ("workbench.action.replaceInFiles", "view.replace"),
+            ("workbench.action.tasks.runTask", "tasks.run"),
             ("workbench.action.terminal.toggleTerminal", "terminal.toggle"),
             ("workbench.action.terminal.newWithProfile", "terminal.new_with_profile"),
             ("workbench.action.terminal.selectDefaultShell", "terminal.select_default_profile"),
