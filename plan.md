@@ -76,8 +76,8 @@ Core parity means:
   - No diff editor or 3-way merge editor.
   - LSP semantic token styling/modifiers and delta are partial; provider kinds
     such as selection ranges/call hierarchy/document links are incomplete.
-  - Semantic token modifiers unstyled; signature help trigger metadata ignored;
-    inlay hints ignore commands/edits and wrap width; code lenses do not refresh.
+  - Inlay hints ignore commands/edits and wrap width; code lenses do not
+    refresh.
   - Editor groups lack tab drag/reorder/overflow scrolling and scrollbar thumb
     dragging.
   - Native close does not prompt for dirty buffers.
