@@ -197,6 +197,10 @@ pub struct Settings {
     /// `window.menuBarVisibility`: "classic" | "visible" | "compact" |
     /// "hidden" | "toggle".
     pub menu_bar_visibility: String,
+    /// `window.title`: template for the window title using `${...}` variables.
+    pub window_title: String,
+    /// `window.titleSeparator`: text substituted for `${separator}`.
+    pub window_title_separator: String,
     /// `files.autoSave`: "off" | "afterDelay" | "onFocusChange".
     pub auto_save: String,
     /// `files.autoSaveDelay` in milliseconds.
@@ -254,6 +258,8 @@ impl Default for Settings {
             status_bar_visible: true,
             activity_bar_visible: true,
             menu_bar_visibility: "classic".to_string(),
+            window_title: "${dirty}${activeEditorShort}${separator}${rootName}${separator}${appName}".to_string(),
+            window_title_separator: " - ".to_string(),
             auto_save: "off".to_string(),
             auto_save_delay_ms: 1000,
             format_on_save: false,
@@ -617,6 +623,18 @@ impl Settings {
                 };
             }
         }
+        if let Some(val) = Self::lookup(v, &["window.title"]) {
+            match val.as_str() {
+                Some(pattern) => self.window_title = pattern.to_string(),
+                None => warnings.push("window.title: expected a string".into()),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["window.titleSeparator"]) {
+            match val.as_str() {
+                Some(separator) => self.window_title_separator = separator.to_string(),
+                None => warnings.push("window.titleSeparator: expected a string".into()),
+            }
+        }
         if let Some(val) = Self::lookup(v, &["files.autoSave", "autoSave", "auto_save"]) {
             if let Some(t) = val.as_str() {
                 self.auto_save = t.to_string();
@@ -800,6 +818,8 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
         &["workbench.activityBar.location"],
     ),
     ("window.menuBarVisibility", &["window.menuBarVisibility"]),
+    ("window.title", &["window.title"]),
+    ("window.titleSeparator", &["window.titleSeparator"]),
     ("files.autoSave", &["files.autoSave", "autoSave", "auto_save"]),
     (
         "files.autoSaveDelay",
@@ -1672,6 +1692,32 @@ mod tests {
         assert!(s.word_wrap);
         assert!(s.line_numbers);
         assert_eq!(s.auto_save_delay_ms, 100);
+    }
+
+    #[test]
+    fn window_title_settings_parse_and_warn_on_wrong_type() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "window.title": "${activeEditorShort} - ${rootName}",
+                "window.titleSeparator": " :: ",
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(s.window_title, "${activeEditorShort} - ${rootName}");
+        assert_eq!(s.window_title_separator, " :: ");
+
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "window.title": 42,
+                "window.titleSeparator": false,
+            }),
+            &mut warnings,
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(s.window_title.contains("${activeEditorShort}"));
+        assert_eq!(s.window_title_separator, " - ");
     }
 
     #[test]

@@ -900,7 +900,10 @@ fn autosave_worker(
 /// frames never allocate a title string or clone paths/names.
 #[derive(Default)]
 struct WindowTitleCache {
+    initialized: bool,
     title: String,
+    title_pattern: String,
+    title_separator: String,
     webview_id: Option<String>,
     webview_title: String,
     active: Option<usize>,
@@ -909,6 +912,53 @@ struct WindowTitleCache {
     dirty: bool,
     root_present: bool,
     root_name: String,
+}
+
+/// Expand `${variable}` tokens in a `window.title` template. Unknown tokens
+/// stay literal so typos remain visible. Empty variables would otherwise
+/// leave duplicated `${separator}` runs; collapse those and trim stray
+/// leading/trailing separators (e.g. when no folder is open).
+fn resolve_window_title(
+    template: &str,
+    separator: &str,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> String {
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut rest = template;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let name = &after[..end];
+        match resolve(name) {
+            Some(value) => out.push_str(&value),
+            None => {
+                out.push_str("${");
+                out.push_str(name);
+                out.push('}');
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    if separator.is_empty() || out.is_empty() {
+        return out;
+    }
+    let doubled = format!("{separator}{separator}");
+    while out.contains(&doubled) {
+        out = out.replace(&doubled, separator);
+    }
+    while let Some(stripped) = out.strip_prefix(separator) {
+        out = stripped.to_string();
+    }
+    while let Some(stripped) = out.strip_suffix(separator) {
+        out = stripped.to_string();
+    }
+    out
 }
 
 pub struct OpenDoc {
@@ -1965,6 +2015,8 @@ pub enum InputPurpose {
     SaveAs,
     GoToLine,
     TerminalShell,
+    WindowTitle,
+    WindowTitleSeparator,
     NewBranch,
     InstallVsix,
     RenameSymbol,
@@ -8017,6 +8069,26 @@ impl Workbench {
                     cx,
                 );
             }
+            InputPurpose::WindowTitle => {
+                let scope = self.settings_scope;
+                let pattern = state.value;
+                self.write_setting_in_scope(
+                    scope,
+                    "window.title",
+                    serde_json::Value::String(pattern),
+                    cx,
+                );
+            }
+            InputPurpose::WindowTitleSeparator => {
+                let scope = self.settings_scope;
+                let separator = state.value;
+                self.write_setting_in_scope(
+                    scope,
+                    "window.titleSeparator",
+                    serde_json::Value::String(separator),
+                    cx,
+                );
+            }
             InputPurpose::NewBranch => {
                 if !value.trim().is_empty() {
                     self.run_git_action(
@@ -9218,28 +9290,94 @@ impl Workbench {
     }
 
     pub fn title_text(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(panel) = self
+        let panel_title = self
             .active_webview
             .as_ref()
             .and_then(|id| self.ext_webviews.get(id))
-        {
-            parts.push(panel.title.clone());
-        } else if let Some(idx) = self.active {
-            let name = self.doc_display_name(idx);
-            let dirty = if self.docs[idx].doc.dirty { "● " } else { "" };
-            parts.push(format!("{dirty}{name}"));
-        }
-        if self.workspace.root.is_some() {
-            parts.push(self.workspace.root_name.clone());
-        }
-        parts.push("bucode".to_string());
-        parts.join(" — ")
+            .map(|panel| panel.title.clone());
+        let open = if panel_title.is_none() {
+            self.active.and_then(|idx| self.docs.get(idx))
+        } else {
+            None
+        };
+        let editor_path = open.and_then(|o| o.doc.path.as_deref());
+        let untitled = open.and_then(|o| {
+            if o.doc.path.is_none() {
+                o.untitled.as_deref()
+            } else {
+                None
+            }
+        });
+        let editor_short = panel_title
+            .clone()
+            .or_else(|| untitled.map(str::to_string))
+            .or_else(|| {
+                editor_path
+                    .and_then(|path| path.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let editor_long = panel_title
+            .clone()
+            .or_else(|| untitled.map(str::to_string))
+            .or_else(|| editor_path.map(|path| path.display().to_string()))
+            .unwrap_or_default();
+        let root = self.workspace.root.as_deref();
+        let editor_medium = editor_path
+            .and_then(|path| root.and_then(|root| path.strip_prefix(root).ok()))
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| editor_long.clone());
+        let folder = editor_path.and_then(|path| path.parent());
+        let folder_short = folder
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let folder_long = folder.map(|path| path.display().to_string()).unwrap_or_default();
+        let folder_medium = folder
+            .and_then(|path| root.and_then(|root| path.strip_prefix(root).ok()))
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| folder_long.clone());
+        let dirty = if open.is_some_and(|o| o.doc.dirty) {
+            "● "
+        } else {
+            ""
+        };
+        let root_name = if root.is_some() {
+            self.workspace.root_name.clone()
+        } else {
+            String::new()
+        };
+        let root_path = root.map(|path| path.display().to_string()).unwrap_or_default();
+        let separator = self.settings.window_title_separator.clone();
+        resolve_window_title(
+            &self.settings.window_title,
+            &separator,
+            |name| match name {
+                "appName" => Some("bucode".to_string()),
+                "separator" => Some(separator.clone()),
+                "dirty" => Some(dirty.to_string()),
+                "rootName" | "folderName" => Some(root_name.clone()),
+                "rootPath" | "folderPath" => Some(root_path.clone()),
+                "activeEditorShort" => Some(editor_short.clone()),
+                "activeEditorMedium" => Some(editor_medium.clone()),
+                "activeEditorLong" => Some(editor_long.clone()),
+                "activeFolderShort" => Some(folder_short.clone()),
+                "activeFolderMedium" => Some(folder_medium.clone()),
+                "activeFolderLong" => Some(folder_long.clone()),
+                "remoteName" => Some(String::new()),
+                _ => None,
+            },
+        )
     }
 
     fn title_cache_matches(&self) -> bool {
         let cache = &self.title_cache;
-        if cache.title.is_empty() {
+        if !cache.initialized {
+            return false;
+        }
+        if cache.title_pattern != self.settings.window_title
+            || cache.title_separator != self.settings.window_title_separator
+        {
             return false;
         }
         let panel = self
@@ -9299,7 +9437,10 @@ impl Workbench {
         };
         let open = self.active.and_then(|idx| self.docs.get(idx));
         self.title_cache = WindowTitleCache {
+            initialized: true,
             title,
+            title_pattern: self.settings.window_title.clone(),
+            title_separator: self.settings.window_title_separator.clone(),
             webview_id,
             webview_title,
             active: self.active,

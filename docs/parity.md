@@ -275,6 +275,8 @@ scope's `"[lang]"` block (with a removable language chip).
 | `workbench.activityBar.visible` | `activityBar.visible` | `true` | user, workspace | implemented |
 | `workbench.activityBar.location` | — | visible (unset) | user, workspace | implemented |
 | `window.menuBarVisibility` | — | `"classic"` | user, workspace | implemented |
+| `window.title` | — | `"${dirty}${activeEditorShort}${separator}${rootName}${separator}${appName}"` | user, workspace | implemented |
+| `window.titleSeparator` | — | `" - "` | user, workspace | implemented |
 | `files.autoSave` | `autoSave`, `auto_save` | `"off"` | user, workspace | implemented |
 | `files.autoSaveDelay` | `autoSaveDelay` | `1000` | user, workspace | implemented |
 | `editor.formatOnSave` | `formatOnSave` | `false` | user, workspace | implemented |

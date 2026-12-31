@@ -567,6 +567,92 @@ impl Workbench {
                 cx,
             ));
         }
+        if row_matches("Window Title",
+            "Controls the window title format. Variables include ${activeEditorShort}, ${activeEditorMedium}, ${activeEditorLong}, ${activeFolderShort}, ${activeFolderMedium}, ${activeFolderLong}, ${rootName}, ${rootPath}, ${dirty}, ${separator}, ${appName}.",
+            "window.title",
+        ) {
+            let modified = modified_for("window.title");
+            let row = div()
+                .id("settings-row-window-title")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let value = this.settings.window_title.clone();
+                    let cursor = value.chars().count();
+                    this.overlay = Overlay::Input(super::InputState {
+                        title: "Window Title".to_string(),
+                        value,
+                        cursor,
+                        anchor: None,
+                        placeholder: "${dirty}${activeEditorShort}${separator}${rootName}${separator}${appName}".to_string(),
+                        purpose: InputPurpose::WindowTitle,
+                        password: false,
+                        validation_message: None,
+                    });
+                    this.focus = FocusArea::Input;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Window Title", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls the window title format. Variables include ${activeEditorShort}, ${activeEditorMedium}, ${activeEditorLong}, ${activeFolderShort}, ${activeFolderMedium}, ${activeFolderLong}, ${rootName}, ${rootPath}, ${dirty}, ${separator}, ${appName}."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "window.title",
+                modified,
+                div().class("setting-input").child(s.window_title.clone()),
+                cx,
+            )));
+        }
+        if row_matches("Window Title Separator",
+            "Controls the separator used between the parts of the window title.",
+            "window.titleSeparator",
+        ) {
+            let modified = modified_for("window.titleSeparator");
+            let row = div()
+                .id("settings-row-window-title-separator")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let value = this.settings.window_title_separator.clone();
+                    let cursor = value.chars().count();
+                    this.overlay = Overlay::Input(super::InputState {
+                        title: "Window Title Separator".to_string(),
+                        value,
+                        cursor,
+                        anchor: None,
+                        placeholder: " - ".to_string(),
+                        purpose: InputPurpose::WindowTitleSeparator,
+                        password: false,
+                        validation_message: None,
+                    });
+                    this.focus = FocusArea::Input;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Window Title Separator", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls the separator used between the parts of the window title."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "window.titleSeparator",
+                modified,
+                div().class("setting-input").child(s.window_title_separator.clone()),
+                cx,
+            )));
+        }
         if row_matches("Activity Bar Visibility",
             "Controls whether the activity bar is visible.",
             "workbench.activityBar.visible",
