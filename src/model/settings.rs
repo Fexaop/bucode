@@ -125,6 +125,75 @@ impl Theme {
     pub const ALL: [Theme; 3] = [Theme::Dark, Theme::Light, Theme::HighContrast];
 }
 
+/// `editor.minimap.size`: how the minimap samples/scales document lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinimapSize {
+    /// Fixed 3px rows sampling the whole document.
+    Proportional,
+    /// Fixed row count stretched to fill the editor viewport height.
+    Fill,
+    /// Fit content to the viewport when needed, without stretching short files.
+    Fit,
+}
+
+impl MinimapSize {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "proportional" => Some(MinimapSize::Proportional),
+            "fill" => Some(MinimapSize::Fill),
+            "fit" => Some(MinimapSize::Fit),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MinimapSize::Proportional => "proportional",
+            MinimapSize::Fill => "fill",
+            MinimapSize::Fit => "fit",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MinimapSize::Proportional => "proportional",
+            MinimapSize::Fill => "fill",
+            MinimapSize::Fit => "fit",
+        }
+    }
+}
+
+/// `editor.minimap.showSlider`: when the viewport slider is painted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinimapSlider {
+    Mouseover,
+    Always,
+    Never,
+}
+
+impl MinimapSlider {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "mouseover" => Some(MinimapSlider::Mouseover),
+            "always" => Some(MinimapSlider::Always),
+            "never" => Some(MinimapSlider::Never),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MinimapSlider::Mouseover => "mouseover",
+            MinimapSlider::Always => "always",
+            MinimapSlider::Never => "never",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.as_str()
+    }
+}
+
 /// One integrated terminal profile from
 /// `terminal.integrated.profiles.<platform>`. A profile with no explicit
 /// `path` inherits the configured/default shell.
@@ -185,6 +254,13 @@ pub struct Settings {
     pub word_wrap: bool,
     /// `editor.minimap.enabled`: draw the minimap column.
     pub minimap: bool,
+    /// `editor.minimap.size`: minimap vertical sampling/scale mode.
+    pub minimap_size: MinimapSize,
+    /// `editor.minimap.showSlider`: when the viewport slider is visible.
+    pub minimap_show_slider: MinimapSlider,
+    /// `editor.minimap.maxColumn`: maximum source column rendered in the
+    /// minimap (clamped to 20..=500).
+    pub minimap_max_column: usize,
     /// `editor.lineNumbers`: show the gutter.
     pub line_numbers: bool,
     /// `breadcrumbs.enabled`: show the breadcrumb row.
@@ -249,6 +325,9 @@ impl Default for Settings {
             icon_theme: "Bucode Classic".to_string(),
             word_wrap: false,
             minimap: true,
+            minimap_size: MinimapSize::Proportional,
+            minimap_show_slider: MinimapSlider::Mouseover,
+            minimap_max_column: 120,
             line_numbers: true,
             breadcrumbs: true,
             status_bar_visible: true,
@@ -576,6 +655,31 @@ impl Settings {
                 self.minimap = b;
             }
         }
+        if let Some(val) = Self::lookup(v, &["editor.minimap.size"]) {
+            match val.as_str().and_then(MinimapSize::parse) {
+                Some(size) => self.minimap_size = size,
+                None => warnings.push(
+                    "editor.minimap.size: expected \"proportional\", \"fill\" or \"fit\""
+                        .into(),
+                ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.minimap.showSlider"]) {
+            match val.as_str().and_then(MinimapSlider::parse) {
+                Some(slider) => self.minimap_show_slider = slider,
+                None => warnings.push(
+                    "editor.minimap.showSlider: expected \"mouseover\", \"always\" or \"never\""
+                        .into(),
+                ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.minimap.maxColumn"]) {
+            if let Some(n) = val.as_u64() {
+                self.minimap_max_column = (n as usize).clamp(20, 500);
+            } else {
+                warnings.push("editor.minimap.maxColumn: expected a number".into());
+            }
+        }
         if let Some(val) = Self::lookup(v, &["editor.lineNumbers", "lineNumbers", "line_numbers"]) {
             self.line_numbers = match val {
                 Value::Bool(b) => *b,
@@ -785,6 +889,15 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
         &["editor.wordWrap", "wordWrap", "word_wrap"],
     ),
     ("editor.minimap.enabled", &["editor.minimap.enabled", "minimap"]),
+    ("editor.minimap.size", &["editor.minimap.size"]),
+    (
+        "editor.minimap.showSlider",
+        &["editor.minimap.showSlider"],
+    ),
+    (
+        "editor.minimap.maxColumn",
+        &["editor.minimap.maxColumn"],
+    ),
     (
         "editor.lineNumbers",
         &["editor.lineNumbers", "lineNumbers", "line_numbers"],
@@ -1672,6 +1785,56 @@ mod tests {
         assert!(s.word_wrap);
         assert!(s.line_numbers);
         assert_eq!(s.auto_save_delay_ms, 100);
+    }
+
+    #[test]
+    fn minimap_size_slider_and_max_column_parse_with_clamping() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.minimap.size": " Fill ",
+                "editor.minimap.showSlider": "ALWAYS",
+                "editor.minimap.maxColumn": 4,
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(s.minimap_size, MinimapSize::Fill);
+        assert_eq!(s.minimap_show_slider, MinimapSlider::Always);
+        assert_eq!(s.minimap_max_column, 20);
+
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.minimap.size": "fit",
+                "editor.minimap.showSlider": "never",
+                "editor.minimap.maxColumn": 9999,
+            }),
+            &mut warnings,
+        );
+        assert_eq!(s.minimap_size, MinimapSize::Fit);
+        assert_eq!(s.minimap_show_slider, MinimapSlider::Never);
+        assert_eq!(s.minimap_max_column, 500);
+        assert_eq!(MinimapSize::Proportional.as_str(), "proportional");
+        assert_eq!(MinimapSlider::Mouseover.as_str(), "mouseover");
+        assert_eq!(MinimapSize::parse("bogus"), None);
+        assert_eq!(MinimapSlider::parse("bogus"), None);
+
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.minimap.size": "huge",
+                "editor.minimap.showSlider": "sometimes",
+                "editor.minimap.maxColumn": "wide",
+            }),
+            &mut warnings,
+        );
+        assert_eq!(s.minimap_size, MinimapSize::Proportional);
+        assert_eq!(s.minimap_show_slider, MinimapSlider::Mouseover);
+        assert_eq!(s.minimap_max_column, 120);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("editor.minimap.size")));
+        assert!(warnings.iter().any(|w| w.contains("editor.minimap.showSlider")));
+        assert!(warnings.iter().any(|w| w.contains("editor.minimap.maxColumn")));
     }
 
     #[test]

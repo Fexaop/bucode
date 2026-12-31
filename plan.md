@@ -339,7 +339,7 @@ Implement/complete the VS Code command set:
   breadcrumbs and horizontal scrolling parity.
 - Indent guides, active indent guide, bracket guides, bracket pair colorization,
   rulers, whitespace rendering, scroll past end, centered cursor, smooth caret.
-- Minimap: render, click/drag, viewport shading, decorations, size/hide settings.
+- Minimap (implemented): syntax-colored render, click/drag scrolling with grab preservation, hover/always/never viewport slider, selection/diagnostic overlays, `size`/`showSlider`/`maxColumn`/hide settings.
 - Breadcrumbs, outline integration, color decorators/picker, inlay hints
   commands/edits/wrap participation, code lenses refresh/commands.
 - Diagnostics presentation: squiggles, hover details/actions, Problems integration,

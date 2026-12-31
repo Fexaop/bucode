@@ -14,7 +14,7 @@ use crate::model::document::{
     byte_of_col, char_col_from_utf16, display_col, expand_tabs_with_width,
 };
 use crate::model::keymap::{Chord, Lookup, normalize_key};
-use crate::model::settings::Theme;
+use crate::model::settings::{MinimapSize, MinimapSlider, Theme};
 use crate::model::syntax::{Language, Token, TokenKind};
 use crate::model::theme::ColorTheme;
 
@@ -535,6 +535,113 @@ fn build_line_runs(
     runs
 }
 
+/// Minimap vertical layout `(sampled_rows, row_height_px)` for the editor
+/// viewport height. Sampling uses at most `floor(vp_h / 3)` rows at a 3px
+/// pitch; `Fill` stretches those rows to cover the full viewport while `Fit`
+/// only uses as many rows as the file has lines (never stretching short files).
+fn minimap_row_layout(size: MinimapSize, line_count: usize, vp_h: f32) -> (usize, f32) {
+    let max_rows = ((vp_h.max(1.0) / 3.0).floor() as usize).max(1);
+    match size {
+        MinimapSize::Proportional => (max_rows, 3.0),
+        MinimapSize::Fill => (max_rows, vp_h.max(1.0) / max_rows as f32),
+        MinimapSize::Fit => {
+            let rows = line_count.max(1).min(max_rows);
+            (rows, 3.0)
+        }
+    }
+}
+
+/// Geometry shared by slider painting and pointer-to-scroll mapping. It uses
+/// the same `row_count * LINE_H + 8` content height and viewport clamp as
+/// `clamp_scroll` so dragging the minimap matches the editor scrollbar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MinimapSliderGeom {
+    max_scroll: f32,
+    slider_top: f32,
+    slider_h: f32,
+    travel: f32,
+}
+
+fn minimap_slider_geom(row_count: usize, vp_h: f32, scroll_y: f32) -> MinimapSliderGeom {
+    let vp_h = vp_h.max(1.0);
+    let content_h = row_count.max(1) as f32 * LINE_H + 8.0;
+    let max_scroll = (content_h - vp_h).max(0.0);
+    let slider_h = if max_scroll <= 0.0 {
+        vp_h
+    } else {
+        (vp_h * vp_h / content_h).clamp(18.0, vp_h)
+    };
+    let travel = (vp_h - slider_h).max(0.0);
+    let frac = if max_scroll > 0.0 {
+        (scroll_y / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    MinimapSliderGeom {
+        max_scroll,
+        slider_top: frac * travel,
+        slider_h,
+        travel,
+    }
+}
+
+/// Scroll offset that places the slider top at `pointer_rel_y - grab`,
+/// preserving the grab offset when dragging inside the slider.
+fn minimap_scroll_for_pointer(geom: MinimapSliderGeom, pointer_rel_y: f32, grab: f32) -> f32 {
+    if geom.max_scroll <= 0.0 || geom.travel <= 0.0 {
+        return 0.0;
+    }
+    let top = (pointer_rel_y - grab).clamp(0.0, geom.travel);
+    top / geom.travel * geom.max_scroll
+}
+
+/// Whether the viewport slider should be visible for the given mode and
+/// interaction state. The element is always rendered (the CSS class toggles
+/// opacity) so layout and test lookups stay stable.
+fn minimap_slider_visible(mode: MinimapSlider, hovered: bool, dragging: bool) -> bool {
+    match mode {
+        MinimapSlider::Always => true,
+        MinimapSlider::Never => false,
+        MinimapSlider::Mouseover => hovered || dragging,
+    }
+}
+
+/// Minimap overlay colors: diagnostic severities (error, warning, info, hint)
+/// plus the selection fill painted behind the text bars.
+fn minimap_overlay_colors(theme: &ColorTheme) -> ([Rgba; 4], Rgba) {
+    let fallback = |key: &str| -> Rgba {
+        match (theme.kind, key) {
+            (Theme::Light, "error") => rgb(0xe51400),
+            (Theme::Light, "warning") => rgb(0xbf8803),
+            (Theme::Light, "info") => rgb(0x1a85ff),
+            (Theme::Light, "selection") => rgb(0xadd6ff),
+            (Theme::HighContrast, "error") => rgb(0xf48771),
+            (Theme::HighContrast, "selection") => rgb(0x264f78),
+            (_, "error") => rgb(0xf14c4c),
+            (_, "warning") => rgb(0xcca700),
+            (_, "info") => rgb(0x3794ff),
+            (_, "selection") => rgb(0x264f78),
+            (_, _) => rgb(0x9d9d9d),
+        }
+    };
+    let color = |var: &str, key: &str| -> Rgba {
+        theme
+            .vars
+            .get(var)
+            .and_then(|s| parse_color(s))
+            .unwrap_or_else(|| fallback(key))
+    };
+    (
+        [
+            color("error", "error").opacity(0.9),
+            color("warning", "warning").opacity(0.9),
+            color("info", "info").opacity(0.9),
+            color("fg-dim", "plain").opacity(0.75),
+        ],
+        color("selection", "selection").opacity(0.55),
+    )
+}
+
 /// Minimap bar colors derived from the active color theme's token variables.
 fn minimap_colors(theme: &ColorTheme) -> [Rgba; 6] {
     let fallback = |key: &str| -> Rgba {
@@ -598,11 +705,18 @@ fn minimap_keyword(word: &str) -> bool {
 /// columns directly is far cheaper than driving the full TextMate parser for
 /// hundreds of non-adjacent lines (which also used to invalidate/resync its
 /// parse cache on every edit).
-fn minimap_line_bars(line: &str, lang: Language, row: usize, out: &mut Vec<super::MinimapBar>) {
-    if lang == Language::Plain {
-        return;
-    }
-    const MINIMAP_COLS: usize = 88;
+///
+/// `max_cols` is the effective `editor.minimap.maxColumn` value clamped to the
+/// 20..=88 columns that physically fit in the 70px minimap at `SCALE`. Plain
+/// text still renders word bars so minimal files have a visible overview.
+fn minimap_line_bars(
+    line: &str,
+    lang: Language,
+    row: usize,
+    max_cols: usize,
+    out: &mut Vec<super::MinimapBar>,
+) {
+    let min_cols = max_cols.clamp(1, 88);
     const SCALE: f32 = 0.72;
     const MAX_BARS: usize = 28;
 
@@ -625,7 +739,7 @@ fn minimap_line_bars(line: &str, lang: Language, row: usize, out: &mut Vec<super
         bars += 1;
     };
 
-    let mut chars = line.chars().take(MINIMAP_COLS).enumerate().peekable();
+    let mut chars = line.chars().take(min_cols).enumerate().peekable();
     let mut expect_name = false;
     while let Some((col, ch)) = chars.next() {
         if ch.is_whitespace() {
@@ -5152,103 +5266,316 @@ impl Workbench {
         viewport
     }
 
+    /// Display row count (wrapped rows when wrap is active, else logical
+    /// lines) for the minimap slider geometry.
+    fn minimap_row_count(&self, idx: usize) -> usize {
+        let Some(open) = self.docs.get(idx) else {
+            return 0;
+        };
+        if open.wrap_key.is_some() {
+            open.wrap
+                .as_ref()
+                .map(|w| w.row_count())
+                .unwrap_or_else(|| open.doc.line_count())
+        } else {
+            open.doc.line_count()
+        }
+    }
+
+    /// Logical line displayed at `display_row` for the target document.
+    fn minimap_display_line(&self, idx: usize, display_row: usize) -> usize {
+        let Some(open) = self.docs.get(idx) else {
+            return 0;
+        };
+        if open.wrap_key.is_some() {
+            if let Some(row) = open.wrap.as_ref().and_then(|w| w.row(display_row)) {
+                return row.line;
+            }
+        }
+        display_row.min(open.doc.line_count().saturating_sub(1))
+    }
+
+    /// Move the target document's scroll offset to follow a minimap pointer
+    /// drag, preserving `grab` (the pointer offset inside the slider).
+    fn minimap_drag_to_pointer(&mut self, idx: usize, pointer_y: f32, grab: f32) {
+        let vp_h = self.geom.vp_h.max(1.0);
+        let rel_y = (pointer_y - self.geom.vp_y).clamp(0.0, vp_h);
+        let row_count = self.minimap_row_count(idx).max(1);
+        let scroll_y = self.docs.get(idx).map(|o| o.scroll_y).unwrap_or(0.0);
+        let geom = minimap_slider_geom(row_count, vp_h, scroll_y);
+        let next = minimap_scroll_for_pointer(geom, rel_y, grab);
+        if let Some(open) = self.docs.get_mut(idx) {
+            open.scroll_y = next;
+        }
+        let content_h = row_count as f32 * LINE_H + 8.0;
+        let max_y = (content_h - vp_h).max(0.0);
+        if let Some(open) = self.docs.get_mut(idx) {
+            open.scroll_y = open.scroll_y.clamp(0.0, max_y);
+        }
+    }
+
     fn render_minimap(&mut self, idx: usize, group: usize, cx: &mut Context<Self>) -> Div {
-        let rows = ((self.geom.vp_h / 3.0).floor() as usize).max(1);
+        let vp_h = self.geom.vp_h.max(1.0);
         let version = self.docs[idx].doc.version;
-        let cached = self.docs[idx]
-            .minimap
-            .as_ref()
-            .is_some_and(|c| c.version == version && c.rows == rows);
+        let map_size = self.doc_minimap_size(idx);
+        let display_rows = self.minimap_row_count(idx);
+        let (rows, row_h) = minimap_row_layout(map_size, display_rows.max(1), vp_h);
+        let max_column = self.doc_minimap_max_column(idx).clamp(20, 88);
+        let cached = self.docs[idx].minimap.as_ref().is_some_and(|c| {
+            c.version == version
+                && c.rows == rows
+                && c.row_height_bits == row_h.to_bits()
+                && c.max_column == max_column
+        });
         let bars: Rc<Vec<super::MinimapBar>> = if cached {
             self.docs[idx].minimap.as_ref().unwrap().bars.clone()
         } else {
-            let line_count = self.docs[idx].doc.line_count();
             let lang = self.docs[idx].doc.language;
             let mut bars: Vec<super::MinimapBar> = Vec::with_capacity(rows);
-            if line_count > 0 {
+            if display_rows > 0 {
                 for r in 0..rows {
-                    let li = r * line_count / rows;
-                    if li >= line_count {
+                    let display_row = r * display_rows / rows;
+                    if display_row >= display_rows {
                         continue;
                     }
+                    let li = self.minimap_display_line(idx, display_row);
                     let text = self.docs[idx].doc.line(li);
                     if text.trim().is_empty() {
                         continue;
                     }
-                    minimap_line_bars(&text, lang, r, &mut bars);
+                    minimap_line_bars(&text, lang, r, max_column, &mut bars);
                 }
             }
             let bars = Rc::new(bars);
             self.docs[idx].minimap = Some(super::MinimapCache {
                 version,
                 rows,
+                row_height_bits: row_h.to_bits(),
+                max_column,
                 bars: bars.clone(),
             });
             bars
         };
+
+        // Map logical lines onto minimap canvas pixels for overlays. Wrapped
+        // documents map through their display-row layout first.
+        let logical_lines = self.docs[idx].doc.line_count().max(1);
+        let y_for_line = {
+            let wrap = if self.docs[idx].wrap_key.is_some() {
+                self.docs[idx].wrap.as_ref()
+            } else {
+                None
+            };
+            let total_rows = display_rows.max(1) as f32;
+            move |line: usize| -> f32 {
+                let display_row = wrap
+                    .map(|w| w.row_for_line_start(line.min(logical_lines.saturating_sub(1))))
+                    .unwrap_or_else(|| line.min(logical_lines.saturating_sub(1)));
+                (display_row as f32 / total_rows) * rows as f32 * row_h
+            }
+        };
+
+        // Selection ranges painted behind the text bars (bounded).
+        let mut selection_rects: Vec<(f32, f32)> = Vec::new();
+        {
+            let open = &self.docs[idx];
+            let mut push_sel = |sel: &Selection| {
+                if selection_rects.len() >= 64 {
+                    return;
+                }
+                if let Some((a, b)) = sel.range() {
+                    let y0 = y_for_line(a.line);
+                    let y1 = y_for_line(b.line) + row_h;
+                    selection_rects.push((y0, (y1 - y0).max(2.0)));
+                }
+            };
+            push_sel(&open.doc.selection);
+            for sel in &open.extra_selections {
+                push_sel(sel);
+            }
+        }
+
+        // Diagnostics painted along the right edge (bounded).
+        let mut diag_marks: Vec<(u8, f32, f32)> = Vec::new();
+        if let Some(path) = self.docs[idx].doc.path.clone() {
+            let (lsp_diags, task_diags) = self.diagnostic_slices(&path);
+            for diag in lsp_diags.iter().chain(task_diags.iter()) {
+                if diag_marks.len() >= 256 {
+                    break;
+                }
+                let start = diag.range.start.line as usize;
+                let end = diag.range.end.line as usize;
+                let y0 = y_for_line(start);
+                let y1 = (y_for_line(end.max(start)) + row_h).max(y0 + 2.0);
+                diag_marks.push((diag.severity_code(), y0, y1));
+            }
+        }
+
         let colors = minimap_colors(&self.active_color_theme);
+        let (overlay_colors, selection_color) =
+            minimap_overlay_colors(&self.active_color_theme);
         let scroll_y = self.docs[idx].scroll_y;
-        let vp_h = self.geom.vp_h.max(1.0);
-        let row_count = self.docs[idx].doc.line_count().max(1);
-        let content_h = row_count as f32 * LINE_H;
-        let slider_top = (scroll_y / content_h.max(1.0)).clamp(0.0, 1.0) * vp_h;
-        let slider_h = (vp_h / content_h.max(1.0) * vp_h).clamp(18.0, vp_h);
+        let slider_row_count = self.minimap_row_count(idx).max(1);
+        let slider_geom = minimap_slider_geom(slider_row_count, vp_h, scroll_y);
+        let dragging = self
+            .minimap_drag
+            .is_some_and(|drag| drag.idx == idx && drag.group == group);
+        let show_slider = minimap_slider_visible(
+            self.doc_minimap_show_slider(idx),
+            self.minimap_hover == Some(idx),
+            dragging,
+        );
+        let slider_class = if dragging {
+            "minimap-slider visible dragging"
+        } else if show_slider {
+            "minimap-slider visible"
+        } else {
+            "minimap-slider"
+        };
         let minimap_id = group_scoped_id("minimap", group);
-        let mut minimap = div()
+        let minimap = div()
             .id(minimap_id)
             .class("minimap")
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     if this.split.is_some() {
                         this.focus_editor_group(group);
                     }
-                    let rel_y = (e.position.y.0 - this.geom.vp_y).clamp(0.0, this.geom.vp_h.max(1.0));
-                    let frac = rel_y / this.geom.vp_h.max(1.0);
                     this.refresh_active_wrap();
-                    let line_count = this.docs.get(idx).map(|o| o.doc.line_count()).unwrap_or(0);
-                    let line = ((frac * line_count as f32).floor() as usize)
-                        .min(line_count.saturating_sub(1));
-                    let row = this
-                        .docs
-                        .get(idx)
-                        .and_then(|o| o.wrap.as_ref().map(|w| w.row_for_line_start(line)))
-                        .unwrap_or(line);
-                    if let Some(open) = this.docs.get_mut(idx) {
-                        open.scroll_y = row as f32 * LINE_H;
+                    let vp_h = this.geom.vp_h.max(1.0);
+                    let rel_y = (e.position.y.0 - this.geom.vp_y).clamp(0.0, vp_h);
+                    let row_count = this.minimap_row_count(idx).max(1);
+                    let scroll_y = this.docs.get(idx).map(|o| o.scroll_y).unwrap_or(0.0);
+                    let geom = minimap_slider_geom(row_count, vp_h, scroll_y);
+                    let in_slider =
+                        rel_y >= geom.slider_top && rel_y <= geom.slider_top + geom.slider_h;
+                    let grab = if in_slider {
+                        rel_y - geom.slider_top
+                    } else {
+                        geom.slider_h * 0.5
+                    };
+                    if !in_slider {
+                        let next = minimap_scroll_for_pointer(geom, rel_y, grab);
+                        if let Some(open) = this.docs.get_mut(idx) {
+                            open.scroll_y = next;
+                        }
+                        let content_h = row_count as f32 * LINE_H + 8.0;
+                        let max_y = (content_h - vp_h).max(0.0);
+                        if let Some(open) = this.docs.get_mut(idx) {
+                            open.scroll_y = open.scroll_y.clamp(0.0, max_y);
+                        }
                     }
-                    this.clamp_scroll();
+                    this.minimap_drag = Some(super::MinimapDrag { idx, group, grab });
+                    this.minimap_hover = Some(idx);
                     this.focus = FocusArea::Editor;
+                    window.set_pointer_capture(cx);
                     cx.stop_propagation();
                     cx.notify();
                 }),
             )
-            // Paint every bar on one canvas instead of building hundreds of
-            // absolutely-positioned divs every frame.
-            .child(canvas(move |bounds, painter| {
-                let x = bounds.origin.x + 2.0;
-                let oy = bounds.origin.y;
-                let max_x = bounds.origin.x + bounds.size.width - 2.0;
-                for bar in bars.iter() {
-                    let bx = (x + bar.x).min(max_x);
-                    let width = bar.width.min((max_x - bx).max(1.0));
-                    painter.fill(
-                        Bounds {
-                            origin: point(bx, oy + bar.row as f32 * 3.0),
-                            size: size(width, 2.0),
-                        },
-                        colors[bar.kind.min(5) as usize],
-                    );
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
+                let Some(drag) = this.minimap_drag else {
+                    return;
+                };
+                if drag.idx != idx || drag.group != group {
+                    return;
                 }
-            }).class("minimap-canvas"))
+                if e.pressed_button != Some(MouseButton::Left) {
+                    this.minimap_drag = None;
+                    cx.notify();
+                    return;
+                }
+                window.set_pointer_capture(cx);
+                this.minimap_drag_to_pointer(idx, e.position.y.0, drag.grab);
+                this.minimap_hover = Some(idx);
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this
+                        .minimap_drag
+                        .is_some_and(|drag| drag.idx == idx && drag.group == group)
+                    {
+                        this.minimap_drag = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_enter(cx.listener(move |this, _, _, cx| {
+                if this.minimap_hover != Some(idx) {
+                    this.minimap_hover = Some(idx);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_leave(cx.listener(move |this, _, _, cx| {
+                let dragging = this
+                    .minimap_drag
+                    .is_some_and(|drag| drag.idx == idx && drag.group == group);
+                if !dragging && this.minimap_hover == Some(idx) {
+                    this.minimap_hover = None;
+                    cx.notify();
+                }
+            }))
+            // Paint every bar, selection range and diagnostic marker on one
+            // canvas instead of building hundreds of positioned divs a frame.
+            .child(
+                canvas(move |bounds, painter| {
+                    let ox = bounds.origin.x;
+                    let oy = bounds.origin.y;
+                    let w = bounds.size.width;
+                    let h = bounds.size.height;
+                    for (y, sh) in selection_rects.iter() {
+                        let top = (oy + y).clamp(oy, oy + h);
+                        let bottom = (oy + y + sh).clamp(top, oy + h);
+                        painter.fill(
+                            Bounds {
+                                origin: point(ox, top),
+                                size: size(w, (bottom - top).max(1.0)),
+                            },
+                            selection_color,
+                        );
+                    }
+                    let x = ox + 2.0;
+                    let max_x = ox + w - 2.0;
+                    let bar_h = (row_h * 0.67).clamp(1.0, 2.5);
+                    for bar in bars.iter() {
+                        let bx = (x + bar.x).min(max_x);
+                        let width = bar.width.min((max_x - bx).max(1.0));
+                        painter.fill(
+                            Bounds {
+                                origin: point(bx, oy + bar.row as f32 * row_h),
+                                size: size(width, bar_h),
+                            },
+                            colors[bar.kind.min(5) as usize],
+                        );
+                    }
+                    let marker_x = ox + w - 4.0;
+                    for (severity, y0, y1) in diag_marks.iter() {
+                        let top = (oy + y0).clamp(oy, oy + h);
+                        let bottom = (oy + y1).clamp(top + 1.0, oy + h);
+                        let color_idx = (*severity as usize)
+                            .saturating_sub(1)
+                            .min(overlay_colors.len() - 1);
+                        painter.fill(
+                            Bounds {
+                                origin: point(marker_x, top),
+                                size: size(3.0, (bottom - top).max(2.0)),
+                            },
+                            overlay_colors[color_idx],
+                        );
+                    }
+                })
+                .class("minimap-canvas"),
+            )
             .child(
                 div()
                     .id(group_scoped_id("minimap-slider", group))
-                    .class("minimap-slider")
-                    .top(px(slider_top))
-                    .h(px(slider_h)),
+                    .class(slider_class)
+                    .top(px(slider_geom.slider_top))
+                    .h(px(slider_geom.slider_h)),
             );
-        let _ = &mut minimap;
         minimap
     }
 }
@@ -5256,6 +5583,57 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimap_layout_slider_geometry_and_pointer_mapping() {
+        // Proportional and Fill sample at most floor(vp_h / 3) rows; Fit stops
+        // at the file's line count without stretching short files.
+        assert_eq!(minimap_row_layout(MinimapSize::Proportional, 10, 500.0), (166, 3.0));
+        let (fill_rows, fill_h) = minimap_row_layout(MinimapSize::Fill, 10, 500.0);
+        assert_eq!(fill_rows, 166);
+        assert!((fill_h * fill_rows as f32 - 500.0).abs() < 0.01);
+        assert_eq!(minimap_row_layout(MinimapSize::Fit, 10, 500.0), (10, 3.0));
+        assert_eq!(minimap_row_layout(MinimapSize::Fit, 1000, 500.0), (166, 3.0));
+        assert_eq!(minimap_row_layout(MinimapSize::Fit, 0, 500.0), (1, 3.0));
+
+        // Slider geometry matches clamp_scroll's content height (+8 padding).
+        // 100 lines * 19 + 8 = 1908; viewport 500 => max scroll 1408.
+        let geom = minimap_slider_geom(100, 500.0, 704.0);
+        assert!((geom.max_scroll - 1408.0).abs() < 0.01);
+        assert!((geom.slider_h - 131.02).abs() < 0.1);
+        assert!((geom.travel - (500.0 - geom.slider_h)).abs() < 0.01);
+        assert!((geom.slider_top - geom.travel * 0.5).abs() < 0.01);
+
+        // Short documents have no scroll travel and a full-height slider.
+        let short = minimap_slider_geom(2, 500.0, 0.0);
+        assert_eq!(short.max_scroll, 0.0);
+        assert_eq!(short.slider_top, 0.0);
+        assert_eq!(short.slider_h, 500.0);
+        assert_eq!(short.travel, 0.0);
+        assert_eq!(minimap_scroll_for_pointer(short, 400.0, 100.0), 0.0);
+
+        // Dragging keeps the pointer's grab offset inside the slider: moving
+        // the pointer by delta moves the slider top by the same delta.
+        let grab = 10.0;
+        let start_pointer = geom.slider_top + grab;
+        let delta = 50.0;
+        let moved = minimap_scroll_for_pointer(geom, start_pointer + delta, grab);
+        let expected_top = geom.slider_top + delta;
+        assert!(
+            (moved - expected_top / geom.travel * geom.max_scroll).abs() < 0.01
+        );
+        // Dragging past the ends clamps to the scroll range.
+        assert_eq!(minimap_scroll_for_pointer(geom, 1000.0, 10.0), geom.max_scroll);
+        assert_eq!(minimap_scroll_for_pointer(geom, -100.0, 10.0), 0.0);
+
+        // Slider visibility modes: mouseover follows hover/drag, always/never
+        // ignore interaction.
+        assert!(minimap_slider_visible(MinimapSlider::Mouseover, true, false));
+        assert!(minimap_slider_visible(MinimapSlider::Mouseover, false, true));
+        assert!(!minimap_slider_visible(MinimapSlider::Mouseover, false, false));
+        assert!(minimap_slider_visible(MinimapSlider::Always, false, false));
+        assert!(!minimap_slider_visible(MinimapSlider::Never, true, true));
+    }
 
     #[test]
     fn inlay_hint_shift_uses_padding_and_columns() {

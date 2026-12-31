@@ -11441,6 +11441,244 @@ fn toggle_minimap_persists_and_rerenders() {
 }
 
 #[test]
+fn minimap_interaction_hover_drag_sizes_and_max_column() {
+    let dir = temp_dir("minimap-interaction");
+    let file = dir.join("big.rs");
+    let mut text = String::new();
+    for i in 0..120 {
+        text.push_str(&format!(
+            "fn f{i}() {{ let value = \"a fairly long string literal with many columns\"; }} // trailing comment\n"
+        ));
+    }
+    std::fs::write(&file, text).unwrap();
+    let cfg = temp_config("minimap-interaction");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let minimap = cx.element_bounds(w, "minimap").expect("minimap");
+        assert!(cx.element_bounds(w, "minimap-slider").is_some());
+        let (vp_y, vp_h, row_count) = {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.settings.minimap_size,
+                bucode::model::settings::MinimapSize::Proportional
+            );
+            assert_eq!(
+                wb.settings.minimap_show_slider,
+                bucode::model::settings::MinimapSlider::Mouseover
+            );
+            assert_eq!(wb.minimap_hover, None);
+            (wb.geom.vp_y, wb.geom.vp_h, wb.active_row_count().max(1))
+        };
+
+        // Hovering shows the slider; leaving clears hover.
+        cx.simulate_mouse_move(w, minimap.origin.x + 10.0, minimap.origin.y + 10.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).minimap_hover, Some(0));
+        cx.simulate_mouse_move(w, 5.0, 5.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).minimap_hover, None);
+
+        let content_h = row_count as f32 * LINE_H + 8.0;
+        let max_scroll = (content_h - vp_h).max(0.0);
+        assert!(max_scroll > 0.0);
+        let slider_h = (vp_h * vp_h / content_h).clamp(18.0, vp_h);
+        let travel = (vp_h - slider_h).max(0.0);
+
+        // Clicking outside the slider centers the viewport at the pointer.
+        cx.simulate_click(w, minimap.origin.x + 10.0, vp_y + vp_h * 0.85);
+        cx.draw(w);
+        let expected =
+            ((vp_h * 0.85 - slider_h * 0.5).clamp(0.0, travel) / travel) * max_scroll;
+        let clicked = wb(&h, cx).docs[0].scroll_y;
+        assert!(
+            (clicked - expected).abs() < 2.0,
+            "click scroll {clicked} vs {expected}"
+        );
+        assert!(wb(&h, cx).minimap_drag.is_none());
+
+        // Pressing inside the slider starts a drag without snapping the
+        // viewport; dragging preserves the grab offset inside the slider.
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].scroll_y = 0.0;
+            cx.notify();
+        });
+        cx.draw(w);
+        let start_y = vp_y + 10.0;
+        cx.simulate_press(w, minimap.origin.x + 10.0, start_y);
+        cx.draw(w);
+        assert!(wb(&h, cx).minimap_drag.is_some());
+        cx.simulate_release(w, minimap.origin.x + 10.0, start_y);
+        cx.draw(w);
+        assert!(wb(&h, cx).minimap_drag.is_none());
+        assert_eq!(wb(&h, cx).docs[0].scroll_y, 0.0);
+
+        cx.simulate_drag(
+            w,
+            (minimap.origin.x + 10.0, start_y),
+            (minimap.origin.x + 10.0, start_y + 40.0),
+        );
+        cx.draw(w);
+        let dragged = wb(&h, cx).docs[0].scroll_y;
+        let expected_drag = (40.0 / travel) * max_scroll;
+        assert!(
+            (dragged - expected_drag).abs() < 2.0,
+            "drag scroll {dragged} vs {expected_drag}"
+        );
+        assert!(wb(&h, cx).minimap_drag.is_none());
+
+        // Cache keys include the sampled row layout, row height and effective
+        // max column; each setting change rebuilds the bars.
+        let initial = wb(&h, cx).docs[0].minimap.as_ref().unwrap().clone();
+        let max_rows = ((vp_h / 3.0).floor() as usize).max(1);
+        assert_eq!(initial.rows, max_rows);
+        assert_eq!(initial.row_height_bits, 3.0_f32.to_bits());
+        assert_eq!(initial.max_column, 88);
+        assert!(
+            initial.bars.iter().any(|b| b.x > 40.0 * 0.72),
+            "long lines should render bars past column 40 with maxColumn 120"
+        );
+
+        h.update(cx, |wb, _, cx| {
+            wb.settings.minimap_max_column = 40;
+            cx.notify();
+        });
+        cx.draw(w);
+        let capped = wb(&h, cx).docs[0].minimap.as_ref().unwrap().clone();
+        assert_eq!(capped.max_column, 40);
+        assert!(
+            capped.bars.iter().all(|b| b.x <= 40.0 * 0.72 + 0.01),
+            "maxColumn 40 bounds minimap bar offsets"
+        );
+
+        h.update(cx, |wb, _, cx| {
+            wb.settings.minimap_max_column = 240;
+            wb.settings.minimap_size = bucode::model::settings::MinimapSize::Fill;
+            cx.notify();
+        });
+        cx.draw(w);
+        let filled = wb(&h, cx).docs[0].minimap.as_ref().unwrap().clone();
+        assert_eq!(filled.max_column, 88);
+        assert_eq!(filled.rows, max_rows);
+        let fill_h = f32::from_bits(filled.row_height_bits);
+        assert!((fill_h * filled.rows as f32 - vp_h).abs() < 0.05);
+
+        h.update(cx, |wb, _, cx| {
+            wb.settings.minimap_size = bucode::model::settings::MinimapSize::Fit;
+            cx.notify();
+        });
+        cx.draw(w);
+        let fitted = wb(&h, cx).docs[0].minimap.as_ref().unwrap().clone();
+        assert_eq!(fitted.rows, row_count.min(max_rows).max(1));
+        assert_eq!(fitted.row_height_bits, 3.0_f32.to_bits());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn minimap_settings_rows_cycle_and_apply_language_overrides() {
+    let dir = temp_dir("minimap-settings");
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let cfg = temp_config("minimap-settings");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command_with_args(
+                "workbench.action.openSettings",
+                &[serde_json::json!("@lang:rust")],
+                window,
+                cx,
+            );
+        });
+        cx.draw(w);
+        for id in [
+            "settings-row-minimap-size",
+            "settings-row-minimap-show-slider",
+            "settings-row-minimap-max-column",
+        ] {
+            assert!(cx.element_bounds(w, id).is_some(), "{id}");
+        }
+
+        let row = cx
+            .element_bounds(w, "settings-row-minimap-size")
+            .unwrap();
+        cx.simulate_click(w, row.origin.x + 80.0, row.origin.y + 16.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.settings.language_value("rust", "editor.minimap.size"),
+                Some(&serde_json::json!("fill"))
+            );
+            assert_eq!(
+                wb.doc_minimap_size(0),
+                bucode::model::settings::MinimapSize::Fill
+            );
+            assert_eq!(
+                wb.settings.minimap_size,
+                bucode::model::settings::MinimapSize::Proportional
+            );
+        }
+
+        let row = cx
+            .element_bounds(w, "settings-row-minimap-show-slider")
+            .unwrap();
+        cx.simulate_click(w, row.origin.x + 80.0, row.origin.y + 16.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.settings
+                    .language_value("rust", "editor.minimap.showSlider"),
+                Some(&serde_json::json!("always"))
+            );
+            assert_eq!(
+                wb.doc_minimap_show_slider(0),
+                bucode::model::settings::MinimapSlider::Always
+            );
+        }
+
+        let row = cx
+            .element_bounds(w, "settings-row-minimap-max-column")
+            .unwrap();
+        cx.simulate_click(w, row.origin.x + 80.0, row.origin.y + 16.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.settings
+                    .language_value("rust", "editor.minimap.maxColumn"),
+                Some(&serde_json::json!(160))
+            );
+            assert_eq!(wb.doc_minimap_max_column(0), 160);
+            assert_eq!(wb.settings.minimap_max_column, 120);
+        }
+        let user_text = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(user_text.contains("\"[rust]\""), "{user_text}");
+        assert!(user_text.contains("\"editor.minimap.size\": \"fill\""), "{user_text}");
+        assert!(
+            user_text.contains("\"editor.minimap.showSlider\": \"always\""),
+            "{user_text}"
+        );
+        assert!(
+            user_text.contains("\"editor.minimap.maxColumn\": 160"),
+            "{user_text}"
+        );
+        assert!(
+            cx.element_bounds(w, "settings-reset-editor.minimap.size")
+                .is_some(),
+            "language override should mark the minimap size row modified"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn toggle_menu_bar_hides_menus_persists_and_reloads() {
     let dir = temp_dir("toggle-menubar");
     let file = dir.join("a.txt");

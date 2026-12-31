@@ -255,8 +255,8 @@ Settings are parsed from JSONC layers (user, `.vscode/settings.json`,
 `.bucode/settings.json`) with alias normalization before merging. Language
 override blocks (`"[rust]": { ... }` and combined selectors such as
 `"[javascript][typescript]"`) merge across layers and apply to matching
-editors for wrap, line numbers, minimap, breadcrumbs, formatting on save, and
-save-participant settings. The settings UI currently edits a subset (`partial`);
+editors for wrap, line numbers, minimap (`enabled`, `size`, `showSlider`,
+`maxColumn`), breadcrumbs, formatting on save, and save-participant settings. The settings UI currently edits a subset (`partial`);
 aliases are accepted on every layer, modified rows are marked per selected
 scope, and resetting a row removes all alias spellings from that scope. Search
 supports `@id:`, `@modified`, and `@lang:<id>` filters; `@lang:` restricts rows
@@ -269,6 +269,9 @@ scope's `"[lang]"` block (with a removable language chip).
 | `workbench.iconTheme` | — | `"Bucode Classic"` | user, workspace | implemented |
 | `editor.wordWrap` | `wordWrap`, `word_wrap` | `false` | user, workspace | implemented |
 | `editor.minimap.enabled` | `minimap` | `true` | user, workspace | implemented |
+| `editor.minimap.size` | — | `"proportional"` | user, workspace | implemented |
+| `editor.minimap.showSlider` | — | `"mouseover"` | user, workspace | implemented |
+| `editor.minimap.maxColumn` | — | `120` | user, workspace | implemented |
 | `editor.lineNumbers` | `lineNumbers`, `line_numbers` | `true` | user, workspace | implemented |
 | `breadcrumbs.enabled` | `breadcrumbs` | `true` | user, workspace | implemented |
 | `workbench.statusBar.visible` | — | `true` | user, workspace | implemented |
@@ -336,6 +339,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Editor groups, split/move/close | implemented | Horizontal/vertical splits, group focus, close group, move tab commands. |
 | Tab drag/reorder | implemented | Pointer drag reorders single-group tabs and moves tabs between split groups with a drop marker; empty source groups collapse. |
 | Tab overflow scrolling | implemented | Tab strip scrolls horizontally with the wheel and reveals the active tab on activation; bar actions stay pinned. |
+| Editor minimap | implemented | Syntax-colored sampled bars with `proportional`/`fill`/`fit` sizes, bounded `maxColumn`, `mouseover`/`always`/`never` viewport slider, click/drag scrolling that preserves slider grab offset, and bounded selection/diagnostic overlays. |
 | Explorer file operations | partial | Create/rename/delete/copy path/reveal active/open to side/reveal in OS/cut/copy/paste with incremental naming/cut-move rebasing, File: Duplicate/Rename active file, multi-select (click/Ctrl/Shift/keyboard), batch copy/cut/paste/delete, VS Code root/folder/paste menu gating, pointer drag/drop move and copy with multi-select sources and root/folder targets; undo gaps. |
 | Workspace search and replace | implemented | Filters, include/exclude, regex/whole-word/preserve-case, background replace, atomic writes. |
 | Search editor | gap | Workspace search only; no dedicated search editor. |
