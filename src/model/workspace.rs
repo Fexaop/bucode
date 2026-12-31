@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use fancy_regex::Regex;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
@@ -38,16 +39,136 @@ pub struct TreeNode {
     pub children: Option<Vec<TreeNode>>,
 }
 
+/// `explorer.sortOrder`: how sibling entries in the Explorer tree are ordered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ExplorerSortOrder {
+    /// Names; folders before files.
+    #[default]
+    Default,
+    /// Names; files interwoven with folders.
+    Mixed,
+    /// Names; files before folders.
+    FilesFirst,
+    /// Folders by name first, then files grouped by extension and name.
+    Type,
+    /// Folders and files by modified time descending (folders before files).
+    Modified,
+    /// Names with folders first and nested files before other files.
+    FoldersNestsFiles,
+}
+
+impl ExplorerSortOrder {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "default" => Some(Self::Default),
+            "mixed" => Some(Self::Mixed),
+            "filesFirst" => Some(Self::FilesFirst),
+            "type" => Some(Self::Type),
+            "modified" => Some(Self::Modified),
+            "foldersNestsFiles" => Some(Self::FoldersNestsFiles),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Mixed => "mixed",
+            Self::FilesFirst => "filesFirst",
+            Self::Type => "type",
+            Self::Modified => "modified",
+            Self::FoldersNestsFiles => "foldersNestsFiles",
+        }
+    }
+
+    /// Cycle order used by the Settings editor row.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Default => Self::Mixed,
+            Self::Mixed => Self::FilesFirst,
+            Self::FilesFirst => Self::Type,
+            Self::Type => Self::Modified,
+            Self::Modified => Self::FoldersNestsFiles,
+            Self::FoldersNestsFiles => Self::Default,
+        }
+    }
+}
+
+/// `explorer.sortOrderLexicographicOptions`: name comparison for the tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ExplorerLexicographicOrder {
+    /// Mixed case, case-insensitive alphabetical with a raw tie-break.
+    #[default]
+    Default,
+    /// Uppercase names grouped before lowercase names.
+    Upper,
+    /// Lowercase names grouped before uppercase names.
+    Lower,
+    /// Raw Unicode code-point order.
+    Unicode,
+}
+
+impl ExplorerLexicographicOrder {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "default" => Some(Self::Default),
+            "upper" => Some(Self::Upper),
+            "lower" => Some(Self::Lower),
+            "unicode" => Some(Self::Unicode),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Upper => "upper",
+            Self::Lower => "lower",
+            Self::Unicode => "unicode",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Default => Self::Upper,
+            Self::Upper => Self::Lower,
+            Self::Lower => Self::Unicode,
+            Self::Unicode => Self::Default,
+        }
+    }
+}
+
+/// Explorer tree sorting settings applied when directories are listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExplorerSortOptions {
+    pub order: ExplorerSortOrder,
+    pub lexicographic: ExplorerLexicographicOrder,
+    pub reverse: bool,
+}
+
+impl Default for ExplorerSortOptions {
+    fn default() -> Self {
+        Self {
+            order: ExplorerSortOrder::Default,
+            lexicographic: ExplorerLexicographicOrder::Default,
+            reverse: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TreeRow {
+    /// Filesystem path represented by the row (top folder for compact rows).
     pub path: PathBuf,
+    /// Path toggled by expand/collapse (deepest folder in a compact chain).
+    pub toggle_path: PathBuf,
     pub name: String,
     pub depth: usize,
     pub is_dir: bool,
     pub expanded: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Workspace {
     pub root: Option<PathBuf>,
     pub root_name: String,
@@ -65,6 +186,30 @@ pub struct Workspace {
     rows_cache: std::cell::RefCell<Option<std::rc::Rc<Vec<TreeRow>>>>,
     /// Compiled exclude matcher rebuilt alongside `excludes`.
     exclude_matcher: ExcludeMatcher,
+    /// `explorer.sortOrder` / lexicographic / reverse settings.
+    sort_options: ExplorerSortOptions,
+    /// `explorer.compactFolders`: collapse single-child folder chains.
+    compact_folders: bool,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            root: None,
+            root_name: String::new(),
+            tree: None,
+            expanded: HashSet::new(),
+            selected: None,
+            file_index: Vec::new(),
+            file_index_generation: 0,
+            git_branch: None,
+            excludes: Vec::new(),
+            rows_cache: std::cell::RefCell::new(None),
+            exclude_matcher: ExcludeMatcher::default(),
+            sort_options: ExplorerSortOptions::default(),
+            compact_folders: false,
+        }
+    }
 }
 
 impl Workspace {
@@ -116,7 +261,11 @@ impl Workspace {
         self.selected = None;
         self.rows_cache.get_mut().take();
         self.exclude_matcher = ExcludeMatcher::from_patterns(&self.excludes);
-        let children = list_dir_in(&root, &root, &self.exclude_matcher);
+        let opts = TreeListOptions {
+            sort: self.sort_options,
+            compact: self.compact_folders,
+        };
+        let children = list_dir_in(&root, &root, &self.exclude_matcher, opts);
         self.tree = Some(TreeNode {
             name: self.root_name.clone(),
             path: root.clone(),
@@ -155,6 +304,34 @@ impl Workspace {
         true
     }
 
+    /// Apply `explorer.sortOrder`/lexicographic/reverse settings, reloading
+    /// an open workspace so already-listed directories pick up the new order.
+    pub fn set_sort_options(&mut self, options: ExplorerSortOptions) -> bool {
+        if self.sort_options == options {
+            return false;
+        }
+        self.sort_options = options;
+        self.rows_cache.get_mut().take();
+        if self.root.is_some() {
+            self.reload();
+        }
+        true
+    }
+
+    /// Apply `explorer.compactFolders`, reloading so single-child chains are
+    /// resolved or discarded.
+    pub fn set_compact_folders(&mut self, enabled: bool) -> bool {
+        if self.compact_folders == enabled {
+            return false;
+        }
+        self.compact_folders = enabled;
+        self.rows_cache.get_mut().take();
+        if self.root.is_some() {
+            self.reload();
+        }
+        true
+    }
+
     /// Expand or collapse a directory row, loading its children on demand.
     pub fn toggle_dir(&mut self, path: &Path) {
         let is_dir = path.is_dir();
@@ -184,7 +361,11 @@ impl Workspace {
         if let Some(node) = find_node_mut(self.tree.as_mut(), path) {
             if node.children.is_none() {
                 let root = root.as_deref().unwrap_or(path);
-                node.children = Some(list_dir_in(root, path, &self.exclude_matcher));
+                let opts = TreeListOptions {
+                    sort: self.sort_options,
+                    compact: self.compact_folders,
+                };
+                node.children = Some(list_dir_in(root, path, &self.exclude_matcher, opts));
             }
         } else if let Some(root) = root {
             // Path outside the loaded tree (e.g. revealed from search)
@@ -201,7 +382,12 @@ impl Workspace {
                 for dir in chain {
                     if let Some(node) = find_node_mut(self.tree.as_mut(), &dir) {
                         if node.children.is_none() {
-                            node.children = Some(list_dir_in(&root, &dir, &self.exclude_matcher));
+                            let opts = TreeListOptions {
+                                sort: self.sort_options,
+                                compact: self.compact_folders,
+                            };
+                            node.children =
+                                Some(list_dir_in(&root, &dir, &self.exclude_matcher, opts));
                         }
                     }
                     self.expanded.insert(dir);
@@ -227,7 +413,13 @@ impl Workspace {
         }
         let mut out = Vec::new();
         if let Some(tree) = &self.tree {
-            push_rows(tree, 0, &self.expanded, &mut out);
+            push_rows(
+                tree,
+                0,
+                &self.expanded,
+                self.compact_folders,
+                &mut out,
+            );
         }
         let rows = std::rc::Rc::new(out);
         *self.rows_cache.borrow_mut() = Some(rows.clone());
@@ -881,21 +1073,47 @@ pub fn parse_relative_entry_path(raw: &str) -> Result<Vec<String>, &'static str>
     Ok(parts)
 }
 
-fn push_rows(node: &TreeNode, depth: usize, expanded: &HashSet<PathBuf>, out: &mut Vec<TreeRow>) {
+fn push_rows(
+    node: &TreeNode,
+    depth: usize,
+    expanded: &HashSet<PathBuf>,
+    compact: bool,
+    out: &mut Vec<TreeRow>,
+) {
     if depth > 0 {
-        let is_expanded = expanded.contains(&node.path);
+        let mut label = node.name.clone();
+        let mut leaf = node;
+        if compact && node.is_dir {
+            while let Some(children) = leaf.children.as_ref() {
+                if children.len() == 1 && children[0].is_dir {
+                    leaf = &children[0];
+                    label.push('/');
+                    label.push_str(&leaf.name);
+                } else {
+                    break;
+                }
+            }
+        }
+        let is_expanded = leaf.is_dir && expanded.contains(&leaf.path);
         out.push(TreeRow {
             path: node.path.clone(),
-            name: node.name.clone(),
+            toggle_path: leaf.path.clone(),
+            name: label,
             depth: depth - 1,
             is_dir: node.is_dir,
             expanded: is_expanded,
         });
-    }
-    if node.is_dir && expanded.contains(&node.path) {
+        if leaf.is_dir && is_expanded {
+            if let Some(children) = &leaf.children {
+                for c in children {
+                    push_rows(c, depth + 1, expanded, compact, out);
+                }
+            }
+        }
+    } else if node.is_dir && expanded.contains(&node.path) {
         if let Some(children) = &node.children {
             for c in children {
-                push_rows(c, depth + 1, expanded, out);
+                push_rows(c, depth + 1, expanded, compact, out);
             }
         }
     }
@@ -1059,23 +1277,80 @@ pub fn list_dir(dir: &Path) -> Vec<TreeNode> {
 
 pub fn list_dir_ex(dir: &Path, excludes: &[String]) -> Vec<TreeNode> {
     let matcher = ExcludeMatcher::from_patterns(excludes);
-    list_dir_in(dir, dir, &matcher)
+    list_dir_in(
+        dir,
+        dir,
+        &matcher,
+        TreeListOptions {
+            sort: ExplorerSortOptions::default(),
+            compact: false,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct TreeListOptions {
+    sort: ExplorerSortOptions,
+    compact: bool,
+}
+
+struct ListedEntry {
+    node: TreeNode,
+    modified: Option<SystemTime>,
 }
 
 /// List a directory, matching path-style exclude patterns against paths
 /// relative to `root`.
-fn list_dir_in(root: &Path, dir: &Path, excludes: &ExcludeMatcher) -> Vec<TreeNode> {
+fn list_dir_in(
+    root: &Path,
+    dir: &Path,
+    excludes: &ExcludeMatcher,
+    opts: TreeListOptions,
+) -> Vec<TreeNode> {
+    let mut nodes = list_dir_raw(root, dir, excludes, opts.sort);
+    if opts.compact {
+        for node in &mut nodes {
+            if node.is_dir {
+                compact_single_folder_chain(root, node, excludes, opts);
+            }
+        }
+    }
+    nodes
+}
+
+/// Resolve a folder's children only when it forms a single-child folder
+/// chain that compact rendering can collapse. Keeps other directories lazy.
+fn compact_single_folder_chain(
+    root: &Path,
+    node: &mut TreeNode,
+    excludes: &ExcludeMatcher,
+    opts: TreeListOptions,
+) {
+    let children = list_dir_raw(root, &node.path, excludes, opts.sort);
+    if children.len() == 1 && children[0].is_dir {
+        let mut only = children.into_iter().next().unwrap();
+        compact_single_folder_chain(root, &mut only, excludes, opts);
+        node.children = Some(vec![only]);
+    }
+}
+
+fn list_dir_raw(
+    root: &Path,
+    dir: &Path,
+    excludes: &ExcludeMatcher,
+    sort: ExplorerSortOptions,
+) -> Vec<TreeNode> {
     // Refuse to list a directory that is itself a symlink (e.g. a tree path
     // replaced after it was listed), which could escape the workspace.
     match std::fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_dir() => {}
         _ => return Vec::new(),
     }
-    let mut dirs: Vec<TreeNode> = Vec::new();
-    let mut files: Vec<TreeNode> = Vec::new();
+    let mut entries: Vec<ListedEntry> = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
+    let wants_modified = sort.order == ExplorerSortOrder::Modified;
     let has_excludes = !excludes.is_empty();
     let path_excludes = excludes.has_path_patterns();
     for entry in rd.flatten() {
@@ -1108,22 +1383,89 @@ fn list_dir_in(root: &Path, dir: &Path, excludes: &ExcludeMatcher) -> Vec<TreeNo
             continue;
         }
         let is_dir = ft.is_dir();
-        let node = TreeNode {
-            name: name.into_owned(),
-            path,
-            is_dir,
-            children: None,
-        };
-        if is_dir {
-            dirs.push(node);
+        let modified = if wants_modified {
+            entry.metadata().ok().and_then(|m| m.modified().ok())
         } else {
-            files.push(node);
+            None
+        };
+        entries.push(ListedEntry {
+            node: TreeNode {
+                name: name.into_owned(),
+                path,
+                is_dir,
+                children: None,
+            },
+            modified,
+        });
+    }
+    entries.sort_by(|a, b| compare_entries(a, b, sort));
+    entries.into_iter().map(|entry| entry.node).collect()
+}
+
+fn compare_names(a: &str, b: &str, lex: ExplorerLexicographicOrder) -> std::cmp::Ordering {
+    match lex {
+        ExplorerLexicographicOrder::Default => cmp_names_ci(a, b),
+        ExplorerLexicographicOrder::Unicode => a.cmp(b),
+        ExplorerLexicographicOrder::Upper => {
+            let a_lower = a.chars().next().is_some_and(|c| c.is_lowercase());
+            let b_lower = b.chars().next().is_some_and(|c| c.is_lowercase());
+            a_lower
+                .cmp(&b_lower)
+                .then_with(|| cmp_names_ci(a, b))
+                .then_with(|| a.cmp(b))
+        }
+        ExplorerLexicographicOrder::Lower => {
+            let a_upper = a.chars().next().is_some_and(|c| c.is_uppercase());
+            let b_upper = b.chars().next().is_some_and(|c| c.is_uppercase());
+            a_upper
+                .cmp(&b_upper)
+                .then_with(|| cmp_names_ci(a, b))
+                .then_with(|| a.cmp(b))
         }
     }
-    dirs.sort_by(|a, b| cmp_names_ci(&a.name, &b.name));
-    files.sort_by(|a, b| cmp_names_ci(&a.name, &b.name));
-    dirs.extend(files);
-    dirs
+}
+
+fn compare_entries(
+    a: &ListedEntry,
+    b: &ListedEntry,
+    sort: ExplorerSortOptions,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let dirs_first = || b.node.is_dir.cmp(&a.node.is_dir);
+    let group = match sort.order {
+        ExplorerSortOrder::Mixed => Ordering::Equal,
+        ExplorerSortOrder::FilesFirst => a.node.is_dir.cmp(&b.node.is_dir),
+        ExplorerSortOrder::Default
+        | ExplorerSortOrder::Type
+        | ExplorerSortOrder::Modified
+        | ExplorerSortOrder::FoldersNestsFiles => dirs_first(),
+    };
+    if group != Ordering::Equal {
+        return group;
+    }
+    let primary = match sort.order {
+        ExplorerSortOrder::Modified => b.modified.cmp(&a.modified),
+        ExplorerSortOrder::Type if !a.node.is_dir && !b.node.is_dir => {
+            let ea = file_extension(&a.node.name).to_lowercase();
+            let eb = file_extension(&b.node.name).to_lowercase();
+            ea.cmp(&eb)
+                .then_with(|| compare_names(&a.node.name, &b.node.name, sort.lexicographic))
+        }
+        _ => Ordering::Equal,
+    };
+    if primary != Ordering::Equal {
+        return if sort.reverse {
+            primary.reverse()
+        } else {
+            primary
+        };
+    }
+    let by_name = compare_names(&a.node.name, &b.node.name, sort.lexicographic);
+    if sort.reverse {
+        by_name.reverse()
+    } else {
+        by_name
+    }
 }
 
 pub fn collect_files(root: &Path, limit: usize) -> Vec<PathBuf> {
@@ -2070,6 +2412,180 @@ mod tests {
         assert_eq!(rows[1].depth, 1);
         ws.toggle_dir(&dir.join("src"));
         assert_eq!(ws.rows().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn explorer_names(ws: &Workspace) -> Vec<String> {
+        ws.rows().into_iter().map(|row| row.name).collect()
+    }
+
+    #[test]
+    fn explorer_tree_sort_orders_match_vscode() {
+        let dir = temp_workspace("explorer-sort");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("b_dir")).unwrap();
+        std::fs::create_dir_all(dir.join("d_dir")).unwrap();
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        std::fs::write(dir.join("c.rs"), "c\n").unwrap();
+        let mut ws = Workspace::new();
+        ws.open(dir.clone()).unwrap();
+
+        // Default: folders first, names case-insensitive.
+        assert_eq!(
+            explorer_names(&ws),
+            vec!["b_dir", "d_dir", "a.txt", "c.rs"]
+        );
+
+        ws.set_sort_options(ExplorerSortOptions {
+            order: ExplorerSortOrder::Mixed,
+            ..Default::default()
+        });
+        assert_eq!(
+            explorer_names(&ws),
+            vec!["a.txt", "b_dir", "c.rs", "d_dir"]
+        );
+
+        ws.set_sort_options(ExplorerSortOptions {
+            order: ExplorerSortOrder::FilesFirst,
+            ..Default::default()
+        });
+        assert_eq!(
+            explorer_names(&ws),
+            vec!["a.txt", "c.rs", "b_dir", "d_dir"]
+        );
+
+        ws.set_sort_options(ExplorerSortOptions {
+            order: ExplorerSortOrder::Type,
+            ..Default::default()
+        });
+        assert_eq!(
+            explorer_names(&ws),
+            vec!["b_dir", "d_dir", "c.rs", "a.txt"]
+        );
+
+        ws.set_sort_options(ExplorerSortOptions {
+            order: ExplorerSortOrder::Default,
+            reverse: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            explorer_names(&ws),
+            vec!["d_dir", "b_dir", "c.rs", "a.txt"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_tree_sort_lexicographic_and_modified_orders() {
+        let dir = temp_workspace("explorer-sort-lex");
+        let _ = std::fs::remove_dir_all(&dir);
+        for (sub, files) in [
+            ("upper", vec!["a.rs", "B.txt"]),
+            ("lower", vec!["A.txt", "b.rs"]),
+            ("unicode", vec!["AB", "Aa", "z"]),
+        ] {
+            let path = dir.join(sub);
+            std::fs::create_dir_all(&path).unwrap();
+            for file in files {
+                std::fs::write(path.join(file), "x\n").unwrap();
+            }
+        }
+        let mut ws = Workspace::new();
+        ws.open(dir.join("upper")).unwrap();
+        assert_eq!(explorer_names(&ws), vec!["a.rs", "B.txt"]);
+        ws.set_sort_options(ExplorerSortOptions {
+            lexicographic: ExplorerLexicographicOrder::Upper,
+            ..Default::default()
+        });
+        assert_eq!(explorer_names(&ws), vec!["B.txt", "a.rs"]);
+
+        ws.open(dir.join("lower")).unwrap();
+        assert_eq!(explorer_names(&ws), vec!["A.txt", "b.rs"]);
+        ws.set_sort_options(ExplorerSortOptions {
+            lexicographic: ExplorerLexicographicOrder::Lower,
+            ..Default::default()
+        });
+        assert_eq!(explorer_names(&ws), vec!["b.rs", "A.txt"]);
+
+        ws.open(dir.join("unicode")).unwrap();
+        ws.set_sort_options(ExplorerSortOptions::default());
+        assert_eq!(explorer_names(&ws), vec!["Aa", "AB", "z"]);
+        ws.set_sort_options(ExplorerSortOptions {
+            lexicographic: ExplorerLexicographicOrder::Unicode,
+            ..Default::default()
+        });
+        assert_eq!(explorer_names(&ws), vec!["AB", "Aa", "z"]);
+
+        // Modified sorts files by mtime descending while keeping folders first.
+        let mdir = dir.join("modified");
+        std::fs::create_dir_all(mdir.join("folder")).unwrap();
+        let write_mtime = |name: &str, secs: u64| {
+            let path = mdir.join(name);
+            std::fs::write(&path, "x\n").unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+            )
+            .unwrap();
+        };
+        write_mtime("old.txt", 100);
+        write_mtime("new.txt", 300);
+        write_mtime("mid.txt", 200);
+        ws.open(mdir).unwrap();
+        ws.set_sort_options(ExplorerSortOptions {
+            order: ExplorerSortOrder::Modified,
+            ..Default::default()
+        });
+        assert_eq!(
+            explorer_names(&ws),
+            vec!["folder", "new.txt", "mid.txt", "old.txt"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_compact_folders_collapse_single_child_chains() {
+        let dir = temp_workspace("explorer-compact");
+        let _ = std::fs::remove_dir_all(&dir);
+        let chain_end = dir.join("a/b/c");
+        std::fs::create_dir_all(&chain_end).unwrap();
+        std::fs::write(chain_end.join("file.txt"), "f\n").unwrap();
+        std::fs::create_dir_all(dir.join("z_dir")).unwrap();
+        std::fs::write(dir.join("z_dir/keep.txt"), "k\n").unwrap();
+        let mut ws = Workspace::new();
+        ws.open(dir.clone()).unwrap();
+        // Raw Workspace defaults to uncompacted rows.
+        assert_eq!(explorer_names(&ws), vec!["a", "z_dir"]);
+        assert!(ws.set_compact_folders(true));
+        let rows = ws.rows();
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["a/b/c", "z_dir"]
+        );
+        assert_eq!(rows[0].path, dir.join("a"));
+        assert_eq!(rows[0].toggle_path, dir.join("a/b/c"));
+        assert!(!rows[0].expanded);
+
+        // Toggling the chain's deepest folder expands its children under the
+        // compact display row.
+        ws.toggle_dir(&rows[0].toggle_path);
+        let rows = ws.rows();
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["a/b/c", "file.txt", "z_dir"]
+        );
+        assert!(rows[0].expanded);
+        assert_eq!(rows[1].depth, 1);
+        ws.toggle_dir(&dir.join("a/b/c"));
+        assert_eq!(ws.rows()[0].expanded, false);
+
+        ws.set_compact_folders(false);
+        assert_eq!(explorer_names(&ws), vec!["a", "z_dir"]);
+        ws.set_compact_folders(true);
+        assert_eq!(
+            explorer_names(&ws),
+            vec!["a/b/c", "z_dir"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

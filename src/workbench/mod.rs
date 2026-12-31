@@ -72,7 +72,8 @@ use crate::model::settings::{
 use crate::model::syntax::Language;
 use crate::model::theme::{ColorTheme, IconTheme};
 use crate::model::workspace::{
-    SearchHit, Workspace, copy_path_with_overwrite, move_path, parse_relative_entry_path,
+    ExplorerSortOptions, SearchHit, Workspace, copy_path_with_overwrite, move_path,
+    parse_relative_entry_path,
 };
 use crate::services::DebouncedWriter;
 use crate::services::lsp::{CompletionItem, Diagnostic, LspClient, SignatureHelpData};
@@ -3337,6 +3338,13 @@ impl Workbench {
             probe_attempts: 0,
             gutter_w: 52.0,
         };
+        wb.workspace.set_sort_options(ExplorerSortOptions {
+            order: wb.settings.explorer_sort_order,
+            lexicographic: wb.settings.explorer_sort_order_lexicographic,
+            reverse: wb.settings.explorer_sort_order_reverse,
+        });
+        wb.workspace
+            .set_compact_folders(wb.settings.explorer_compact_folders);
         if let Some(root) = candidate.clone() {
             let _ = wb
                 .workspace
@@ -3351,6 +3359,13 @@ impl Workbench {
             wb.settings = actual_settings;
             settings_warnings = actual_warnings;
         }
+        wb.workspace.set_sort_options(ExplorerSortOptions {
+            order: wb.settings.explorer_sort_order,
+            lexicographic: wb.settings.explorer_sort_order_lexicographic,
+            reverse: wb.settings.explorer_sort_order_reverse,
+        });
+        wb.workspace
+            .set_compact_folders(wb.settings.explorer_compact_folders);
         if wb.workspace.set_excludes(&wb.settings.files_exclude) {
             wb.workspace.reload();
         }
@@ -5616,12 +5631,19 @@ impl Workbench {
     }
 
     /// Open a file or toggle a folder on a plain Explorer click release.
-    pub(crate) fn activate_explorer_row(&mut self, path: &Path, is_dir: bool) {
+    /// Activate an Explorer row. Compact folder rows select the chain's top
+    /// path but toggle the deepest folder in the chain.
+    pub(crate) fn activate_explorer_row_with_toggle(
+        &mut self,
+        path: &Path,
+        toggle_path: &Path,
+        is_dir: bool,
+    ) {
         self.focus = FocusArea::Explorer;
         self.focused_view = None;
         self.select_explorer_single(path);
         if is_dir {
-            self.workspace.toggle_dir(path);
+            self.workspace.toggle_dir(toggle_path);
             self.prune_explorer_selection_to_visible();
         } else {
             self.load_file(path);
@@ -6771,7 +6793,7 @@ impl Workbench {
             let id = format!("tree-{}", self.rel_path(&row.path));
             if let Some(bounds) = window.bounds_of(&id) {
                 self.explorer_row_rects.push(ExplorerRowRect {
-                    path: row.path.clone(),
+                    path: row.toggle_path.clone(),
                     rect: TabRect::from_bounds(bounds),
                 });
             }
@@ -10016,6 +10038,13 @@ impl Workbench {
         let key_warnings = self.rebuild_keymap();
         warnings.extend(key_warnings);
         self.apply_theme_state();
+        self.workspace.set_sort_options(ExplorerSortOptions {
+            order: self.settings.explorer_sort_order,
+            lexicographic: self.settings.explorer_sort_order_lexicographic,
+            reverse: self.settings.explorer_sort_order_reverse,
+        });
+        self.workspace
+            .set_compact_folders(self.settings.explorer_compact_folders);
         if self.workspace.set_excludes(&self.settings.files_exclude) {
             self.workspace.reload();
         }

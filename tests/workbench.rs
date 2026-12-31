@@ -28215,3 +28215,151 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn explorer_sorting_and_compact_folders_follow_settings_and_ui() {
+    let dir = temp_dir("explorer-tree-sort");
+    let root = dir.canonicalize().unwrap();
+    let chain_end = root.join("a/b/c");
+    std::fs::create_dir_all(&chain_end).unwrap();
+    std::fs::write(chain_end.join("file.txt"), "f\n").unwrap();
+    std::fs::create_dir_all(root.join("zdir")).unwrap();
+    std::fs::write(root.join("zdir/keep.txt"), "k\n").unwrap();
+    std::fs::write(root.join("A.rs"), "a\n").unwrap();
+    std::fs::write(root.join("b.txt"), "b\n").unwrap();
+    let cfg = temp_config("explorer-tree-sort");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.settings.explorer_compact_folders);
+            assert_eq!(
+                wb.settings.explorer_sort_order,
+                bucode::model::workspace::ExplorerSortOrder::Default
+            );
+            let rows = wb.workspace.rows();
+            assert_eq!(
+                rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+                vec!["a/b/c", "zdir", "A.rs", "b.txt"]
+            );
+            assert_eq!(rows[0].path, root.join("a"));
+            assert_eq!(rows[0].toggle_path, chain_end);
+        }
+
+        // Clicking the compact row selects the chain top and expands/collapses
+        // the deepest folder.
+        let row = cx.element_bounds(w, "tree-a").expect("compact chain row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(root.join("a").as_path()));
+            assert!(wb.workspace.expanded.contains(&chain_end));
+            let rows = wb.workspace.rows();
+            assert!(rows[0].expanded);
+            assert_eq!(rows[1].name, "file.txt");
+            assert_eq!(rows[1].depth, 1);
+        }
+        assert!(cx
+            .element_bounds(w, "tree-a/b/c/file.txt")
+            .is_some());
+        let row = cx.element_bounds(w, "tree-a").expect("compact chain row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).workspace.expanded.contains(&chain_end));
+        assert!(!wb(&h, cx).workspace.rows()[0].expanded);
+
+        // Workspace settings reload applies sort order and compact folders to
+        // the live tree.
+        let vscode = root.join(".vscode");
+        std::fs::create_dir_all(&vscode).unwrap();
+        let ws_settings = vscode.join("settings.json");
+        std::fs::write(
+            &ws_settings,
+            r#"{
+                "explorer.sortOrder": "filesFirst",
+                "explorer.compactFolders": false
+            }"#,
+        )
+        .unwrap();
+        h.update(cx, |wb, _, cx| {
+            wb.reload_config();
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.settings.explorer_sort_order,
+                bucode::model::workspace::ExplorerSortOrder::FilesFirst
+            );
+            assert!(!wb.settings.explorer_compact_folders);
+            assert_eq!(
+                wb.workspace
+                    .rows()
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["A.rs", "b.txt", "a", "zdir"]
+            );
+        }
+
+        // Settings UI rows cycle/persist sort and compact settings in User
+        // scope.
+        std::fs::remove_file(&ws_settings).unwrap();
+        h.update(cx, |wb, window, cx| {
+            wb.reload_config();
+            wb.execute_command("preferences.open_settings_ui", window, cx);
+            wb.settings_query = "explorer".to_string();
+            cx.notify();
+        });
+        cx.draw(w);
+        for id in [
+            "settings-row-explorer-sort-order",
+            "settings-row-explorer-lexicographic",
+            "settings-row-explorer-sort-reverse",
+            "settings-row-explorer-compact-folders",
+        ] {
+            assert!(cx.element_bounds(w, id).is_some(), "missing {id}");
+        }
+        let click_row = |cx: &mut App, id: &str| {
+            let bounds = cx.element_bounds(w, id).unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(w, bounds.origin.x + 80.0, bounds.origin.y + 16.0);
+            cx.draw(w);
+        };
+        click_row(cx, "settings-row-explorer-sort-order");
+        assert_eq!(
+            wb(&h, cx).settings.explorer_sort_order,
+            bucode::model::workspace::ExplorerSortOrder::Mixed
+        );
+        click_row(cx, "settings-row-explorer-lexicographic");
+        assert_eq!(
+            wb(&h, cx).settings.explorer_sort_order_lexicographic,
+            bucode::model::workspace::ExplorerLexicographicOrder::Upper
+        );
+        click_row(cx, "settings-row-explorer-sort-reverse");
+        assert!(wb(&h, cx).settings.explorer_sort_order_reverse);
+        click_row(cx, "settings-row-explorer-compact-folders");
+        assert!(!wb(&h, cx).settings.explorer_compact_folders);
+        let user_text = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        for needle in [
+            "\"explorer.sortOrder\": \"mixed\"",
+            "\"explorer.sortOrderLexicographicOptions\": \"upper\"",
+            "\"explorer.sortOrderReverse\": true",
+            "\"explorer.compactFolders\": false",
+        ] {
+            assert!(user_text.contains(needle), "{needle} missing in {user_text}");
+        }
+        // Uncompacted rows from the reload are reflected in the tree.
+        let rows: Vec<String> = wb(&h, cx)
+            .workspace
+            .rows()
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(rows, vec!["zdir", "b.txt", "a", "A.rs"]);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
