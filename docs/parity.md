@@ -258,9 +258,13 @@ override blocks (`"[rust]": { ... }` and combined selectors such as
 editors for wrap, line numbers, minimap, breadcrumbs, formatting on save, and
 save-participant settings. The settings UI currently edits a subset (`partial`);
 aliases are accepted on every layer, modified rows are marked per selected
-scope, and resetting a row removes all alias spellings from that scope. Search
-supports `@id:`, `@modified`, and `@lang:<id>` filters; `@lang:` restricts rows
-to language-overridable settings and switches edits/resets to the selected
+scope, and resetting a row removes all alias spellings from that scope. A
+UI-free `SETTING_SPECS` catalog covers every known key with label, description,
+category, extension, feature, tags, and language-overridable metadata; the
+Settings editor renders labels/descriptions and applies search filters from
+that catalog. Search supports `@id:`, `@modified`, `@lang:<id>`, `@ext:`,
+`@tag:`, and `@feature:` filters; `@lang:` restricts rows to
+language-overridable settings and switches edits/resets to the selected
 scope's `"[lang]"` block (with a removable language chip).
 
 | Canonical key | Accepted aliases | Default | Scope | Status |
@@ -296,8 +300,8 @@ scope's `"[lang]"` block (with a removable language chip).
 | `bucode.debugAdapters` | `debugAdapters` | `{}` | user, workspace | implemented |
 
 Known settings gaps (Workstream 2.2): folder/remote scopes, schema
-metadata/validation, profile sync, `@ext:`/`@tag:`/`@feature:` search filters,
-and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
+validation/enums and extension-contributed setting metadata, profile sync, and
+`onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 
 ## Keybindings, context keys, and menus
 

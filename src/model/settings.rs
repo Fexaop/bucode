@@ -872,6 +872,378 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// Section/category metadata for the Settings editor and metadata-backed
+/// search filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingCategory {
+    Appearance,
+    Editor,
+    Files,
+    Explorer,
+    Terminal,
+    Language,
+    Debug,
+    Workspace,
+}
+
+impl SettingCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingCategory::Appearance => "Appearance",
+            SettingCategory::Editor => "Editor",
+            SettingCategory::Files => "Files",
+            SettingCategory::Explorer => "Explorer",
+            SettingCategory::Terminal => "Terminal",
+            SettingCategory::Language => "Language",
+            SettingCategory::Debug => "Debug",
+            SettingCategory::Workspace => "Workspace",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            SettingCategory::Appearance => "appearance",
+            SettingCategory::Editor => "editor",
+            SettingCategory::Files => "files",
+            SettingCategory::Explorer => "explorer",
+            SettingCategory::Terminal => "terminal",
+            SettingCategory::Language => "language",
+            SettingCategory::Debug => "debug",
+            SettingCategory::Workspace => "workspace",
+        }
+    }
+}
+
+/// UI-free schema metadata for a known core setting. The Settings editor
+/// renders labels/descriptions and applies `@ext:`, `@tag:`, `@feature:` and
+/// `@lang:` filters from this catalog so search and UI metadata cannot drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub category: SettingCategory,
+    /// Extension that owns the setting (`vscode` for built-ins, `bucode` for
+    /// bucode-specific keys).
+    pub extension: &'static str,
+    /// Feature area matched by `@feature:` and free-text search.
+    pub feature: &'static str,
+    /// Search tags matched by `@tag:` (case-insensitive substring).
+    pub tags: &'static [&'static str],
+    /// Whether the setting accepts `"[lang]"` override blocks.
+    pub language_overridable: bool,
+}
+
+/// Static settings metadata catalog. Must cover every key in [`SETTING_KEYS`];
+/// enforced by a unit test.
+pub const SETTING_SPECS: &[SettingSpec] = &[
+    SettingSpec {
+        key: "workbench.colorTheme",
+        label: "Color Theme",
+        description: "Specifies the color theme used in the workbench.",
+        category: SettingCategory::Appearance,
+        extension: "vscode",
+        feature: "themes",
+        tags: &["theme", "color", "appearance"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "workbench.iconTheme",
+        label: "File Icon Theme",
+        description: "Specifies the file icon theme used in the workbench.",
+        category: SettingCategory::Appearance,
+        extension: "vscode",
+        feature: "themes",
+        tags: &["theme", "icon", "appearance"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "editor.wordWrap",
+        label: "Word Wrap",
+        description: "Controls how the editor wraps long lines.",
+        category: SettingCategory::Editor,
+        extension: "vscode",
+        feature: "editor",
+        tags: &["wrap", "editor", "lines"],
+        language_overridable: true,
+    },
+    SettingSpec {
+        key: "editor.minimap.enabled",
+        label: "Minimap",
+        description: "Controls whether the minimap is shown.",
+        category: SettingCategory::Editor,
+        extension: "vscode",
+        feature: "editor",
+        tags: &["minimap", "editor"],
+        language_overridable: true,
+    },
+    SettingSpec {
+        key: "editor.lineNumbers",
+        label: "Line Numbers",
+        description: "Controls whether line numbers are shown in the editor.",
+        category: SettingCategory::Editor,
+        extension: "vscode",
+        feature: "editor",
+        tags: &["line numbers", "editor"],
+        language_overridable: true,
+    },
+    SettingSpec {
+        key: "breadcrumbs.enabled",
+        label: "Breadcrumbs",
+        description: "Controls whether breadcrumbs are shown above the editor.",
+        category: SettingCategory::Editor,
+        extension: "vscode",
+        feature: "editor",
+        tags: &["breadcrumbs", "navigation"],
+        language_overridable: true,
+    },
+    SettingSpec {
+        key: "workbench.statusBar.visible",
+        label: "Status Bar Visibility",
+        description: "Controls whether the status bar is visible.",
+        category: SettingCategory::Appearance,
+        extension: "vscode",
+        feature: "workbench",
+        tags: &["status bar", "layout"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "workbench.activityBar.visible",
+        label: "Activity Bar Visibility",
+        description: "Controls whether the activity bar is visible.",
+        category: SettingCategory::Appearance,
+        extension: "vscode",
+        feature: "workbench",
+        tags: &["activity bar", "layout"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "workbench.activityBar.location",
+        label: "Activity Bar Location",
+        description: "Controls the location of the activity bar.",
+        category: SettingCategory::Appearance,
+        extension: "vscode",
+        feature: "workbench",
+        tags: &["activity bar", "layout"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "window.menuBarVisibility",
+        label: "Menu Bar Visibility",
+        description: "Controls the visibility of the menu bar.",
+        category: SettingCategory::Appearance,
+        extension: "vscode",
+        feature: "workbench",
+        tags: &["menu bar", "layout"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "files.autoSave",
+        label: "Auto Save",
+        description: "Controls auto save of editors that have unsaved changes.",
+        category: SettingCategory::Files,
+        extension: "vscode",
+        feature: "files",
+        tags: &["files", "autosave"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "files.autoSaveDelay",
+        label: "Auto Save Delay",
+        description: "Controls the delay in milliseconds after which an editor with unsaved changes is saved.",
+        category: SettingCategory::Files,
+        extension: "vscode",
+        feature: "files",
+        tags: &["files", "autosave"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "editor.formatOnSave",
+        label: "Format On Save",
+        description: "Formats a file on save using the active language server.",
+        category: SettingCategory::Files,
+        extension: "vscode",
+        feature: "formatting",
+        tags: &["format", "files", "editor"],
+        language_overridable: true,
+    },
+    SettingSpec {
+        key: "files.trimTrailingWhitespace",
+        label: "Trim Trailing Whitespace",
+        description: "Trims trailing whitespace when saving a file.",
+        category: SettingCategory::Files,
+        extension: "vscode",
+        feature: "files",
+        tags: &["whitespace", "save"],
+        language_overridable: true,
+    },
+    SettingSpec {
+        key: "files.trimTrailingWhitespaceInRegexAndStrings",
+        label: "Trim Trailing Whitespace In Regex And Strings",
+        description: "Removes trailing whitespace from multiline strings and regexes on save or when running Trim Trailing Whitespace.",
+        category: SettingCategory::Files,
+        extension: "vscode",
+        feature: "files",
+        tags: &["whitespace", "save"],
+        language_overridable: true,
+    },
+    SettingSpec {
+        key: "files.trimFinalNewlines",
+        label: "Trim Final Newlines",
+        description: "Trims all new lines after the final content in a file when saving.",
+        category: SettingCategory::Files,
+        extension: "vscode",
+        feature: "files",
+        tags: &["newline", "save"],
+        language_overridable: true,
+    },
+    SettingSpec {
+        key: "files.insertFinalNewline",
+        label: "Insert Final Newline",
+        description: "Ensures a file ends in a newline when saving.",
+        category: SettingCategory::Files,
+        extension: "vscode",
+        feature: "files",
+        tags: &["newline", "save"],
+        language_overridable: true,
+    },
+    SettingSpec {
+        key: "bucode.filesExclude",
+        label: "Files: Exclude",
+        description: "Configure glob patterns for excluding files and folders.",
+        category: SettingCategory::Files,
+        extension: "bucode",
+        feature: "search",
+        tags: &["files", "exclude", "explorer", "search"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "bucode.searchExclude",
+        label: "Search: Exclude",
+        description: "Configure glob patterns for excluding files and folders in search.",
+        category: SettingCategory::Files,
+        extension: "bucode",
+        feature: "search",
+        tags: &["search", "exclude", "files"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "explorer.incrementalNaming",
+        label: "Explorer: Incremental Naming",
+        description: "Controls how incremental names are generated when copying or moving files in the Explorer.",
+        category: SettingCategory::Explorer,
+        extension: "vscode",
+        feature: "explorer",
+        tags: &["explorer", "files", "copy"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "bucode.terminalShell",
+        label: "Terminal Shell",
+        description: "The shell used by the integrated terminal.",
+        category: SettingCategory::Terminal,
+        extension: "bucode",
+        feature: "terminal",
+        tags: &["terminal", "shell"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "terminal.integrated.profiles.linux",
+        label: "Terminal Profiles (Linux)",
+        description: "Defines the terminal profiles for Linux.",
+        category: SettingCategory::Terminal,
+        extension: "vscode",
+        feature: "terminal",
+        tags: &["terminal", "profile", "shell"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "terminal.integrated.profiles.osx",
+        label: "Terminal Profiles (macOS)",
+        description: "Defines the terminal profiles for macOS.",
+        category: SettingCategory::Terminal,
+        extension: "vscode",
+        feature: "terminal",
+        tags: &["terminal", "profile", "shell"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "terminal.integrated.profiles.windows",
+        label: "Terminal Profiles (Windows)",
+        description: "Defines the terminal profiles for Windows.",
+        category: SettingCategory::Terminal,
+        extension: "vscode",
+        feature: "terminal",
+        tags: &["terminal", "profile", "shell"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "terminal.integrated.defaultProfile.linux",
+        label: "Default Terminal Profile (Linux)",
+        description: "The default terminal profile on Linux.",
+        category: SettingCategory::Terminal,
+        extension: "vscode",
+        feature: "terminal",
+        tags: &["terminal", "profile", "shell"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "terminal.integrated.defaultProfile.osx",
+        label: "Default Terminal Profile (macOS)",
+        description: "The default terminal profile on macOS.",
+        category: SettingCategory::Terminal,
+        extension: "vscode",
+        feature: "terminal",
+        tags: &["terminal", "profile", "shell"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "terminal.integrated.defaultProfile.windows",
+        label: "Default Terminal Profile (Windows)",
+        description: "The default terminal profile on Windows.",
+        category: SettingCategory::Terminal,
+        extension: "vscode",
+        feature: "terminal",
+        tags: &["terminal", "profile", "shell"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "bucode.lspServers",
+        label: "Language Servers",
+        description: "Configure the language servers started by bucode.",
+        category: SettingCategory::Language,
+        extension: "bucode",
+        feature: "lsp",
+        tags: &["language", "lsp", "servers"],
+        language_overridable: false,
+    },
+    SettingSpec {
+        key: "bucode.debugAdapters",
+        label: "Debug Adapters",
+        description: "Configure debug adapters started by bucode.",
+        category: SettingCategory::Debug,
+        extension: "bucode",
+        feature: "debug",
+        tags: &["debug", "debugger", "adapters"],
+        language_overridable: false,
+    },
+];
+
+/// Metadata for a known setting, accepting any alias spelling.
+pub fn setting_spec(key: &str) -> Option<&'static SettingSpec> {
+    let canonical = canonical_setting_key(key)?;
+    SETTING_SPECS.iter().find(|spec| spec.key == canonical)
+}
+
+/// All catalog specs in a section, in catalog order.
+pub fn setting_specs_in_category(
+    category: SettingCategory,
+) -> impl Iterator<Item = &'static SettingSpec> {
+    SETTING_SPECS
+        .iter()
+        .filter(move |spec| spec.category == category)
+}
+
 /// Canonicalize alias settings keys within a single settings layer. When a
 /// layer defines more than one spelling of the same setting, the first listed
 /// alias wins, matching [`Settings::lookup`].
@@ -1437,6 +1809,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn setting_catalog_matches_known_keys_and_aliases() {
+        assert_eq!(SETTING_SPECS.len(), SETTING_KEYS.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for spec in SETTING_SPECS {
+            assert!(seen.insert(spec.key), "duplicate setting spec {}", spec.key);
+            assert!(
+                SETTING_KEYS.iter().any(|(key, _)| *key == spec.key),
+                "catalog key {} missing from SETTING_KEYS",
+                spec.key
+            );
+            assert!(!spec.label.trim().is_empty(), "empty label for {}", spec.key);
+            assert!(
+                !spec.description.trim().is_empty(),
+                "empty description for {}",
+                spec.key
+            );
+            assert!(!spec.extension.trim().is_empty());
+            assert!(!spec.feature.trim().is_empty());
+            assert!(!spec.tags.is_empty());
+            assert_eq!(
+                setting_spec(spec.key).map(|found| found.key),
+                Some(spec.key)
+            );
+        }
+        for &(canonical, group) in SETTING_KEYS {
+            assert!(
+                SETTING_SPECS.iter().any(|spec| spec.key == canonical),
+                "SETTING_KEYS entry {canonical} missing from catalog"
+            );
+            for alias in group {
+                assert_eq!(
+                    setting_spec(alias).map(|spec| spec.key),
+                    Some(canonical),
+                    "alias {alias} should resolve to {canonical}"
+                );
+            }
+        }
+        assert_eq!(setting_spec("unknown.setting"), None);
+        assert_eq!(
+            setting_specs_in_category(SettingCategory::Terminal).count(),
+            7
+        );
     }
 
     #[test]
