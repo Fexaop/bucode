@@ -824,6 +824,141 @@ impl Workbench {
             content = content.child(cat);
         }
 
+        // ---- Explorer -----------------------------------------------------
+        let mut rows: Vec<Div> = Vec::new();
+        if row_matches(
+            "Explorer: Sort Order",
+            "Controls the property-based sorting of files and folders in the Explorer.",
+            "explorer.sortOrder",
+        ) {
+            let modified = modified_for("explorer.sortOrder");
+            let label = s.explorer_sort_order.as_str().to_string();
+            let row = div()
+                .id("settings-row-explorer-sort-order")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = this.settings.explorer_sort_order.next();
+                    this.write_setting_target(
+                        scope,
+                        None,
+                        "explorer.sortOrder",
+                        json!(next.as_str()),
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Explorer: Sort Order", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls the property-based sorting of files and folders in the Explorer."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                None,
+                "explorer.sortOrder",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(label))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
+        }
+        if row_matches(
+            "Explorer: Sort Order Lexicographic Options",
+            "Controls the lexicographic sorting of file and folder names in the Explorer.",
+            "explorer.sortOrderLexicographicOptions",
+        ) {
+            let modified = modified_for("explorer.sortOrderLexicographicOptions");
+            let label = s.explorer_sort_order_lexicographic.as_str().to_string();
+            let row = div()
+                .id("settings-row-explorer-lexicographic")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = this.settings.explorer_sort_order_lexicographic.next();
+                    this.write_setting_target(
+                        scope,
+                        None,
+                        "explorer.sortOrderLexicographicOptions",
+                        json!(next.as_str()),
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title(
+                            "Explorer: Sort Order Lexicographic Options",
+                            modified,
+                        ))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls the lexicographic sorting of file and folder names in the Explorer."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                None,
+                "explorer.sortOrderLexicographicOptions",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(label))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
+        }
+        if row_matches(
+            "Explorer: Sort Order Reverse",
+            "Controls whether the file and folder sort order should be reversed.",
+            "explorer.sortOrderReverse",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                language.as_deref(),
+                "settings-row-explorer-sort-reverse",
+                "Explorer: Sort Order Reverse",
+                "Controls whether the file and folder sort order should be reversed.",
+                "explorer.sortOrderReverse",
+                modified_for("explorer.sortOrderReverse"),
+                s.explorer_sort_order_reverse,
+                false,
+                cx,
+            ));
+        }
+        if row_matches(
+            "Explorer: Compact Folders",
+            "Controls whether the Explorer should render folders in a compact form.",
+            "explorer.compactFolders",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                language.as_deref(),
+                "settings-row-explorer-compact-folders",
+                "Explorer: Compact Folders",
+                "Controls whether the Explorer should render folders in a compact form. In such a form, single child folders will be compressed in a combined tree element.",
+                "explorer.compactFolders",
+                modified_for("explorer.compactFolders"),
+                s.explorer_compact_folders,
+                false,
+                cx,
+            ));
+        }
+        if !rows.is_empty() {
+            let mut cat = div().class("settings-category").child(
+                div().class("settings-category-title").child("Explorer"),
+            );
+            for row in rows {
+                cat = cat.child(row);
+            }
+            content = content.child(cat);
+        }
+
         // ---- Terminal -----------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
         if row_matches("Terminal Shell", "The shell used by the integrated terminal.", "bucode.terminalShell") {
@@ -1010,6 +1145,8 @@ impl Workbench {
                     }
                     "files.trimFinalNewlines" => this.settings.trim_final_newlines,
                     "files.insertFinalNewline" => this.settings.insert_final_newline,
+                    "explorer.sortOrderReverse" => this.settings.explorer_sort_order_reverse,
+                    "explorer.compactFolders" => this.settings.explorer_compact_folders,
                     _ => value,
                 };
                 let current = click_language

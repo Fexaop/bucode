@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::model::workspace::IncrementalNaming;
+use crate::model::workspace::{
+    ExplorerLexicographicOrder, ExplorerSortOrder, IncrementalNaming,
+};
 
 const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_AUTO_SAVE_DELAY_MS: u64 = 3_600_000;
@@ -222,6 +224,14 @@ pub struct Settings {
     /// `explorer.incrementalNaming`: collision strategy for pasted Explorer
     /// entries (`simple`, `smart`, or `disabled`).
     pub explorer_incremental_naming: IncrementalNaming,
+    /// `explorer.sortOrder`: Explorer tree sibling ordering.
+    pub explorer_sort_order: ExplorerSortOrder,
+    /// `explorer.sortOrderLexicographicOptions`: name comparison.
+    pub explorer_sort_order_lexicographic: ExplorerLexicographicOrder,
+    /// `explorer.sortOrderReverse`: reverse the Explorer sort order.
+    pub explorer_sort_order_reverse: bool,
+    /// `explorer.compactFolders`: collapse single-child folder chains.
+    pub explorer_compact_folders: bool,
     /// Shell used by the integrated terminal (`bucode.terminalShell`).
     pub terminal_shell: Option<String>,
     /// Terminal profiles configured for the current platform
@@ -264,6 +274,10 @@ impl Default for Settings {
             files_exclude: Vec::new(),
             search_exclude: Vec::new(),
             explorer_incremental_naming: IncrementalNaming::Simple,
+            explorer_sort_order: ExplorerSortOrder::Default,
+            explorer_sort_order_lexicographic: ExplorerLexicographicOrder::Default,
+            explorer_sort_order_reverse: false,
+            explorer_compact_folders: true,
             terminal_shell: None,
             terminal_profiles: BTreeMap::new(),
             terminal_default_profile: None,
@@ -682,6 +696,34 @@ impl Settings {
                 ),
             }
         }
+        if let Some(val) = Self::lookup(v, &["explorer.sortOrder"]) {
+            match val.as_str().and_then(ExplorerSortOrder::parse) {
+                Some(order) => self.explorer_sort_order = order,
+                None => warnings.push(
+                    "explorer.sortOrder: expected \"default\", \"mixed\", \"filesFirst\", \"type\", \"modified\", or \"foldersNestsFiles\""
+                        .into(),
+                ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["explorer.sortOrderLexicographicOptions"]) {
+            match val.as_str().and_then(ExplorerLexicographicOrder::parse) {
+                Some(order) => self.explorer_sort_order_lexicographic = order,
+                None => warnings.push(
+                    "explorer.sortOrderLexicographicOptions: expected \"default\", \"upper\", \"lower\", or \"unicode\""
+                        .into(),
+                ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["explorer.sortOrderReverse"]) {
+            if let Some(b) = val.as_bool() {
+                self.explorer_sort_order_reverse = b;
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["explorer.compactFolders"]) {
+            if let Some(b) = val.as_bool() {
+                self.explorer_compact_folders = b;
+            }
+        }
         if let Some(val) = Self::lookup(v, &["bucode.terminalShell", "terminal.integrated.shell"]) {
             if let Some(t) = val.as_str() {
                 if !t.trim().is_empty() {
@@ -837,6 +879,13 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
         &["bucode.searchExclude", "search.exclude"],
     ),
     ("explorer.incrementalNaming", &["explorer.incrementalNaming"]),
+    ("explorer.sortOrder", &["explorer.sortOrder"]),
+    (
+        "explorer.sortOrderLexicographicOptions",
+        &["explorer.sortOrderLexicographicOptions"],
+    ),
+    ("explorer.sortOrderReverse", &["explorer.sortOrderReverse"]),
+    ("explorer.compactFolders", &["explorer.compactFolders"]),
     (
         "bucode.terminalShell",
         &["bucode.terminalShell", "terminal.integrated.shell"],
@@ -2033,6 +2082,50 @@ mod tests {
                 .any(|w| w.contains("explorer.incrementalNaming")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn explorer_tree_sort_and_compact_settings_parse_valid_and_warn_invalid() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "explorer.sortOrder": "type",
+                "explorer.sortOrderLexicographicOptions": "upper",
+                "explorer.sortOrderReverse": true,
+                "explorer.compactFolders": false,
+            }),
+            &mut warnings,
+        );
+        assert_eq!(s.explorer_sort_order, ExplorerSortOrder::Type);
+        assert_eq!(
+            s.explorer_sort_order_lexicographic,
+            ExplorerLexicographicOrder::Upper
+        );
+        assert!(s.explorer_sort_order_reverse);
+        assert!(!s.explorer_compact_folders);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let defaults = Settings::from_value(&serde_json::json!({}), &mut warnings);
+        assert_eq!(defaults.explorer_sort_order, ExplorerSortOrder::Default);
+        assert_eq!(
+            defaults.explorer_sort_order_lexicographic,
+            ExplorerLexicographicOrder::Default
+        );
+        assert!(!defaults.explorer_sort_order_reverse);
+        assert!(defaults.explorer_compact_folders);
+
+        let invalid = Settings::from_value(
+            &serde_json::json!({
+                "explorer.sortOrder": "bogus",
+                "explorer.sortOrderLexicographicOptions": "bogus",
+            }),
+            &mut warnings,
+        );
+        assert_eq!(invalid.explorer_sort_order, ExplorerSortOrder::Default);
+        assert!(warnings.iter().any(|w| w.contains("explorer.sortOrder")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("explorer.sortOrderLexicographicOptions")));
     }
 
     #[test]

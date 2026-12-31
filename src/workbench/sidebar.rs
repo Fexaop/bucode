@@ -444,6 +444,7 @@ impl Workbench {
             let ctx_path = path.clone();
             let drag_path = path.clone();
             let click_path = path.clone();
+            let toggle_path = row.toggle_path.clone();
 
             let mut row_el = div()
                 .id(id)
@@ -465,7 +466,11 @@ impl Workbench {
                     if e.down.modifiers.control || e.down.modifiers.shift {
                         return;
                     }
-                    this.activate_explorer_row(&click_path, is_dir);
+                    this.activate_explorer_row_with_toggle(
+                        &click_path,
+                        &toggle_path,
+                        is_dir,
+                    );
                     cx.notify();
                 }))
                 .on_context_menu(cx.listener(

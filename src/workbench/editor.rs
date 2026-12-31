@@ -1743,7 +1743,7 @@ impl Workbench {
             "Right" => {
                 if let Some(i) = cur {
                     if rows[i].is_dir && !rows[i].expanded {
-                        let p = rows[i].path.clone();
+                        let p = rows[i].toggle_path.clone();
                         self.workspace.toggle_dir(&p);
                     }
                 }
@@ -1751,7 +1751,7 @@ impl Workbench {
             "Left" => {
                 if let Some(i) = cur {
                     if rows[i].is_dir && rows[i].expanded {
-                        let p = rows[i].path.clone();
+                        let p = rows[i].toggle_path.clone();
                         self.workspace.toggle_dir(&p);
                         self.prune_explorer_selection_to_visible();
                     } else if let Some(parent) = rows[i].path.parent() {
@@ -1763,7 +1763,7 @@ impl Workbench {
                 if let Some(i) = cur {
                     let row = rows[i].clone();
                     if row.is_dir {
-                        self.workspace.toggle_dir(&row.path);
+                        self.workspace.toggle_dir(&row.toggle_path);
                     } else {
                         self.load_file(&row.path);
                         let _ = window;
