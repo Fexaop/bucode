@@ -52,6 +52,8 @@ const LANGUAGE_OVERRIDABLE_KEYS: &[&str] = &[
     "editor.minimap.enabled",
     "editor.lineNumbers",
     "breadcrumbs.enabled",
+    "editor.stickyScroll.enabled",
+    "editor.stickyScroll.maxLineCount",
     "editor.formatOnSave",
     "files.trimTrailingWhitespace",
     "files.trimTrailingWhitespaceInRegexAndStrings",
@@ -646,6 +648,14 @@ impl Workbench {
                 s.breadcrumbs,
                 false,
             ),
+            (
+                "settings-row-sticky-scroll",
+                "Sticky Scroll",
+                "Controls whether sticky scroll is shown at the top of the editor.",
+                "editor.stickyScroll.enabled",
+                s.sticky_scroll_enabled,
+                false,
+            ),
         ] {
             if row_matches(label, desc, key) {
                 rows.push(self.bool_setting_row(
@@ -661,6 +671,61 @@ impl Workbench {
                     cx,
                 ));
             }
+        }
+        if row_matches(
+            "Sticky Scroll Max Line Count",
+            "Controls the maximum number of sticky lines shown at the top of the editor.",
+            "editor.stickyScroll.maxLineCount",
+        ) {
+            let value = s.sticky_scroll_max_line_count;
+            let modified = modified_for("editor.stickyScroll.maxLineCount");
+            let click_language = language.clone();
+            let row = div()
+                .id("settings-row-sticky-scroll-max-lines")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    const STEPS: [u64; 8] = [1, 2, 3, 4, 5, 10, 20, 50];
+                    let current = click_language
+                        .as_deref()
+                        .and_then(|lang| {
+                            this.settings
+                                .language_usize(lang, "editor.stickyScroll.maxLineCount")
+                        })
+                        .unwrap_or(this.settings.sticky_scroll_max_line_count);
+                    let idx = STEPS
+                        .iter()
+                        .position(|v| *v as usize == current)
+                        .unwrap_or(4);
+                    let next = STEPS[(idx + 1) % STEPS.len()];
+                    this.write_setting_target(
+                        scope,
+                        click_language.as_deref(),
+                        "editor.stickyScroll.maxLineCount",
+                        json!(next),
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Sticky Scroll Max Line Count", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls the maximum number of sticky lines shown at the top of the editor."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "editor.stickyScroll.maxLineCount",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(format!("{value}")))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
         }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(
@@ -1000,6 +1065,7 @@ impl Workbench {
                     "editor.minimap.enabled" => this.settings.minimap,
                     "editor.lineNumbers" => this.settings.line_numbers,
                     "breadcrumbs.enabled" => this.settings.breadcrumbs,
+                    "editor.stickyScroll.enabled" => this.settings.sticky_scroll_enabled,
                     "window.menuBarVisibility" => this.settings.menu_bar_visible(),
                     "workbench.activityBar.visible" => this.settings.activity_bar_visible,
                     "workbench.statusBar.visible" => this.settings.status_bar_visible,

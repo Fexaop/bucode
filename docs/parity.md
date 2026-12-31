@@ -255,8 +255,8 @@ Settings are parsed from JSONC layers (user, `.vscode/settings.json`,
 `.bucode/settings.json`) with alias normalization before merging. Language
 override blocks (`"[rust]": { ... }` and combined selectors such as
 `"[javascript][typescript]"`) merge across layers and apply to matching
-editors for wrap, line numbers, minimap, breadcrumbs, formatting on save, and
-save-participant settings. The settings UI currently edits a subset (`partial`);
+editors for wrap, line numbers, minimap, breadcrumbs, sticky scroll, formatting
+on save, and save-participant settings. The settings UI currently edits a subset (`partial`);
 aliases are accepted on every layer, modified rows are marked per selected
 scope, and resetting a row removes all alias spellings from that scope. Search
 supports `@id:`, `@modified`, and `@lang:<id>` filters; `@lang:` restricts rows
@@ -271,6 +271,8 @@ scope's `"[lang]"` block (with a removable language chip).
 | `editor.minimap.enabled` | `minimap` | `true` | user, workspace | implemented |
 | `editor.lineNumbers` | `lineNumbers`, `line_numbers` | `true` | user, workspace | implemented |
 | `breadcrumbs.enabled` | `breadcrumbs` | `true` | user, workspace | implemented |
+| `editor.stickyScroll.enabled` | — | `true` | user, workspace | implemented |
+| `editor.stickyScroll.maxLineCount` | — | `5` | user, workspace | implemented |
 | `workbench.statusBar.visible` | — | `true` | user, workspace | implemented |
 | `workbench.activityBar.visible` | `activityBar.visible` | `true` | user, workspace | implemented |
 | `workbench.activityBar.location` | — | visible (unset) | user, workspace | implemented |
@@ -321,6 +323,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Rename/references/definition/symbols | implemented | Workspace edits and symbol palettes wired. |
 | Formatting (document/selection/on save) | implemented | Runs through active language server. |
 | Folding | partial | Heuristic brace/indent plus comment `#region`/`// region`/`#pragma region` markers, LSP/extension ranges and server refresh requests; gutter chevrons, fold/unfold at cursor, recursive fold/unfold/toggle, fold all/unfold all, fold/unfold all except selected, fold levels 1–7, create/remove user-defined folding ranges, fold/unfold marker regions and block comments, toggle import folding, and fold persistence in session restore/reopen; folding strategy settings and comment/import kinds from providers remain partial. |
+| Sticky scroll | implemented | Pins enclosing fold/scope headers at the top of the viewport with line numbers and syntax highlighting, preserves horizontal scroll, jumps to the header on click, and honors `editor.stickyScroll.enabled` / `maxLineCount` (language-overridable, capped at 50). |
 | Semantic tokens | partial | Direct LSP full-document and `full/delta` (with `resultId`, bounded delta application, full-response fallback), standard token modifier flags and CSS classes, server refresh requests, and extension-provider tokens styled with shared overlays; range requests and theme-specific modifier tuning remain partial. |
 | Inlay hints / code lenses | implemented | Direct LSP and extension providers render, refresh (including server refresh requests), participate in word-wrap width, execute commands, apply clickable inlay hint edits/commands or inlayHint/resolve, and resolve deferred code lenses via codeLens/resolve. |
 | Selection ranges / document links / document highlights | implemented | Direct LSP and extension providers cover smart-select chains, clickable file links with underlines, and cursor highlights. |

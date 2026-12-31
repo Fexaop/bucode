@@ -3449,6 +3449,11 @@ impl Workbench {
         if idx >= self.docs.len() {
             return div().class("editor-viewport");
         }
+        // Fold ranges feed both the gutter chevrons and sticky-scroll scopes;
+        // keep the active document's layout current before snapshotting it.
+        if self.active == Some(idx) {
+            self.refresh_active_wrap();
+        }
         let char_w = self.char_w;
         let gutter_w = self.gutter_w;
         let vp_w = self.geom.vp_w;
@@ -3557,6 +3562,32 @@ impl Workbench {
         }
         let first_line = rows.first().map(|r| r.line).unwrap_or(0);
         let last_line = rows.last().map(|r| r.line).unwrap_or(0);
+        let sticky_enabled = self.doc_bool_setting(
+            idx,
+            "editor.stickyScroll.enabled",
+            self.settings.sticky_scroll_enabled,
+        );
+        let sticky_max = self
+            .doc_usize_setting(
+                idx,
+                "editor.stickyScroll.maxLineCount",
+                self.settings.sticky_scroll_max_line_count,
+            )
+            .min(crate::model::sticky_scroll::MAX_LINE_COUNT);
+        let sticky_lines: Vec<usize> = if sticky_enabled && sticky_max > 0 && first_line > 0 {
+            let open = &mut self.docs[idx];
+            if open.sticky_scopes.is_none() {
+                open.sticky_scopes = Some(crate::model::sticky_scroll::StickyScopeIndex::build(
+                    &open.fold_ranges,
+                ));
+            }
+            open.sticky_scopes
+                .as_ref()
+                .map(|index| index.sticky_lines(first_line, sticky_max))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // Find matches first: `find_matches_for` mutably borrows the open
         // document cache. Then borrow the per-line provider overlays (built
         // once when LSP responses arrive) for the rest of the frame.
@@ -4443,6 +4474,96 @@ impl Workbench {
         layers.extend(line_els);
         layers.extend(lens_els);
 
+        // Sticky-scroll rows: pinned enclosing scopes rendered above the text
+        // and gutter. Only the visible portion of each header line is built so
+        // very long lines stay cheap per frame.
+        let mut sticky_rows: Vec<Div> = Vec::with_capacity(sticky_lines.len());
+        if !sticky_lines.is_empty() {
+            let max_visible_cols =
+                ((vp_w - gutter_w).max(1.0) / char_w.max(1.0)).ceil() as usize + 16;
+            let first_col_base = if scroll_x > 0.0 {
+                (scroll_x / char_w.max(1.0)).floor().max(0.0) as usize
+            } else {
+                0
+            };
+            for line in &sticky_lines {
+                let line = *line;
+                let text = self.docs[idx].doc.line(line).into_owned();
+                let line_len = text.chars().count();
+                let first_col = first_col_base.min(line_len);
+                let last_col = (first_col + max_visible_cols).min(line_len);
+                let start_byte = byte_of_col(&text, first_col);
+                let end_byte = byte_of_col(&text, last_col);
+                let disp_start = display_col(&text, first_col);
+                let tokens = self.docs[idx].doc.highlight_line_ref(line);
+                let semantic = semantic_by_line
+                    .get(&line)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let runs = build_line_runs(tokens, semantic, start_byte, end_byte, line);
+                let mut spans: Vec<AnyElement> = Vec::new();
+                let mut disp = disp_start;
+                for run in runs {
+                    if run.end <= run.start {
+                        continue;
+                    }
+                    let (expanded, next) =
+                        expand_tabs_with_width(&text[run.start..run.end], disp);
+                    disp = next;
+                    spans.push(styled_span(run.style, expanded, None));
+                }
+                let x = gutter_w + TEXT_PAD + disp_start as f32 * char_w - scroll_x;
+                let row_id = if group == 0 {
+                    format!("sticky-row-{line}")
+                } else {
+                    format!("sticky-row-{line}-g{group}")
+                };
+                let mut row = div()
+                    .id(row_id)
+                    .class("sticky-row")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.with_cursor_history(|this| {
+                                if this.split.is_some() {
+                                    this.focus_editor_group(group);
+                                }
+                                this.focus = FocusArea::Editor;
+                                this.refresh_active_wrap();
+                                if let Some(open) = this.docs.get_mut(idx) {
+                                    open.clear_multi_cursors();
+                                    open.doc.set_cursor(Position::new(line, 0), false);
+                                    let row = open
+                                        .wrap
+                                        .as_ref()
+                                        .map(|w| w.row_for_line_start(line))
+                                        .unwrap_or(line);
+                                    open.scroll_y = row as f32 * LINE_H;
+                                }
+                                this.clamp_scroll();
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    );
+                if line_numbers {
+                    row = row.child(
+                        div()
+                            .class("line-number sticky-line-number")
+                            .w(px(gutter_w))
+                            .child(format!("{}", line + 1)),
+                    );
+                }
+                row = row.child(
+                    div()
+                        .class("code-line sticky-code-line")
+                        .left(px(x))
+                        .children(spans),
+                );
+                sticky_rows.push(row);
+            }
+        }
+
         // Provider-reported color decorators: clickable swatches at the start
         // of each color range on visible rows.
         let swatch_size = (LINE_H - 5.0).min(12.0);
@@ -4850,6 +4971,13 @@ impl Workbench {
             .child(scrollbar);
         for layer in layers {
             viewport = viewport.child(layer);
+        }
+        if !sticky_rows.is_empty() {
+            let mut overlay = div().class("sticky-scroll");
+            for row in sticky_rows {
+                overlay = overlay.child(row);
+            }
+            viewport = viewport.child(overlay);
         }
         // Put the wrap layout and provider indexes back after the frame's
         // layer building.

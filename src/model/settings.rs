@@ -189,6 +189,11 @@ pub struct Settings {
     pub line_numbers: bool,
     /// `breadcrumbs.enabled`: show the breadcrumb row.
     pub breadcrumbs: bool,
+    /// `editor.stickyScroll.enabled`: pin enclosing scopes at the top of the
+    /// editor while scrolling.
+    pub sticky_scroll_enabled: bool,
+    /// `editor.stickyScroll.maxLineCount`: maximum pinned scope rows.
+    pub sticky_scroll_max_line_count: usize,
     /// `workbench.statusBar.visible`: show the bottom status bar.
     pub status_bar_visible: bool,
     /// `workbench.activityBar.visible` (or `workbench.activityBar.location`
@@ -251,6 +256,8 @@ impl Default for Settings {
             minimap: true,
             line_numbers: true,
             breadcrumbs: true,
+            sticky_scroll_enabled: true,
+            sticky_scroll_max_line_count: crate::model::sticky_scroll::DEFAULT_MAX_LINE_COUNT,
             status_bar_visible: true,
             activity_bar_visible: true,
             menu_bar_visibility: "classic".to_string(),
@@ -512,6 +519,16 @@ impl Settings {
         bucket.get(canonical_setting_key(key)?)
     }
 
+    /// Resolve a non-negative integer setting override for a language,
+    /// accepting numbers and numeric strings.
+    pub fn language_usize(&self, language_id: &str, key: &str) -> Option<usize> {
+        let value = self.language_value(language_id, key)?;
+        let parsed = value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+        Some(parsed as usize)
+    }
+
     /// Resolve a boolean-like setting override for a language, returning
     /// `None` when the language does not override it. Accepts booleans and
     /// `on`/`off`-style strings (used by `editor.wordWrap`, line numbers).
@@ -586,6 +603,34 @@ impl Settings {
         if let Some(val) = Self::lookup(v, &["breadcrumbs.enabled", "breadcrumbs"]) {
             if let Some(b) = val.as_bool() {
                 self.breadcrumbs = b;
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.stickyScroll.enabled"]) {
+            if let Some(b) = val.as_bool() {
+                self.sticky_scroll_enabled = b;
+            } else if let Some(text) = val.as_str() {
+                match text.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "yes" => self.sticky_scroll_enabled = true,
+                    "off" | "false" | "no" => self.sticky_scroll_enabled = false,
+                    _ => warnings
+                        .push("editor.stickyScroll.enabled: expected bool".into()),
+                }
+            } else {
+                warnings.push("editor.stickyScroll.enabled: expected bool".into());
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.stickyScroll.maxLineCount"]) {
+            let parsed = val.as_u64().or_else(|| {
+                val.as_str().and_then(|s| s.trim().parse::<u64>().ok())
+            });
+            match parsed {
+                Some(n) => {
+                    self.sticky_scroll_max_line_count =
+                        (n as usize).min(crate::model::sticky_scroll::MAX_LINE_COUNT);
+                }
+                None => warnings.push(
+                    "editor.stickyScroll.maxLineCount: expected a non-negative integer".into(),
+                ),
             }
         }
         if let Some(val) = Self::lookup(v, &["workbench.statusBar.visible"]) {
@@ -790,6 +835,14 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
         &["editor.lineNumbers", "lineNumbers", "line_numbers"],
     ),
     ("breadcrumbs.enabled", &["breadcrumbs.enabled", "breadcrumbs"]),
+    (
+        "editor.stickyScroll.enabled",
+        &["editor.stickyScroll.enabled"],
+    ),
+    (
+        "editor.stickyScroll.maxLineCount",
+        &["editor.stickyScroll.maxLineCount"],
+    ),
     ("workbench.statusBar.visible", &["workbench.statusBar.visible"]),
     (
         "workbench.activityBar.visible",

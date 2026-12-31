@@ -1287,6 +1287,43 @@ html, body {
   color: var(--tk-punctuation);
 }
 
+.sticky-scroll {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 14px;
+  display: flex;
+  flex-direction: column;
+  z-index: 7;
+  background: var(--bg);
+  box-shadow: 0 1px 0 var(--border);
+  overflow: hidden;
+}
+
+.sticky-row {
+  position: relative;
+  height: 19px;
+  flex: none;
+  background: var(--bg);
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.sticky-row:hover {
+  background: var(--active-bg);
+}
+
+.sticky-line-number {
+  top: 0;
+  background: transparent;
+  pointer-events: none;
+}
+
+.sticky-code-line {
+  top: 0;
+  pointer-events: none;
+}
+
 .cursor {
   position: absolute;
   width: 2px;
