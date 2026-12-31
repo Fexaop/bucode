@@ -437,6 +437,63 @@ fn repo_top_level(root: &Path) -> Result<PathBuf, String> {
     Ok(git_path_from_bytes(bytes))
 }
 
+/// Walk up from `path` to the nearest directory containing a `.git` marker
+/// (directory or worktree file). Cheap enough for render-time gating because
+/// it never spawns git.
+pub fn find_repo_root(path: &Path) -> Option<PathBuf> {
+    let start = if path.is_dir() {
+        path
+    } else {
+        path.parent()?
+    };
+    start
+        .ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// Read the committed (`HEAD`) contents of `file` for quick-diff gutter
+/// markers. Returns `Ok(None)` for untracked files, repositories without a
+/// `HEAD` commit, or files outside the repository.
+pub fn head_file_contents(repo_root: &Path, file: &Path) -> Result<Option<String>, String> {
+    let top = find_repo_root(file).unwrap_or_else(|| repo_root.to_path_buf());
+    let rel = file
+        .strip_prefix(&top)
+        .map_err(|_| format!("{} is outside the repository", file.display()))?;
+    let mut spec = OsString::from("HEAD:./");
+    spec.push(rel.as_os_str());
+    match run_git_raw(&top, [OsStr::new("show"), spec.as_os_str()], false) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Query `git blame --porcelain` for `file`, plus the current user name used
+/// to render "You" inline blame labels.
+pub fn query_blame(repo_root: &Path, file: &Path) -> Result<crate::model::blame::BlameFile, String> {
+    let top = find_repo_root(file).unwrap_or_else(|| repo_root.to_path_buf());
+    let rel = file
+        .strip_prefix(&top)
+        .map_err(|_| format!("{} is outside the repository", file.display()))?;
+    let out = run_git_raw(
+        &top,
+        [
+            OsStr::new("blame"),
+            OsStr::new("--porcelain"),
+            OsStr::new("--"),
+            rel.as_os_str(),
+        ],
+        false,
+    )?;
+    let text = String::from_utf8_lossy(&out);
+    let mut parsed = crate::model::blame::parse_porcelain(&text);
+    parsed.user_name = run_git_query(&top, &["config", "user.name"])
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    Ok(parsed)
+}
+
 /// Resolve a repository-root-relative status path against the folder the
 /// workspace was opened at. Walks up to the nearest `.git` marker (directory
 /// or worktree file) without spawning git, so click handling stays cheap even
@@ -1339,6 +1396,44 @@ mod tests {
 
         discard(&root, &raw_path, true).unwrap();
         assert!(!root.join(&raw_path).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reads_head_baseline_and_blame_for_tracked_files() {
+        if !git_available() {
+            return;
+        }
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "bucode-git-blame-{}-{}",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        init_test_repo(&root);
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        stage(&root, "a.txt").unwrap();
+        commit(&root, "initial").unwrap();
+        std::fs::write(root.join("a.txt"), "one\nTWO\n").unwrap();
+
+        assert_eq!(find_repo_root(&root.join("a.txt")), Some(root.clone()));
+        assert_eq!(
+            head_file_contents(&root, &root.join("a.txt"))
+                .unwrap()
+                .as_deref(),
+            Some("one\ntwo\n")
+        );
+        assert_eq!(
+            head_file_contents(&root, &root.join("untracked.txt")).unwrap(),
+            None
+        );
+
+        let blamed = query_blame(&root, &root.join("a.txt")).unwrap();
+        assert_eq!(blamed.user_name.as_deref(), Some("Test"));
+        assert_eq!(blamed.line(0).unwrap().summary, "initial");
+        // Uncommitted working-tree lines are reported as uncommitted.
+        assert!(blamed.line(1).unwrap().uncommitted);
         let _ = std::fs::remove_dir_all(&root);
     }
 

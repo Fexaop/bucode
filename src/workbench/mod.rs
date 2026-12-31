@@ -222,6 +222,11 @@ impl OpenDoc {
             find_cache: None,
             scope_cache: None,
             bracket_cache: None,
+            quick_diff: None,
+            git_quick_diff_requested: None,
+            blame: None,
+            git_blame_requested: None,
+            blame_label: None,
             word_wrap_override: None,
             wrap: None,
             wrap_key: None,
@@ -295,6 +300,11 @@ impl OpenDoc {
         self.find_cache = None;
         self.scope_cache = None;
         self.bracket_cache = None;
+        self.quick_diff = None;
+        self.git_quick_diff_requested = None;
+        self.blame = None;
+        self.git_blame_requested = None;
+        self.blame_label = None;
         self.wrap = None;
         self.wrap_key = None;
         self.fold_ranges.clear();
@@ -933,6 +943,14 @@ pub struct OpenDoc {
     pub scope_cache: Option<ScopeSymbolCache>,
     /// Cached bracket-pair lookup keyed by document version and cursor.
     pub bracket_cache: Option<(u64, Position, Option<(Position, Position)>)>,
+    /// Git quick-diff gutter markers keyed by `(document version, git generation)`.
+    pub quick_diff: Option<(u64, u64, Rc<crate::model::quick_diff::QuickDiff>)>,
+    git_quick_diff_requested: Option<(u64, u64)>,
+    /// Git blame table keyed by `(document version, git generation)`.
+    pub blame: Option<(u64, u64, Rc<crate::model::blame::BlameFile>)>,
+    git_blame_requested: Option<(u64, u64)>,
+    /// Last formatted inline-blame label for the cursor line.
+    pub blame_label: Option<(u64, usize, Rc<str>)>,
     /// Per-model transient word wrap override (`editor.action.toggleWordWrap`).
     /// `None` inherits `editor.wordWrap`; `Some(!setting)` temporarily inverts it.
     pub word_wrap_override: Option<bool>,

@@ -60,6 +60,9 @@ html, body {
   --debug-accent: #ffcc66;
   --debug-breakpoint: #e51400;
   --debug-status-bg: #007acc;
+  --git-added: #2ea043;
+  --git-modified: #0078d4;
+  --git-deleted: #f85149;
   --badge-fg: #1f1f1f;
   --tk-comment: #6a9955;
   --tk-keyword: #569cd6;
@@ -1362,6 +1365,39 @@ html, body {
   padding-left: 4px;
 }
 
+.gutter-diff {
+  position: absolute;
+  left: 0;
+  width: 3px;
+  height: 19px;
+  z-index: 4;
+}
+
+.gutter-diff.added {
+  background: var(--git-added);
+}
+
+.gutter-diff.modified {
+  background: var(--git-modified);
+}
+
+.gutter-diff.deleted {
+  background: var(--git-deleted);
+}
+
+.inline-blame {
+  position: absolute;
+  white-space: pre;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  line-height: 19px;
+  height: 19px;
+  color: var(--fg-dim);
+  opacity: 0.8;
+  pointer-events: none;
+  z-index: 2;
+}
+
 .color-swatch {
   position: absolute;
   box-sizing: border-box;
@@ -2152,6 +2188,9 @@ html, body {
   --debug-accent: #b8860b;
   --debug-breakpoint: #e51400;
   --debug-status-bg: #007acc;
+  --git-added: #1a7f37;
+  --git-modified: #005fb8;
+  --git-deleted: #d1242f;
   --tk-comment: #008000;
   --tk-keyword: #0000ff;
   --tk-control: #af00db;
@@ -2209,6 +2248,9 @@ html, body {
   --debug-accent: #f38518;
   --debug-breakpoint: #f48771;
   --debug-status-bg: #000000;
+  --git-added: #00ff00;
+  --git-modified: #00b7ff;
+  --git-deleted: #ff0000;
   --tk-comment: #7ca668;
   --tk-keyword: #569cd6;
   --tk-control: #d670d6;

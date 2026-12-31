@@ -213,6 +213,11 @@ pub struct Settings {
     pub trim_final_newlines: bool,
     /// `files.insertFinalNewline`: ensure saved files end with a newline.
     pub insert_final_newline: bool,
+    /// `git.decorations.enabled`: show quick-diff gutter markers in editors.
+    pub git_decorations_enabled: bool,
+    /// `git.blame.editorDecoration.enabled`: show inline git blame on the
+    /// current line.
+    pub git_blame_enabled: bool,
     /// Extra names ignored by the file tree and search (`bucode.filesExclude`,
     /// or string keys of VS Code's `files.exclude` map).
     pub files_exclude: Vec<String>,
@@ -261,6 +266,8 @@ impl Default for Settings {
             trim_trailing_whitespace_in_regex_and_strings: true,
             trim_final_newlines: false,
             insert_final_newline: false,
+            git_decorations_enabled: true,
+            git_blame_enabled: true,
             files_exclude: Vec::new(),
             search_exclude: Vec::new(),
             explorer_incremental_naming: IncrementalNaming::Simple,
@@ -667,6 +674,16 @@ impl Settings {
                 self.insert_final_newline = b;
             }
         }
+        if let Some(val) = Self::lookup(v, &["git.decorations.enabled"]) {
+            if let Some(b) = val.as_bool() {
+                self.git_decorations_enabled = b;
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["git.blame.editorDecoration.enabled"]) {
+            if let Some(b) = val.as_bool() {
+                self.git_blame_enabled = b;
+            }
+        }
         if let Some(val) = Self::lookup(v, &["bucode.filesExclude", "files.exclude"]) {
             self.files_exclude = string_list(val);
         }
@@ -827,6 +844,11 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
     (
         "files.insertFinalNewline",
         &["files.insertFinalNewline", "insertFinalNewline"],
+    ),
+    ("git.decorations.enabled", &["git.decorations.enabled"]),
+    (
+        "git.blame.editorDecoration.enabled",
+        &["git.blame.editorDecoration.enabled"],
     ),
     (
         "bucode.filesExclude",

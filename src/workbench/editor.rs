@@ -3449,6 +3449,7 @@ impl Workbench {
         if idx >= self.docs.len() {
             return div().class("editor-viewport");
         }
+        self.ensure_git_editor_decorations(idx, cx);
         let char_w = self.char_w;
         let gutter_w = self.gutter_w;
         let vp_w = self.geom.vp_w;
@@ -3601,6 +3602,36 @@ impl Workbench {
         let empty_inlays: HashMap<usize, Vec<InlayHintSpan>> = HashMap::new();
         let empty_lenses: HashMap<usize, Vec<CodeLensSpan>> = HashMap::new();
         let doc_version = self.docs[idx].doc.version;
+        let git_generation = self.git_generation;
+        let git_decorations_enabled = self.doc_bool_setting(
+            idx,
+            "git.decorations.enabled",
+            self.settings.git_decorations_enabled,
+        );
+        let git_blame_enabled = self.doc_bool_setting(
+            idx,
+            "git.blame.editorDecoration.enabled",
+            self.settings.git_blame_enabled,
+        );
+        let quick_diff = if git_decorations_enabled {
+            self.docs[idx]
+                .quick_diff
+                .as_ref()
+                .filter(|(v, g, _)| *v == doc_version && *g == git_generation)
+                .map(|(_, _, diff)| diff.clone())
+        } else {
+            None
+        };
+        let doc_dirty = self.docs[idx].doc.dirty;
+        let blame = if doc_dirty || !git_blame_enabled {
+            None
+        } else {
+            self.docs[idx]
+                .blame
+                .as_ref()
+                .filter(|(v, g, _)| *v == doc_version && *g == git_generation)
+                .map(|(_, _, blame)| blame.clone())
+        };
         let semantic_valid = self.docs[idx]
             .semantic_tokens
             .as_ref()
@@ -4401,6 +4432,26 @@ impl Workbench {
                         .child(format!("{}", rv.line + 1)),
                 );
             }
+            if rv.first_seg {
+                if let Some(marker) = quick_diff.as_ref().and_then(|diff| diff.marker(rv.line)) {
+                    let kind = match marker {
+                        crate::model::quick_diff::DiffMarker::Added => "added",
+                        crate::model::quick_diff::DiffMarker::Modified => "modified",
+                        crate::model::quick_diff::DiffMarker::Deleted => "deleted",
+                    };
+                    let marker_id = if group == 0 {
+                        format!("quick-diff-{}", rv.line)
+                    } else {
+                        format!("quick-diff-{}-g{}", rv.line, group)
+                    };
+                    numbers.push(
+                        div()
+                            .id(marker_id)
+                            .class(format!("gutter-diff {kind}"))
+                            .top(px(y)),
+                    );
+                }
+            }
             if rv.first_seg && debug_exec_line == Some(rv.line) {
                 let mut arrow = div()
                     .id(format!("debug-arrow-{group}"))
@@ -4588,6 +4639,68 @@ impl Workbench {
                     .h(px(LINE_H - 2.0))
                     .w(px(2.0)),
             );
+        }
+
+        // inline git blame on the cursor line
+        if show_cursor && current_row >= first_row && current_row <= last_row {
+            if let Some(blame_file) = blame.as_ref() {
+                if let Some(entry) = blame_file.line(cursor.line) {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let label: Rc<str> = match &self.docs[idx].blame_label {
+                        Some((v, line, text))
+                            if *v == doc_version && *line == cursor.line =>
+                        {
+                            text.clone()
+                        }
+                        _ => {
+                            let text: Rc<str> =
+                                Rc::from(crate::model::blame::inline_blame_text(
+                                    entry,
+                                    blame_file.user_name.as_deref(),
+                                    now,
+                                ));
+                            self.docs[idx].blame_label =
+                                Some((doc_version, cursor.line, text.clone()));
+                            text
+                        }
+                    };
+                    let end_disp = rows
+                        .get(current_row.saturating_sub(first_row))
+                        .filter(|rv| rv.row == current_row)
+                        .map(|rv| {
+                            let hints = inlay_by_line
+                                .get(&rv.line)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let lenses = code_lens_by_line
+                                .get(&rv.line)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            segment_disp(rv, rv.end_col)
+                                + inlay_shift_before(hints, rv.start_col, rv.end_col)
+                                + code_lens_shift(lenses, rv)
+                        })
+                        .unwrap_or(cursor_disp);
+                    let y = current_row as f32 * LINE_H - scroll_y;
+                    let x = gutter_w + TEXT_PAD + end_disp as f32 * char_w - scroll_x + 8.0;
+                    let blame_id = if group == 0 {
+                        "inline-blame".to_string()
+                    } else {
+                        format!("inline-blame-{group}")
+                    };
+                    layers.push(
+                        div()
+                            .id(blame_id)
+                            .class("inline-blame")
+                            .left(px(x))
+                            .top(px(y))
+                            .child(label.to_string()),
+                    );
+                }
+            }
         }
 
         // extra cursors (multi-cursor): point cursors plus the active end of
