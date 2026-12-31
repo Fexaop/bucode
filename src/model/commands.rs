@@ -13,6 +13,7 @@ pub enum CommandGroup {
     Explorer,
     SourceControl,
     Extensions,
+    Notifications,
     Preferences,
     Workspaces,
     Diff,
@@ -42,6 +43,7 @@ impl Command {
             CommandGroup::Explorer => "Explorer",
             CommandGroup::SourceControl => "Git",
             CommandGroup::Extensions => "Extensions",
+            CommandGroup::Notifications => "Notifications",
             CommandGroup::Preferences => "Preferences",
             CommandGroup::Workspaces => "Workspaces",
             CommandGroup::Diff => "Diff",
@@ -1177,6 +1179,36 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "notifications.show_list",
+        title: "Show Notifications",
+        group: CommandGroup::Notifications,
+        keybinding: None,
+    },
+    Command {
+        id: "notifications.hide_list",
+        title: "Hide Notifications",
+        group: CommandGroup::Notifications,
+        keybinding: None,
+    },
+    Command {
+        id: "notifications.clear_all",
+        title: "Clear All Notifications",
+        group: CommandGroup::Notifications,
+        keybinding: None,
+    },
+    Command {
+        id: "notifications.toggle_do_not_disturb",
+        title: "Toggle Do Not Disturb Mode",
+        group: CommandGroup::Notifications,
+        keybinding: None,
+    },
+    Command {
+        id: "notifications.toggle_do_not_disturb_by_source",
+        title: "Toggle Do Not Disturb Mode By Source...",
+        group: CommandGroup::Notifications,
+        keybinding: None,
+    },
+    Command {
         id: "preferences.open_settings",
         title: "Open Settings (JSON)",
         group: CommandGroup::Preferences,
@@ -1574,6 +1606,15 @@ pub fn canonical_command_id(id: &str) -> &str {
         "filesExplorer.copy" => "explorer.copy",
         "filesExplorer.paste" => "explorer.paste",
         "filesExplorer.cancelCut" => "explorer.cancel_cut",
+
+        // Notifications
+        "notifications.showList" => "notifications.show_list",
+        "notifications.hideList" => "notifications.hide_list",
+        "notifications.clearAll" => "notifications.clear_all",
+        "notifications.toggleDoNotDisturbMode" => "notifications.toggle_do_not_disturb",
+        "notifications.toggleDoNotDisturbModeBySource" => {
+            "notifications.toggle_do_not_disturb_by_source"
+        }
 
         // Workbench views, panels, preferences
         "workbench.action.showCommands" => "view.command_palette",

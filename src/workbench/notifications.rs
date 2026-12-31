@@ -7,14 +7,14 @@
 //! ("Do Not Show Again") notifications are matched by source+level+message and
 //! persisted under `<config>/User/notifications.json`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use blenderui::prelude::*;
 
 use super::icons;
 use super::output::format_output_timestamp;
-use super::{ExtProgressState, ExtToastNotification, Workbench};
+use super::{ExtProgressState, ExtToastNotification, PaletteMode, Workbench};
 
 const MAX_NOTIFICATION_HISTORY: usize = 100;
 const MAX_SUPPRESSED_NOTIFICATIONS: usize = 256;
@@ -24,6 +24,7 @@ const MAX_NOTIFICATION_SOURCE_CHARS: usize = 80;
 const MAX_NOTIFICATION_ACTIONS: usize = 16;
 const MAX_TOAST_NOTIFICATIONS: usize = 4;
 const MAX_SUPPRESS_KEY_BYTES: usize = 1024;
+const MAX_NOTIFICATION_SOURCES: usize = 128;
 
 /// Standard source label for notifications that originate in the extension
 /// host (extension API calls do not carry an owning extension id).
@@ -88,6 +89,12 @@ pub struct NotificationCenter {
     pub open: bool,
     pub filter: NotificationFilter,
     pub unread: usize,
+    /// Global Do Not Disturb mode: only error toasts are shown.
+    pub do_not_disturb: bool,
+    /// Per-source Do Not Disturb mode; `true` means only error toasts from
+    /// that source are shown. Sources are registered as notifications arrive,
+    /// matching VS Code's notification source picker.
+    source_filters: BTreeMap<String, bool>,
     suppressed: Vec<String>,
 }
 
@@ -98,6 +105,8 @@ impl Default for NotificationCenter {
             open: false,
             filter: NotificationFilter::All,
             unread: 0,
+            do_not_disturb: false,
+            source_filters: BTreeMap::new(),
             suppressed: Vec::new(),
         }
     }
@@ -190,13 +199,41 @@ impl NotificationCenter {
                 }
             }
         }
+        if let Some(enabled) = value.get("doNotDisturbMode").and_then(|v| v.as_bool()) {
+            center.do_not_disturb = enabled;
+        }
+        if let Some(filters) = value
+            .get("perSourceDoNotDisturbMode")
+            .and_then(|v| v.as_object())
+        {
+            for (source, filter) in filters {
+                let source = source.trim();
+                if source.is_empty()
+                    || source.chars().count() > MAX_NOTIFICATION_SOURCE_CHARS
+                    || center.source_filters.len() >= MAX_NOTIFICATION_SOURCES
+                {
+                    continue;
+                }
+                if let Some(enabled) = filter.as_bool() {
+                    center.source_filters.insert(source.to_string(), enabled);
+                }
+            }
+        }
         center
     }
 
-    fn save_suppressed(&self, config: &std::path::Path) {
+    fn save_state(&self, config: &std::path::Path) {
         let mut suppressed = self.suppressed.clone();
         suppressed.sort();
-        let value = serde_json::json!({ "doNotShowAgain": suppressed });
+        let mut per_source = serde_json::Map::new();
+        for (source, enabled) in &self.source_filters {
+            per_source.insert(source.clone(), serde_json::Value::Bool(*enabled));
+        }
+        let value = serde_json::json!({
+            "doNotShowAgain": suppressed,
+            "doNotDisturbMode": self.do_not_disturb,
+            "perSourceDoNotDisturbMode": per_source,
+        });
         let Ok(pretty) = serde_json::to_string_pretty(&value) else {
             return;
         };
@@ -205,6 +242,50 @@ impl NotificationCenter {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = crate::services::persist::write_atomic(&path, &format!("{pretty}\n"));
+    }
+
+    /// Whether a toast should be shown for a notification source/level. Error
+    /// notifications always bypass Do Not Disturb, matching VS Code.
+    pub fn should_show_toast(&self, source: &str, level: &str) -> bool {
+        if normalized_level(level) == "error" {
+            return true;
+        }
+        if self.do_not_disturb || self.source_do_not_disturb(source) {
+            return false;
+        }
+        true
+    }
+
+    pub fn source_do_not_disturb(&self, source: &str) -> bool {
+        self.source_filters
+            .get(source.trim())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Sources registered by notifications so far, sorted for the picker.
+    pub fn sources(&self) -> Vec<String> {
+        self.source_filters.keys().cloned().collect()
+    }
+
+    pub fn toggle_do_not_disturb(&mut self) -> bool {
+        self.do_not_disturb = !self.do_not_disturb;
+        self.do_not_disturb
+    }
+
+    pub fn toggle_source_do_not_disturb(&mut self, source: &str) -> bool {
+        let source = bound_text(source.trim(), MAX_NOTIFICATION_SOURCE_CHARS, true);
+        if source.is_empty() {
+            return false;
+        }
+        if !self.source_filters.contains_key(&source)
+            && self.source_filters.len() >= MAX_NOTIFICATION_SOURCES
+        {
+            return false;
+        }
+        let entry = self.source_filters.entry(source).or_insert(false);
+        *entry = !*entry;
+        *entry
     }
 
     pub fn is_suppressed(&self, source: &str, level: &str, message: &str) -> bool {
@@ -242,6 +323,11 @@ impl NotificationCenter {
         );
         if record.actions.len() > MAX_NOTIFICATION_ACTIONS {
             record.actions.truncate(MAX_NOTIFICATION_ACTIONS);
+        }
+        if !self.source_filters.contains_key(&record.source)
+            && self.source_filters.len() < MAX_NOTIFICATION_SOURCES
+        {
+            self.source_filters.insert(record.source.clone(), false);
         }
         if self.open {
             record.read = true;
@@ -347,26 +433,53 @@ impl Workbench {
         self.notification_center.is_suppressed(source, level, message)
     }
 
+    pub fn toggle_do_not_disturb_mode(&mut self) -> bool {
+        let enabled = self.notification_center.toggle_do_not_disturb();
+        self.notification_center.save_state(&self.config_dir.clone());
+        enabled
+    }
+
+    pub fn toggle_source_do_not_disturb_mode(&mut self, source: &str) -> bool {
+        let enabled = self.notification_center.toggle_source_do_not_disturb(source);
+        self.notification_center.save_state(&self.config_dir.clone());
+        enabled
+    }
+
+    pub(crate) fn open_notification_sources_picker(&mut self, cx: &mut Context<Self>) {
+        if self.notification_center.sources().is_empty() {
+            self.status_message = Some("No notification sources yet".to_string());
+            cx.notify();
+            return;
+        }
+        self.notification_center.open = false;
+        self.open_palette(PaletteMode::NotificationSources);
+        cx.notify();
+    }
+
     /// Show a core workbench toast notification and add it to the notification
     /// center. Returns `None` when the notification is muted by a previous
-    /// "Do Not Show Again" choice.
+    /// "Do Not Show Again" choice. Do Not Disturb still records the notification
+    /// in the center but suppresses non-error toasts.
     pub fn show_notification(&mut self, level: &str, text: &str, source: &str) -> Option<u64> {
         if self.notification_center.is_suppressed(source, level, text) {
             return None;
         }
+        let show_toast = self.notification_center.should_show_toast(source, level);
         let id = self.next_notification_id();
         self.record_notification(id, None, level, text, "", source, Vec::new());
-        self.notifications.push(ExtToastNotification {
-            id,
-            request_id: None,
-            level: normalized_level(level).to_string(),
-            text: text.to_string(),
-            actions: Vec::new(),
-        });
-        while self.notifications.len() > MAX_TOAST_NOTIFICATIONS {
-            let dropped = self.notifications.remove(0);
-            if let Some(request_id) = dropped.request_id {
-                self.respond_ext_ui(request_id, serde_json::Value::Null);
+        if show_toast {
+            self.notifications.push(ExtToastNotification {
+                id,
+                request_id: None,
+                level: normalized_level(level).to_string(),
+                text: text.to_string(),
+                actions: Vec::new(),
+            });
+            while self.notifications.len() > MAX_TOAST_NOTIFICATIONS {
+                let dropped = self.notifications.remove(0);
+                if let Some(request_id) = dropped.request_id {
+                    self.respond_ext_ui(request_id, serde_json::Value::Null);
+                }
             }
         }
         Some(id)
@@ -420,8 +533,7 @@ impl Workbench {
             .suppress(&record.source, &record.level, &record.message);
         self.notification_center.remove_record(id);
         if changed {
-            self.notification_center
-                .save_suppressed(&self.config_dir.clone());
+            self.notification_center.save_state(&self.config_dir.clone());
         }
         let source = record.source.clone();
         let level = record.level.clone();
@@ -472,6 +584,35 @@ impl Workbench {
                 div()
                     .class("notification-center-header")
                     .child(div().class("notification-center-title").child("Notifications"))
+                    .child(
+                        div()
+                            .id("notification-center-dnd")
+                            .class(if self.notification_center.do_not_disturb {
+                                "notification-center-action notification-center-dnd active"
+                            } else {
+                                "notification-center-action notification-center-dnd"
+                            })
+                            .title("Toggle Do Not Disturb Mode")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_do_not_disturb_mode();
+                                cx.notify();
+                            }))
+                            .child(if self.notification_center.do_not_disturb {
+                                "DND: On"
+                            } else {
+                                "DND: Off"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("notification-center-sources")
+                            .class("notification-center-action")
+                            .title("Configure Do Not Disturb by Source")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_notification_sources_picker(cx);
+                            }))
+                            .child("Sources"),
+                    )
                     .child(
                         div()
                             .id("notification-center-filter")
@@ -721,6 +862,32 @@ mod tests {
         assert_eq!(center.suppressed.len(), MAX_SUPPRESSED_NOTIFICATIONS);
         assert!(!center.is_suppressed("Core", "info", "m0"));
         assert!(center.is_suppressed("Core", "info", "m265"));
+    }
+
+    #[test]
+    fn do_not_disturb_filters_non_errors_but_keeps_history() {
+        let mut center = NotificationCenter::default();
+        center.push(record(1, "info", "hello"));
+        assert!(center.sources().contains(&"Test".to_string()));
+        assert!(center.should_show_toast("Test", "info"));
+        assert!(center.should_show_toast("Test", "error"));
+        assert!(center.toggle_do_not_disturb());
+        assert!(center.do_not_disturb);
+        assert!(!center.should_show_toast("Test", "info"));
+        assert!(!center.should_show_toast("Test", "warning"));
+        assert!(center.should_show_toast("Test", "error"));
+        assert!(!center.should_show_toast("Other", "warn"));
+
+        // Per-source DND only affects non-error toasts from that source.
+        center.do_not_disturb = false;
+        assert!(center.toggle_source_do_not_disturb("Test"));
+        assert!(center.source_do_not_disturb("Test"));
+        assert!(!center.should_show_toast("Test", "info"));
+        assert!(center.should_show_toast("Test", "error"));
+        assert!(center.should_show_toast("Other", "info"));
+        assert!(!center.toggle_source_do_not_disturb("Test"));
+        assert!(!center.source_do_not_disturb("Test"));
+        assert!(center.sources().contains(&"Test".to_string()));
     }
 
     #[test]

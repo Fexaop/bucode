@@ -971,6 +971,43 @@ impl Workbench {
                     }
                 }
             }
+            PaletteMode::NotificationSources => {
+                let sources = self.notification_center.sources();
+                for source in sources {
+                    let errors_only = self.notification_center.source_do_not_disturb(&source);
+                    let detail = if errors_only {
+                        "do not disturb (errors only)".to_string()
+                    } else {
+                        "all notifications".to_string()
+                    };
+                    let label = source.clone();
+                    let payload = PalettePayload::NotificationSource(source);
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
             PaletteMode::DebugConfigs => {
                 for (idx, config) in self.debug.configs.iter().enumerate() {
                     let label = config.name.clone();
@@ -1224,6 +1261,15 @@ impl Workbench {
                 }
                 PalettePayload::DebugInputOption(idx) => {
                     self.debug_submit_launch_pick(idx, cx);
+                    return;
+                }
+                PalettePayload::NotificationSource(source) => {
+                    let enabled = self.toggle_source_do_not_disturb_mode(&source);
+                    self.status_message = Some(if enabled {
+                        format!("Notifications from {source}: errors only")
+                    } else {
+                        format!("Notifications from {source}: all")
+                    });
                     return;
                 }
                 PalettePayload::Location {
@@ -2139,6 +2185,9 @@ impl Workbench {
                 })
                 .unwrap_or_else(|| "Select a hierarchy item".to_string()),
             PaletteMode::DebugConfigs => "Select a debug configuration".to_string(),
+            PaletteMode::NotificationSources => {
+                "Select a notification source to toggle".to_string()
+            }
             PaletteMode::DebugInputPick => self
                 .debug
                 .pending_launch

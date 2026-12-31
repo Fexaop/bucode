@@ -1249,6 +1249,7 @@ pub enum PaletteMode {
     TypeHierarchy,
     DebugConfigs,
     DebugInputPick,
+    NotificationSources,
     ReopenWith,
     QuickPick,
 }
@@ -1364,6 +1365,7 @@ pub enum PalettePayload {
     CodeAction(usize),
     DebugConfig(usize),
     DebugInputOption(usize),
+    NotificationSource(String),
     Location {
         path: PathBuf,
         line: usize,
@@ -7350,6 +7352,31 @@ impl Workbench {
             "view.move_editor_to_next_group" => self.move_active_editor_to_adjacent_group(1),
             "view.move_editor_to_previous_group" => self.move_active_editor_to_adjacent_group(-1),
             "view.move_editor_to_new_group" => self.move_active_editor_to_new_group(),
+            "notifications.show_list" => {
+                self.notification_center.open = true;
+                self.notification_center.mark_all_read();
+                cx.notify();
+            }
+            "notifications.hide_list" => {
+                self.close_notification_center();
+                cx.notify();
+            }
+            "notifications.clear_all" => {
+                self.clear_all_notifications();
+                cx.notify();
+            }
+            "notifications.toggle_do_not_disturb" => {
+                let enabled = self.toggle_do_not_disturb_mode();
+                self.status_message = Some(if enabled {
+                    "Do Not Disturb mode enabled (errors only)".to_string()
+                } else {
+                    "Do Not Disturb mode disabled".to_string()
+                });
+                cx.notify();
+            }
+            "notifications.toggle_do_not_disturb_by_source" => {
+                self.open_notification_sources_picker(cx);
+            }
             "view.toggle_sidebar" => {
                 self.sidebar_visible = !self.sidebar_visible;
             }
