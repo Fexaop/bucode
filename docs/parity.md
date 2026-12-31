@@ -337,7 +337,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Tab drag/reorder | implemented | Pointer drag reorders single-group tabs and moves tabs between split groups with a drop marker; empty source groups collapse. |
 | Tab overflow scrolling | implemented | Tab strip scrolls horizontally with the wheel and reveals the active tab on activation; bar actions stay pinned. |
 | Explorer file operations | partial | Create/rename/delete/copy path/reveal active/open to side/reveal in OS/cut/copy/paste with incremental naming/cut-move rebasing, File: Duplicate/Rename active file, multi-select (click/Ctrl/Shift/keyboard), batch copy/cut/paste/delete, VS Code root/folder/paste menu gating, pointer drag/drop move and copy with multi-select sources and root/folder targets; undo gaps. |
-| Editor find and replace | partial | Match count, next/previous with wrapping, selection/case/whole-word/regex/find-in-selection/preserve-case toggles, multiline regex, uncapped match set with visible-row-bounded highlighting, replace current and single-undo replace-all; replace preview, search history, and full button state/accessibility gaps. |
+| Editor find and replace | partial | Match count, next/previous with wrapping, selection/case/whole-word/regex/find-in-selection/preserve-case toggles, multiline regex, uncapped match set with visible-row-bounded highlighting, replace current and single-undo replace-all (including Ctrl+Alt+Enter), query/replace history navigation via Up/Down, and session-persisted histories and search options; replace preview and full button state/accessibility gaps. |
 | Workspace search and replace | implemented | Filters, include/exclude, regex/whole-word/preserve-case, background replace, atomic writes. |
 | Search editor | gap | Workspace search only; no dedicated search editor. |
 | Quick input / palette / confirm dialogs | partial | Single/multi pick, extension pick/input, confirm flows; shared single-line editing with cursor/selection/word motion and deletion; full VS Code QuickPick events/buttons and input validation partial. |
@@ -350,7 +350,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Testing / Comments / Notebooks | gap | Core UI surfaces and extension contracts still to be built. |
 | Chat | partial | Built-in participant UI and context; full agent/tool/extension LM integration depends on extension track. |
 | Diff and merge editors | partial | Side-by-side and inline diff views with hunk navigation, accept left/right, swap, compare with saved/clipboard, save; three-way merge with current/incoming/base panes, conflict navigation, accept current/incoming/both/base/all, base comparison, completion and result saving; editable text buffers and full VS Code inline editor actions remain gaps. |
-| Session restore / hot exit | partial | Editors/groups/scroll/selection/folds restore; untitled buffers and dirty saved files restore dirty from hot-exit backups (captured after a quiet period and on shutdown); native close prompt and explicit crash-recovery UI remain gaps. |
+| Session restore / hot exit | partial | Editors/groups/scroll/selection/folds plus editor find and workspace search histories/options restore; untitled buffers and dirty saved files restore dirty from hot-exit backups (captured after a quiet period and on shutdown); native close prompt and explicit crash-recovery UI remain gaps. |
 
 ## Platform, CLI, and lifecycle
 

@@ -69,8 +69,9 @@ Core parity means:
   - Multi-cursor is point-only; no per-cursor selections, paste, indent, word/line
     delete, or durable multi-cursor undo semantics.
   - Snippets have limited mirrored deletion/undo and transform grammar.
-  - Editor find returns every match with visible-row-bounded rendering, but
-    replace preview, search history, and search editor parity remain gaps.
+  - Editor find returns every match with visible-row-bounded rendering and
+    query/replace history, but replace preview and search editor parity remain
+    gaps.
   - Folding/wrap are heuristic; sticky scroll, bracket pair colorization/guides,
     and exact word-wrap behavior are incomplete.
   - No diff editor or 3-way merge editor.
@@ -246,6 +247,10 @@ are reusable by debug/tasks/Git/extensions; headless tests pass.
 - Recent files/workspaces, reopen with encoding/EOL, folders as workspaces.
 - Backup/hot exit, untitled buffers, crash recovery, dirty restore prompts.
 - Session restore of editors/groups/scroll/selection/folds/terminals/search state.
+  - Implemented: editor find and workspace search histories, workspace query,
+    replace/options/include/exclude toggles, and pending search re-run when the
+    Search view renders. Group layout and terminal/search result restoration
+    remain partial.
 - Workspace-scoped UI state and extension storage integration points.
 
 ### 2.4 Explorer and file operations (`src/workbench/sidebar.rs`, `src/model/workspace.rs`)
@@ -322,9 +327,10 @@ Implement/complete the VS Code command set:
 ### 3.4 Find/replace and search editing
 
 - Document find: multiline, regex, preserve case, whole word, selection-only,
-  replace one/all/selection, wrapping, match count/navigation, and exact
-  replace-all over any match count with bounded per-frame rendering are in
-  place. Replace preview, replace-in-selection, and search history remain gaps.
+  replace one/all/selection, wrapping, match count/navigation, exact
+  replace-all over any match count with bounded per-frame rendering, and
+  session-persisted query/replace history navigation are in place. Replace
+  preview and replace-in-selection remain gaps.
 - Find widget parity: selection/case/word/regex/preserve-case toggles and
   replace expand/collapse exist; accessibility and full VS Code replace-button
   state remain gaps.

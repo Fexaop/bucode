@@ -1583,6 +1583,12 @@ impl Workbench {
     }
 
     fn render_search_body(&mut self, cx: &mut Context<Self>) -> Div {
+        if self.search_restore_pending {
+            self.search_restore_pending = false;
+            if !self.search_query.trim().is_empty() && self.workspace.root.is_some() {
+                self.run_search(cx);
+            }
+        }
         let focused = self.focus == FocusArea::Search;
         let query_focused = focused && self.search_field == super::SearchField::Query;
         let replace_focused = focused && self.search_field == super::SearchField::Replace;
@@ -2081,6 +2087,7 @@ impl Workbench {
             self.status_message = Some("No workspace folder".into());
             return;
         };
+        self.record_search_history();
         self.search_generation = self.search_generation.wrapping_add(1);
         self.search_token
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
