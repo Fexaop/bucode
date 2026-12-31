@@ -173,6 +173,43 @@ pub fn terminal_default_profile_setting_key() -> &'static str {
     }
 }
 
+/// `workbench.notifications.position`: where notification toasts and the
+/// notification center appear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NotificationsPosition {
+    #[default]
+    BottomRight,
+    BottomLeft,
+    TopRight,
+}
+
+impl NotificationsPosition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotificationsPosition::BottomRight => "bottom-right",
+            NotificationsPosition::BottomLeft => "bottom-left",
+            NotificationsPosition::TopRight => "top-right",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bottom-right" => Some(NotificationsPosition::BottomRight),
+            "bottom-left" => Some(NotificationsPosition::BottomLeft),
+            "top-right" => Some(NotificationsPosition::TopRight),
+            _ => None,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            NotificationsPosition::BottomRight => NotificationsPosition::BottomLeft,
+            NotificationsPosition::BottomLeft => NotificationsPosition::TopRight,
+            NotificationsPosition::TopRight => NotificationsPosition::BottomRight,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// Base theme class (dark / light / high contrast).
@@ -191,6 +228,11 @@ pub struct Settings {
     pub breadcrumbs: bool,
     /// `workbench.statusBar.visible`: show the bottom status bar.
     pub status_bar_visible: bool,
+    /// `workbench.notifications.position`: toast and center placement.
+    pub notifications_position: NotificationsPosition,
+    /// `workbench.notifications.showInTitleBar`: show the notifications bell
+    /// in the title bar when toasts are positioned at top-right.
+    pub notifications_show_in_titlebar: bool,
     /// `workbench.activityBar.visible` (or `workbench.activityBar.location`
     /// not equal to `"hidden"`): show the left activity bar.
     pub activity_bar_visible: bool,
@@ -252,6 +294,8 @@ impl Default for Settings {
             line_numbers: true,
             breadcrumbs: true,
             status_bar_visible: true,
+            notifications_position: NotificationsPosition::BottomRight,
+            notifications_show_in_titlebar: true,
             activity_bar_visible: true,
             menu_bar_visibility: "classic".to_string(),
             auto_save: "off".to_string(),
@@ -593,6 +637,20 @@ impl Settings {
                 self.status_bar_visible = b;
             }
         }
+        if let Some(val) = Self::lookup(v, &["workbench.notifications.position"]) {
+            match val.as_str().and_then(NotificationsPosition::parse) {
+                Some(position) => self.notifications_position = position,
+                None => warnings.push(
+                    "workbench.notifications.position: expected \"bottom-right\", \"bottom-left\", or \"top-right\""
+                        .into(),
+                ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["workbench.notifications.showInTitleBar"]) {
+            if let Some(b) = val.as_bool() {
+                self.notifications_show_in_titlebar = b;
+            }
+        }
         // VS Code migrated from the legacy boolean to
         // `workbench.activityBar.location`, but still lets the old boolean win
         // when both are present.
@@ -791,6 +849,14 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
     ),
     ("breadcrumbs.enabled", &["breadcrumbs.enabled", "breadcrumbs"]),
     ("workbench.statusBar.visible", &["workbench.statusBar.visible"]),
+    (
+        "workbench.notifications.position",
+        &["workbench.notifications.position"],
+    ),
+    (
+        "workbench.notifications.showInTitleBar",
+        &["workbench.notifications.showInTitleBar"],
+    ),
     (
         "workbench.activityBar.visible",
         &["workbench.activityBar.visible", "activityBar.visible"],
@@ -2032,6 +2098,52 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("explorer.incrementalNaming")),
             "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn notifications_position_and_titlebar_setting_parse() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "workbench.notifications.position": "top-right",
+                "workbench.notifications.showInTitleBar": false,
+            }),
+            &mut warnings,
+        );
+        assert_eq!(s.notifications_position, NotificationsPosition::TopRight);
+        assert!(!s.notifications_show_in_titlebar);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let s = Settings::from_value(
+            &serde_json::json!({ "workbench.notifications.position": "bottom-left" }),
+            &mut warnings,
+        );
+        assert_eq!(s.notifications_position, NotificationsPosition::BottomLeft);
+        assert!(s.notifications_show_in_titlebar);
+
+        let s = Settings::from_value(
+            &serde_json::json!({ "workbench.notifications.position": "middle" }),
+            &mut warnings,
+        );
+        assert_eq!(s.notifications_position, NotificationsPosition::BottomRight);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("workbench.notifications.position")),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            NotificationsPosition::BottomRight.next(),
+            NotificationsPosition::BottomLeft
+        );
+        assert_eq!(
+            NotificationsPosition::BottomLeft.next(),
+            NotificationsPosition::TopRight
+        );
+        assert_eq!(
+            NotificationsPosition::TopRight.next(),
+            NotificationsPosition::BottomRight
         );
     }
 

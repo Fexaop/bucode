@@ -779,6 +779,85 @@ impl Drop for HotExitScheduler {
     }
 }
 
+/// Coalesces per-toast notification expiry timers on one lazy worker thread
+/// instead of sleeping a thread per toast.
+struct NotificationTimerScheduler {
+    tx: Option<Sender<(u64, Instant)>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl NotificationTimerScheduler {
+    fn new(tx: Sender<(u64, Instant)>, thread: JoinHandle<()>) -> Self {
+        Self {
+            tx: Some(tx),
+            thread: Some(thread),
+        }
+    }
+
+    fn schedule(&self, timer_id: u64, deadline: Instant) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send((timer_id, deadline)).is_ok())
+    }
+
+    fn shutdown(&mut self) {
+        self.tx.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for NotificationTimerScheduler {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn notification_timer_worker(
+    rx: mpsc::Receiver<(u64, Instant)>,
+    ui: UiSender,
+    weak: WeakEntity<Workbench>,
+) {
+    let mut timers: BTreeMap<u64, Instant> = BTreeMap::new();
+    loop {
+        let now = Instant::now();
+        let due: Vec<u64> = timers
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        if !due.is_empty() {
+            for id in &due {
+                timers.remove(id);
+            }
+            let _ = ui.send(move |app| {
+                weak.update(app, |wb, cx| {
+                    if wb.expire_notification_timers(&due) {
+                        cx.notify();
+                    }
+                });
+            });
+            continue;
+        }
+        match timers.values().min().copied() {
+            Some(next) => match rx.recv_timeout(next.saturating_duration_since(now)) {
+                Ok((id, deadline)) => {
+                    timers.insert(id, deadline);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok((id, deadline)) => {
+                    timers.insert(id, deadline);
+                }
+                Err(_) => break,
+            },
+        }
+    }
+}
+
 fn hot_exit_worker(
     rx: mpsc::Receiver<Instant>,
     ui: UiSender,
@@ -2748,6 +2827,9 @@ pub struct Workbench {
     notification_counter: u64,
     /// Bounded notification history, filters and persisted mute choices.
     pub notification_center: NotificationCenter,
+    /// Per-toast auto-dismiss deadlines keyed by timer id.
+    notification_timers: notifications::NotificationTimers,
+    notification_timer_scheduler: Option<NotificationTimerScheduler>,
     pub ext_quick_pick: Option<ExtQuickPickRequest>,
     pub ext_input_request: Option<i64>,
 
@@ -3130,6 +3212,8 @@ impl Workbench {
             notifications: Vec::new(),
             notification_counter: 0,
             notification_center,
+            notification_timers: notifications::NotificationTimers::default(),
+            notification_timer_scheduler: None,
             ext_quick_pick: None,
             ext_input_request: None,
             settings,
@@ -11214,6 +11298,7 @@ impl Render for Workbench {
         self.poll_document_language_features();
         self.flush_pending_on_type_formatting();
         self.autosave_after_render(cx);
+        self.sync_notification_timers(cx);
         let sidebar_w = if self.sidebar_shown() { self.sidebar_w } else { 0.0 };
         let resizer_w = if self.sidebar_shown() { 4.0 } else { 0.0 };
         let vp_x = self.activity_bar_width() + sidebar_w + resizer_w;
@@ -11437,6 +11522,9 @@ impl Drop for Workbench {
             scheduler.shutdown();
         }
         if let Some(mut scheduler) = self.hot_exit_scheduler.take() {
+            scheduler.shutdown();
+        }
+        if let Some(mut scheduler) = self.notification_timer_scheduler.take() {
             scheduler.shutdown();
         }
         if let Some(mut scheduler) = self.search_scheduler.take() {

@@ -1758,8 +1758,8 @@ html, body {
 
 .ext-notifications {
   position: absolute;
-  top: 44px;
-  right: 12px;
+  right: 14px;
+  bottom: 34px;
   width: 360px;
   max-height: 65vh;
   overflow-y: auto;
@@ -1767,6 +1767,16 @@ html, body {
   flex-direction: column;
   gap: 8px;
   z-index: 50;
+}
+
+.ext-notifications.pos-bottom-left {
+  left: 14px;
+  right: auto;
+}
+
+.ext-notifications.pos-top-right {
+  top: 44px;
+  bottom: auto;
 }
 
 .ext-notification {
@@ -7542,6 +7552,16 @@ html, body {
   pointer-events: none;
 }
 
+.notifications.pos-bottom-left {
+  left: 14px;
+  right: auto;
+}
+
+.notifications.pos-top-right {
+  top: 44px;
+  bottom: auto;
+}
+
 .notification {
   pointer-events: auto;
   display: flex;
@@ -7618,6 +7638,26 @@ html, body {
   gap: 4px;
 }
 
+.status-notifications.pos-bottom-left {
+  order: -1;
+}
+
+.title-notifications {
+  position: relative;
+  gap: 2px;
+}
+
+.title-notification-badge {
+  min-width: 14px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--active-fg);
+  font-size: 10px;
+  line-height: 14px;
+  text-align: center;
+}
+
 .status-notification-badge {
   min-width: 14px;
   padding: 0 4px;
@@ -7644,6 +7684,15 @@ html, body {
   border: 1px solid var(--popup-border);
   border-radius: 6px;
   box-shadow: 0 4px 16px var(--shadow);
+}
+
+.notification-center.pos-bottom-left {
+  left: 12px;
+  right: auto;
+}
+
+.notification-center.pos-top-right {
+  top: 44px;
 }
 
 .notification-center-header {
@@ -7772,6 +7821,16 @@ html, body {
   flex-direction: column;
   gap: 8px;
   pointer-events: none;
+}
+
+.progress-notifications.pos-bottom-left {
+  left: 14px;
+  right: auto;
+}
+
+.progress-notifications.pos-top-right {
+  top: 44px;
+  bottom: auto;
 }
 
 .progress-notification {

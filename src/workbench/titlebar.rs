@@ -124,72 +124,107 @@ impl Workbench {
             .child(div().class("title-search").child(icons::icon(icons::SEARCH)))
             .child(span().class("title-center-text").child(center_text));
 
-        let controls = div()
-            .class("window-controls")
+        let show_notification_bell = self.settings.notifications_position
+            == crate::model::settings::NotificationsPosition::TopRight
+            && self.settings.notifications_show_in_titlebar;
+        let mut title_notifications = None;
+        if show_notification_bell {
+            let unread = self.notification_center.unread;
+            let mut bell = div()
+                .id("title-notifications")
+                .class("title-layout-btn title-notifications")
+                .title("Notifications")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_notification_center();
+                        cx.notify();
+                    }),
+                )
+                .child(icons::icon(if unread > 0 {
+                    icons::BELL_DOT
+                } else {
+                    icons::BELL
+                }));
+            if unread > 0 {
+                bell = bell.child(
+                    span()
+                        .class("title-notification-badge")
+                        .child(unread.to_string()),
+                );
+            }
+            title_notifications = Some(bell);
+        }
+        let layout_actions = div()
+            .class("title-layout-actions")
             .child(
                 div()
-                    .class("title-layout-actions")
-                    .child(
-                        div()
-                            .id("title-toggle-sidebar")
-                            .class("title-layout-btn")
-                            .title("Toggle Primary Side Bar")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.sidebar_visible = !this.sidebar_visible;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icons::icon(icons::LAYOUT_SIDEBAR_LEFT)),
+                    .id("title-toggle-sidebar")
+                    .class("title-layout-btn")
+                    .title("Toggle Primary Side Bar")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.sidebar_visible = !this.sidebar_visible;
+                            cx.notify();
+                        }),
                     )
-                    .child(
-                        div()
-                            .id("title-toggle-panel")
-                            .class("title-layout-btn")
-                            .title("Toggle Panel")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if this.panel_visible {
-                                        this.hide_panel();
-                                        if matches!(
-                                            this.focus,
-                                            super::FocusArea::Terminal
-                                                | super::FocusArea::DebugConsole
-                                                | super::FocusArea::Chat
-                                        ) {
-                                            this.focus = super::FocusArea::Editor;
-                                        }
-                                    } else {
-                                        this.panel_visible = true;
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icons::icon(icons::LAYOUT_PANEL)),
-                    )
-                    .child(
-                        div()
-                            .id("title-toggle-chat")
-                            .class(if self.chat_sidebar_shown() {
-                                "title-layout-btn active"
-                            } else {
-                                "title-layout-btn"
-                            })
-                            .title("Toggle Chat")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.chat_toggle_sidebar(cx);
-                                }),
-                            )
-                            .child(icons::icon(icons::CHAT_SPARKLE)),
-                    ),
+                    .child(icons::icon(icons::LAYOUT_SIDEBAR_LEFT)),
             )
+            .child(
+                div()
+                    .id("title-toggle-panel")
+                    .class("title-layout-btn")
+                    .title("Toggle Panel")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            if this.panel_visible {
+                                this.hide_panel();
+                                if matches!(
+                                    this.focus,
+                                    super::FocusArea::Terminal
+                                        | super::FocusArea::DebugConsole
+                                        | super::FocusArea::Chat
+                                ) {
+                                    this.focus = super::FocusArea::Editor;
+                                }
+                            } else {
+                                this.panel_visible = true;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(icons::icon(icons::LAYOUT_PANEL)),
+            )
+            .child(
+                div()
+                    .id("title-toggle-chat")
+                    .class(if self.chat_sidebar_shown() {
+                        "title-layout-btn active"
+                    } else {
+                        "title-layout-btn"
+                    })
+                    .title("Toggle Chat")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.chat_toggle_sidebar(cx);
+                        }),
+                    )
+                    .child(icons::icon(icons::CHAT_SPARKLE)),
+            );
+        let layout_actions = match title_notifications {
+            Some(bell) => layout_actions.child(bell),
+            None => layout_actions,
+        };
+        let controls = div()
+            .class("window-controls")
+            .child(layout_actions)
             .child(
                 div()
                     .id("win-min")
