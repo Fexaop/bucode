@@ -14197,9 +14197,18 @@ fn source_control_more_menu_branch_stash_and_amend() {
         cx.simulate_click(w, amend.origin.x + 8.0, amend.origin.y + 10.0);
         cx.draw(w);
         assert!(wb(&h, cx).scm_amend);
+        // Amend pre-fills the previous commit message.
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| wb.scm_message == "initial"),
+            "amend did not prefill HEAD message: {:?}",
+            wb(&h, cx).scm_message
+        );
         let input = cx.element_bounds(w, "scm-input-box").unwrap();
         cx.simulate_click(w, input.origin.x + 30.0, input.origin.y + 14.0);
         cx.draw(w);
+        for _ in 0.."initial".len() {
+            cx.simulate_key(w, "", "BackSpace");
+        }
         type_str(cx, w, "amended message");
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
@@ -14214,6 +14223,154 @@ fn source_control_more_menu_branch_stash_and_amend() {
             branches.contains(&initial_branch) && branches.contains("feature"),
             "{branches}"
         );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn source_control_commit_history_amend_prefill_and_session_restore() {
+    if !require_git("source_control_commit_history_amend_prefill_and_session_restore") {
+        return;
+    }
+    let dir = temp_dir("scm-history");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-q", "-m", "initial"]);
+    let cfg = temp_config("scm-history");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        {
+            let h = open_with_config(cx, Some(&dir), &cfg);
+            let w = h.id;
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("view.source_control", window, cx);
+            })
+            .unwrap();
+            assert!(pump_until(cx, w, &h, timeout, |wb| {
+                wb.git_status.is_repo && wb.git_status.branch.is_some()
+            }));
+
+            // Commit twice through the SCM input to populate history.
+            for (content, message) in [("two\n", "first commit"), ("three\n", "second commit")] {
+                std::fs::write(dir.join("a.txt"), content).unwrap();
+                h.update(cx, |wb, window, cx| {
+                    wb.execute_command("git.refresh", window, cx);
+                })
+                .unwrap();
+                assert!(pump_until(cx, w, &h, timeout, |wb| {
+                    wb.git_status.unstaged.len() == 1
+                }));
+                let stage = cx.element_bounds(w, "scm-stage-0").expect("stage row");
+                cx.simulate_click(w, stage.origin.x + 8.0, stage.origin.y + 8.0);
+                cx.draw(w);
+                assert!(pump_until(cx, w, &h, timeout, |wb| {
+                    wb.git_status.staged.len() == 1
+                }));
+                let input = cx.element_bounds(w, "scm-input-box").unwrap();
+                cx.simulate_click(w, input.origin.x + 20.0, input.origin.y + 14.0);
+                cx.draw(w);
+                type_str(cx, w, message);
+                cx.simulate_key(w, "", "Return");
+                cx.draw(w);
+                assert!(
+                    pump_until(cx, w, &h, timeout, |wb| {
+                        wb.git_status.change_count() == 0 && !wb.scm_amend
+                    }),
+                    "commit failed: {:?}",
+                    wb(&h, cx).status_message
+                );
+            }
+            {
+                let state = wb(&h, cx);
+                assert_eq!(state.scm_history, vec!["first commit", "second commit"]);
+            }
+
+            // Up/Down recall history and restore the in-progress draft.
+            let input = cx.element_bounds(w, "scm-input-box").unwrap();
+            cx.simulate_click(w, input.origin.x + 20.0, input.origin.y + 14.0);
+            cx.draw(w);
+            type_str(cx, w, "draft");
+            cx.simulate_key(w, "", "Up");
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).scm_message, "second commit");
+            cx.simulate_key(w, "", "Up");
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).scm_message, "first commit");
+            cx.simulate_key(w, "", "Up");
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).scm_message, "first commit");
+            cx.simulate_key(w, "", "Down");
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).scm_message, "second commit");
+            cx.simulate_key(w, "", "Down");
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).scm_message, "draft");
+            for _ in 0.."draft".len() {
+                cx.simulate_key(w, "", "BackSpace");
+            }
+            cx.draw(w);
+            assert!(wb(&h, cx).scm_message.is_empty());
+
+            // Toggling Amend pre-fills HEAD and toggling off restores the draft.
+            let amend = cx.element_bounds(w, "scm-amend").unwrap();
+            cx.simulate_click(w, amend.origin.x + 8.0, amend.origin.y + 10.0);
+            cx.draw(w);
+            assert!(
+                pump_until(cx, w, &h, timeout, |wb| {
+                    wb.scm_amend && wb.scm_message == "second commit"
+                }),
+                "amend did not prefill HEAD: {:?}",
+                wb(&h, cx).scm_message
+            );
+            let amend = cx.element_bounds(w, "scm-amend").unwrap();
+            cx.simulate_click(w, amend.origin.x + 8.0, amend.origin.y + 10.0);
+            cx.draw(w);
+            {
+                let state = wb(&h, cx);
+                assert!(!state.scm_amend);
+                assert!(state.scm_message.is_empty());
+            }
+
+            h.update(cx, |wb, _, _| wb.save_session_now()).unwrap();
+        }
+
+        // Reopening the workspace restores the commit-message history.
+        let h2 = open_with_config(cx, Some(&dir), &cfg);
+        let w2 = h2.id;
+        h2.update(cx, |wb, window, cx| {
+            wb.execute_command("view.source_control", window, cx);
+        })
+        .unwrap();
+        assert!(pump_until(cx, w2, &h2, timeout, |wb| {
+            wb.git_status.is_repo && wb.git_status.branch.is_some()
+        }));
+        assert_eq!(
+            wb(&h2, cx).scm_history,
+            vec!["first commit", "second commit"]
+        );
+        let input = cx.element_bounds(w2, "scm-input-box").unwrap();
+        cx.simulate_click(w2, input.origin.x + 20.0, input.origin.y + 14.0);
+        cx.draw(w2);
+        cx.simulate_key(w2, "", "Up");
+        cx.draw(w2);
+        assert_eq!(wb(&h2, cx).scm_message, "second commit");
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);

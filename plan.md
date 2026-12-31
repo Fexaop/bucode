@@ -417,7 +417,9 @@ TS/JS/JSON/Markdown/CSS/HTML/config files; no synchronous blocking on UI thread.
 ### 5.2 Source control / Git (`src/model/git.rs`, `workbench/git.rs`)
 
 - Full working tree UI: staged/unstaged/untracked/conflicts, stage/unstage/
-  discard, partial staging via diff, commit/amend, commit input history.
+  discard, partial staging via diff, commit/amend, commit input history
+  (done: Up/Down recall with draft restore, amend prefill from HEAD, and
+  per-workspace session persistence; remaining: partial staging via diff).
 - Branches/remotes/tags/stash: create/switch/merge/rebase/fetch/pull/push/abort/
   continue, conflict actions.
 - Diff/merge integration, quick diff/gutter changes, timeline/file history,

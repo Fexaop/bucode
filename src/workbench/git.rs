@@ -15,6 +15,9 @@ use super::{
     ConfirmAction, ConfirmState, FocusArea, Overlay, PaletteMode, SidebarView, Workbench,
 };
 
+/// Recent commit messages kept for Up/Down recall in the SCM input.
+pub(super) const MAX_SCM_HISTORY: usize = 50;
+
 pub(super) enum GitAction {
     Stage(PathBuf),
     Unstage {
@@ -348,6 +351,81 @@ fn collect_scm_folder_indices(entries: &[ScmTreeEntry], out: &mut Vec<usize>) {
 }
 
 impl Workbench {
+    /// Leave commit-history navigation without touching the input text.
+    pub(super) fn reset_scm_input_navigation(&mut self) {
+        self.scm_history_index = None;
+        self.scm_history_draft.clear();
+    }
+
+    fn scm_history_previous(&mut self) {
+        if self.scm_history.is_empty() {
+            return;
+        }
+        match self.scm_history_index {
+            None => {
+                self.scm_history_draft = self.scm_message.clone();
+                let index = self.scm_history.len() - 1;
+                self.scm_history_index = Some(index);
+                self.scm_message = self.scm_history[index].clone();
+            }
+            Some(index) if index > 0 => {
+                let index = index - 1;
+                self.scm_history_index = Some(index);
+                self.scm_message = self.scm_history[index].clone();
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn scm_history_next(&mut self) {
+        let Some(index) = self.scm_history_index else {
+            return;
+        };
+        if index + 1 < self.scm_history.len() {
+            let next = index + 1;
+            self.scm_history_index = Some(next);
+            self.scm_message = self.scm_history[next].clone();
+        } else {
+            self.scm_history_index = None;
+            self.scm_message = std::mem::take(&mut self.scm_history_draft);
+        }
+    }
+
+    fn record_scm_history(&mut self, message: &str) {
+        let message = message.trim();
+        if message.is_empty() {
+            return;
+        }
+        if self.scm_history.last().map(String::as_str) != Some(message) {
+            self.scm_history.retain(|entry| entry != message);
+            self.scm_history.push(message.to_string());
+            if self.scm_history.len() > MAX_SCM_HISTORY {
+                let excess = self.scm_history.len() - MAX_SCM_HISTORY;
+                self.scm_history.drain(..excess);
+            }
+        }
+        self.reset_scm_input_navigation();
+    }
+
+    fn toggle_scm_amend(&mut self) {
+        if self.scm_amend {
+            self.scm_amend = false;
+            if let Some(draft) = self.scm_amend_draft.take()
+                && (self.scm_message.is_empty()
+                    || self.scm_head_message.as_deref() == Some(self.scm_message.as_str()))
+            {
+                self.scm_message = draft;
+            }
+        } else {
+            self.scm_amend = true;
+            self.scm_amend_draft = Some(self.scm_message.clone());
+            if let Some(head) = self.scm_head_message.clone() {
+                self.scm_message = head;
+            }
+        }
+        self.reset_scm_input_navigation();
+    }
+
     pub(super) fn ensure_git_status(&mut self, cx: &mut Context<Self>) {
         let root = self.workspace.root.clone();
         if self.git_root != root {
@@ -374,6 +452,7 @@ impl Workbench {
             self.git_root = None;
             self.git_status = Default::default();
             self.git_branches.clear();
+            self.scm_head_message = None;
             self.workspace.git_branch = None;
             cx.notify();
             return;
@@ -420,6 +499,7 @@ impl Workbench {
                 };
                 status.recent_commits = extras.recent_commits;
                 status.stashes = extras.stashes;
+                let head_message = extras.head_message;
                 sender.send(move |app| {
                     weak.update(app, |wb, cx| {
                         if generation != wb.git_generation
@@ -437,6 +517,17 @@ impl Workbench {
                             }
                         } else {
                             wb.git_branches.clear();
+                        }
+                        if include_extras && status.is_repo {
+                            wb.scm_head_message = head_message;
+                        } else if !status.is_repo {
+                            wb.scm_head_message = None;
+                        }
+                        if wb.scm_amend
+                            && wb.scm_message.trim().is_empty()
+                            && let Some(head) = wb.scm_head_message.clone()
+                        {
+                            wb.scm_message = head;
                         }
                         wb.git_status = status;
                         wb.refresh_git_palette_items();
@@ -501,6 +592,24 @@ impl Workbench {
         let Some(root) = self.workspace.root.clone() else {
             return;
         };
+        let history_entry = match &action {
+            GitAction::Commit(message) => {
+                let trimmed = message.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            GitAction::AmendCommit(message) => {
+                let trimmed = message.trim();
+                if trimmed.is_empty() {
+                    self.scm_head_message
+                        .clone()
+                        .map(|head| head.trim().to_string())
+                        .filter(|head| !head.is_empty())
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            _ => None,
+        };
         self.git_action_generation += 1;
         let action_generation = self.git_action_generation;
         let sender = cx.ui_sender();
@@ -526,6 +635,11 @@ impl Workbench {
                                 if res.clear_message {
                                     wb.scm_message.clear();
                                     wb.scm_amend = false;
+                                    wb.scm_amend_draft = None;
+                                    wb.reset_scm_input_navigation();
+                                    if let Some(entry) = history_entry {
+                                        wb.record_scm_history(&entry);
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -564,21 +678,30 @@ impl Workbench {
                     }
                 }
             }
+            "Up" if !mods.control && !mods.alt => {
+                self.scm_history_previous();
+            }
+            "Down" if !mods.control && !mods.alt => {
+                self.scm_history_next();
+            }
             "BackSpace" => {
                 if mods.control || mods.alt {
                     super::delete_word_backward(&mut self.scm_message);
                 } else {
                     self.scm_message.pop();
                 }
+                self.reset_scm_input_navigation();
             }
             "space" if !mods.control && !mods.alt => {
                 self.scm_message.push(' ');
+                self.reset_scm_input_navigation();
             }
             _ => {
                 if !mods.control && !mods.alt {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
                             self.scm_message.push_str(ch);
+                            self.reset_scm_input_navigation();
                         }
                     }
                 }
@@ -1160,7 +1283,7 @@ impl Workbench {
                             "btn secondary scm-amend"
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.scm_amend = !this.scm_amend;
+                            this.toggle_scm_amend();
                             cx.notify();
                         }))
                         .child(icons::icon(icons::CHEVRON_DOWN)),

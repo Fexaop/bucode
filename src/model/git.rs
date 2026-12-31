@@ -376,6 +376,8 @@ pub fn query_status_core(root: &Path) -> GitStatus {
 pub struct GitExtras {
     pub recent_commits: Vec<String>,
     pub stashes: Vec<String>,
+    /// Message of HEAD, used to pre-fill the SCM input when amending.
+    pub head_message: Option<String>,
 }
 
 fn query_log(root: &Path) -> Vec<String> {
@@ -390,18 +392,32 @@ fn query_stashes(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Fetch commit log and stash list. Both commands are independent, so they
-/// run concurrently on one scoped helper thread (bounded, joined before
-/// return) to keep extra data from adding their latencies together.
+fn query_head_message(root: &Path) -> Option<String> {
+    run_git_query(root, &["log", "-1", "--pretty=format:%B"])
+        .ok()
+        .map(|out| out.trim_end_matches(['\r', '\n']).to_string())
+        .filter(|message| !message.trim().is_empty())
+}
+
+/// Fetch commit log, stash list and HEAD message. The commands are
+/// independent, so they run concurrently on scoped helper threads (bounded,
+/// joined before return) to keep extra data from adding their latencies
+/// together.
 pub fn query_extras(root: &Path) -> GitExtras {
-    let (recent_commits, stashes) = std::thread::scope(|scope| {
+    let (recent_commits, stashes, head_message) = std::thread::scope(|scope| {
         let log = scope.spawn(|| query_log(root));
+        let head = scope.spawn(|| query_head_message(root));
         let stashes = query_stashes(root);
-        (log.join().unwrap_or_default(), stashes)
+        (
+            log.join().unwrap_or_default(),
+            stashes,
+            head.join().ok().flatten(),
+        )
     });
     GitExtras {
         recent_commits,
         stashes,
+        head_message,
     }
 }
 
@@ -939,7 +955,13 @@ mod tests {
         let extras = query_extras(&dir);
         assert_eq!(extras.recent_commits.len(), 1);
         assert!(extras.stashes.is_empty());
+        assert_eq!(extras.head_message.as_deref(), Some("initial commit"));
         assert!(branches(&dir).contains(core.branch.as_ref().unwrap()));
+        amend_commit(&dir, "amended commit").unwrap();
+        assert_eq!(
+            query_extras(&dir).head_message.as_deref(),
+            Some("amended commit")
+        );
 
         std::fs::write(dir.join("a.txt"), "two\n").unwrap();
         stash_push(&dir, "wip").unwrap();
