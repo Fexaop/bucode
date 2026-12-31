@@ -2039,6 +2039,7 @@ impl Workbench {
             | Tag::FoldingRange { path, .. }
             | Tag::SemanticTokens { path, .. }
             | Tag::SemanticTokensDelta { path, .. }
+            | Tag::SemanticTokensRange { path, .. }
             | Tag::InlayHints { path, .. }
             | Tag::InlayHintResolve { path, .. }
             | Tag::CodeLenses { path, .. }

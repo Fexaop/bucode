@@ -152,7 +152,7 @@ DOCS = {}
 SEMANTIC_RESULTS = {}
 
 
-def semantic_token_data(text):
+def semantic_token_data(text, start_line=None, end_line=None):
     keywords = {
         "def", "return", "class", "if", "else", "for", "in",
         "import", "from", "as", "True", "False", "None",
@@ -162,6 +162,10 @@ def semantic_token_data(text):
     prev_line = 0
     prev_start = 0
     for li, line in enumerate(split_lines(text)):
+        if start_line is not None and li < start_line:
+            continue
+        if end_line is not None and li > end_line:
+            continue
         for match in pattern.finditer(line):
             word = match.group(0)
             modifier_mask = 0
@@ -533,6 +537,7 @@ def handle(msg):
                                 "tokenModifiers": ["declaration", "readonly", "deprecated"],
                             },
                             "full": {"delta": True},
+                            "range": True,
                         },
                         "executeCommandProvider": {"commands": ["mock.run"]},
                     },
@@ -1247,6 +1252,21 @@ def handle(msg):
                 "resultId": result_id,
                 "data": encoded,
             },
+        })
+        return
+
+    if method == "textDocument/semanticTokens/range":
+        log("request:textDocument/semanticTokens/range")
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        rng = params.get("range", {})
+        start_line = int(rng.get("start", {}).get("line", 0))
+        end_line = int(rng.get("end", {}).get("line", 0))
+        encoded = semantic_token_data(doc["text"], start_line, end_line)
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"data": encoded},
         })
         return
 

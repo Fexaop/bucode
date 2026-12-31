@@ -70,6 +70,7 @@ pub struct SemanticTokensCapability {
     pub token_modifiers: Vec<String>,
     pub full: bool,
     pub delta: bool,
+    pub range: bool,
 }
 
 impl SemanticTokensCapability {
@@ -107,12 +108,18 @@ fn semantic_tokens_capability(raw: Option<&Value>) -> SemanticTokensCapability {
         .and_then(|full| full.get("delta"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let range = match obj.get("range") {
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(Value::Object(_)) => true,
+        _ => false,
+    };
     SemanticTokensCapability {
         enabled: true,
         token_types: names("tokenTypes"),
         token_modifiers: names("tokenModifiers"),
         full,
         delta,
+        range,
     }
 }
 
@@ -878,6 +885,12 @@ pub enum LspRequestTag {
         path: PathBuf,
         version: u64,
         previous_result_id: String,
+    },
+    SemanticTokensRange {
+        path: PathBuf,
+        version: u64,
+        start_line: usize,
+        end_line: usize,
     },
     InlayHints {
         path: PathBuf,
@@ -4564,6 +4577,7 @@ mod tests {
         assert!(enabled.semantic_tokens.enabled);
         assert!(enabled.semantic_tokens.full);
         assert!(enabled.semantic_tokens.delta);
+        assert!(enabled.semantic_tokens.range);
         assert_eq!(enabled.semantic_tokens.type_name(1), Some("variable"));
         assert_eq!(enabled.semantic_tokens.type_name(9), None);
         assert_eq!(
@@ -4579,6 +4593,18 @@ mod tests {
         })));
         assert!(no_full.semantic_tokens.enabled);
         assert!(!no_full.semantic_tokens.full);
+        assert!(!no_full.semantic_tokens.range);
+
+        let range_only = ServerCapabilities::parse(Some(&json!({
+            "semanticTokensProvider": {
+                "legend": {"tokenTypes": ["keyword"], "tokenModifiers": []},
+                "full": false,
+                "range": {}
+            }
+        })));
+        assert!(range_only.semantic_tokens.enabled);
+        assert!(!range_only.semantic_tokens.full);
+        assert!(range_only.semantic_tokens.range);
     }
 
     #[test]

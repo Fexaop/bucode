@@ -26002,6 +26002,128 @@ fn lsp_semantic_tokens_overlay_and_refresh_for_new_versions() {
 }
 
 #[test]
+fn lsp_semantic_tokens_range_requests_for_large_documents() {
+    let dir = temp_dir("lsp-sem-range");
+    let file = dir.join("large.py");
+    let line_count = 4_200usize;
+    let mut text = String::with_capacity(line_count * 12);
+    for i in 0..line_count {
+        if i + 1 == line_count {
+            text.push_str("def alpha():\n");
+        } else {
+            text.push_str("value = 1\n");
+        }
+    }
+    std::fs::write(&file, text).unwrap();
+    let cfg = temp_config("lsp-sem-range");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        // Startup-opened documents do not spawn language servers on their own;
+        // saving queues the language demand like a normal edit/save workflow.
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let got_top = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0]
+                .semantic_tokens
+                .as_ref()
+                .is_some_and(|(v, spans)| {
+                    *v == wb.docs[0].doc.version
+                        && spans.iter().any(|s| {
+                            s.line == 0
+                                && s.kind == bucode::model::syntax::TokenKind::Variable
+                        })
+                })
+        });
+        assert!(
+            got_top,
+            "viewport semantic token range did not arrive; status={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line == "request:textDocument/semanticTokens/range"),
+            "large document did not use a semantic token range request: {:?}",
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            !wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.starts_with("request:textDocument/semanticTokens/full")),
+            "large document should not request full semantic tokens: {:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // Scroll and move the cursor to the end; a second range request covers
+        // the viewport and merges without dropping earlier lines.
+        let last_line = line_count - 1;
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(last_line, 0), false);
+            wb.docs[0].scroll_y = last_line as f32 * LINE_H;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let got_bottom = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0]
+                .semantic_tokens
+                .as_ref()
+                .is_some_and(|(v, spans)| {
+                    *v == wb.docs[0].doc.version
+                        && spans.iter().any(|s| {
+                            s.line == last_line
+                                && s.kind == bucode::model::syntax::TokenKind::Function
+                        })
+                })
+        });
+        assert!(
+            got_bottom,
+            "bottom semantic token range did not arrive; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        let range_requests = wb(&h, cx)
+            .lsp_output
+            .iter()
+            .filter(|line| line.as_str() == "request:textDocument/semanticTokens/range")
+            .count();
+        assert!(
+            range_requests >= 2,
+            "expected a new range request after scrolling: {:?}",
+            wb(&h, cx).lsp_output
+        );
+        let (_, spans) = wb(&h, cx).docs[0].semantic_tokens.as_ref().unwrap();
+        assert!(
+            spans.iter().any(|s| s.line == 0
+                && s.kind == bucode::model::syntax::TokenKind::Variable),
+            "earlier range tokens were dropped after merge"
+        );
+        assert!(
+            spans.iter().any(|s| s.line == last_line
+                && s.kind == bucode::model::syntax::TokenKind::Function),
+            "new range tokens were not merged"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn lsp_inlay_hints_and_code_lenses_apply_and_refresh() {
     let dir = temp_dir("lsp-inlay-lens");
     let file = dir.join("sample.py");

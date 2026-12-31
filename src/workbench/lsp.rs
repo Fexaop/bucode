@@ -62,6 +62,10 @@ const MAX_INLAY_TOOLTIP_BYTES: usize = 16 * 1024;
 const MAX_INLAY_TEXT_EDITS: usize = 64;
 const MAX_INLAY_EDIT_BYTES: usize = 16 * 1024;
 const HOVER_DEBOUNCE_MS: u64 = 300;
+/// Documents larger than this use `semanticTokens/range` requests for the
+/// visible viewport instead of materializing tokens for the whole file.
+const SEMANTIC_TOKENS_RANGE_LINES: usize = 4_000;
+const SEMANTIC_TOKENS_RANGE_PADDING: usize = 64;
 const SCROLLBAR_W: f32 = 14.0;
 const MINIMAP_W: f32 = 70.0;
 
@@ -688,7 +692,10 @@ impl Workbench {
     /// the overlay even if the document version did not change.
     fn on_lsp_refresh(&mut self, lang: Language, kind: LspRefreshKind) {
         match kind {
-            LspRefreshKind::SemanticTokens => self.lsp_semantic_tokens_requested = None,
+            LspRefreshKind::SemanticTokens => {
+                self.lsp_semantic_tokens_requested = None;
+                self.lsp_semantic_tokens_range_requested = None;
+            }
             LspRefreshKind::InlayHints => self.lsp_inlay_hints_requested = None,
             LspRefreshKind::CodeLenses => self.lsp_code_lenses_requested = None,
             LspRefreshKind::FoldingRanges => self.fold_ranges_requested = None,
@@ -969,6 +976,13 @@ impl Workbench {
             self.lsp_semantic_tokens_requested = None;
         }
         if self
+            .lsp_semantic_tokens_range_requested
+            .as_ref()
+            .is_some_and(|(p, _, _, _)| *p == key)
+        {
+            self.lsp_semantic_tokens_range_requested = None;
+        }
+        if self
             .lsp_inlay_hints_requested
             .as_ref()
             .is_some_and(|(p, _)| *p == key)
@@ -1202,6 +1216,7 @@ impl Workbench {
         self.color_requested = None;
         self.fold_ranges_requested = None;
         self.lsp_semantic_tokens_requested = None;
+        self.lsp_semantic_tokens_range_requested = None;
         self.lsp_inlay_hints_requested = None;
         self.lsp_code_lenses_requested = None;
         self.selection_chain = None;
@@ -1413,49 +1428,100 @@ impl Workbench {
             }
         }
 
-        // Semantic tokens: full or delta request, version keyed. Direct LSP
-        // tokens share the same overlay cache as extension-provider tokens.
+        // Semantic tokens: full/delta for small documents, viewport range
+        // requests for large or range-only servers. Direct LSP tokens share
+        // the same overlay cache as extension-provider tokens.
         if let Some(client) = self.lsp_clients.get(&lang).cloned() {
             let caps = client.capabilities();
+            let line_count = self.docs[idx].doc.line_count();
             if caps.semantic_tokens.enabled
-                && caps.semantic_tokens.full
-                && self.docs[idx].doc.line_count() <= crate::model::syntax::MAX_SYNTAX_LINES
-                && !self
-                    .lsp_semantic_tokens_requested
-                    .as_ref()
-                    .is_some_and(|(p, v)| *p == key && *v == version)
+                && line_count <= crate::model::syntax::MAX_SYNTAX_LINES
             {
-                let previous_result_id = if caps.semantic_tokens.delta
-                    && self.docs[idx].semantic_tokens_raw.is_some()
+                let use_range = caps.semantic_tokens.range
+                    && (!caps.semantic_tokens.full || line_count > SEMANTIC_TOKENS_RANGE_LINES);
+                if use_range {
+                    let last_line = line_count.saturating_sub(1);
+                    let cursor_line = self.docs[idx].doc.cursor().line.min(last_line);
+                    let first_visible = (self.docs[idx].scroll_y.max(0.0) / LINE_H).floor() as usize;
+                    let viewport_lines =
+                        ((self.geom.vp_h.max(0.0) / LINE_H).ceil() as usize).max(1);
+                    let start_line = first_visible
+                        .min(cursor_line)
+                        .saturating_sub(SEMANTIC_TOKENS_RANGE_PADDING);
+                    let end_line = (first_visible
+                        .max(cursor_line)
+                        .saturating_add(viewport_lines)
+                        .saturating_add(SEMANTIC_TOKENS_RANGE_PADDING))
+                    .min(last_line);
+                    let already_requested = self
+                        .lsp_semantic_tokens_range_requested
+                        .as_ref()
+                        .is_some_and(|(p, v, start, end)| {
+                            *p == key
+                                && *v == version
+                                && *start == start_line
+                                && *end == end_line
+                        });
+                    if !already_requested {
+                        let end_text = self.docs[idx].doc.line(end_line).into_owned();
+                        let end_character = utf16_col(&end_text, end_text.chars().count());
+                        client.request(
+                            "textDocument/semanticTokens/range",
+                            json!({
+                                "textDocument": { "uri": uri_from_path(&path) },
+                                "range": {
+                                    "start": { "line": start_line, "character": 0 },
+                                    "end": { "line": end_line, "character": end_character },
+                                },
+                            }),
+                            LspRequestTag::SemanticTokensRange {
+                                path: path.clone(),
+                                version,
+                                start_line,
+                                end_line,
+                            },
+                        );
+                        self.lsp_semantic_tokens_range_requested =
+                            Some((key.clone(), version, start_line, end_line));
+                    }
+                } else if caps.semantic_tokens.full
+                    && !self
+                        .lsp_semantic_tokens_requested
+                        .as_ref()
+                        .is_some_and(|(p, v)| *p == key && *v == version)
                 {
-                    self.docs[idx].semantic_tokens_result_id.clone()
-                } else {
-                    None
-                };
-                if let Some(previous_result_id) = previous_result_id {
-                    client.request(
-                        "textDocument/semanticTokens/full/delta",
-                        json!({
-                            "textDocument": { "uri": uri_from_path(&path) },
-                            "previousResultId": previous_result_id,
-                        }),
-                        LspRequestTag::SemanticTokensDelta {
-                            path: path.clone(),
-                            version,
-                            previous_result_id,
-                        },
-                    );
-                } else {
-                    client.request(
-                        "textDocument/semanticTokens/full",
-                        json!({ "textDocument": { "uri": uri_from_path(&path) } }),
-                        LspRequestTag::SemanticTokens {
-                            path: path.clone(),
-                            version,
-                        },
-                    );
+                    let previous_result_id = if caps.semantic_tokens.delta
+                        && self.docs[idx].semantic_tokens_raw.is_some()
+                    {
+                        self.docs[idx].semantic_tokens_result_id.clone()
+                    } else {
+                        None
+                    };
+                    if let Some(previous_result_id) = previous_result_id {
+                        client.request(
+                            "textDocument/semanticTokens/full/delta",
+                            json!({
+                                "textDocument": { "uri": uri_from_path(&path) },
+                                "previousResultId": previous_result_id,
+                            }),
+                            LspRequestTag::SemanticTokensDelta {
+                                path: path.clone(),
+                                version,
+                                previous_result_id,
+                            },
+                        );
+                    } else {
+                        client.request(
+                            "textDocument/semanticTokens/full",
+                            json!({ "textDocument": { "uri": uri_from_path(&path) } }),
+                            LspRequestTag::SemanticTokens {
+                                path: path.clone(),
+                                version,
+                            },
+                        );
+                    }
+                    self.lsp_semantic_tokens_requested = Some((key.clone(), version));
                 }
-                self.lsp_semantic_tokens_requested = Some((key.clone(), version));
             }
         }
 
@@ -5103,6 +5169,47 @@ impl Workbench {
                 );
                 let result_id = lsp_semantic_result_id(&value);
                 self.docs[idx].set_lsp_semantic_tokens(version, spans, raw, result_id);
+            }
+            LspRequestTag::SemanticTokensRange {
+                path,
+                version,
+                start_line,
+                end_line,
+            } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let lang = self.docs[idx].doc.language;
+                let Some(caps) = self
+                    .lsp_clients
+                    .get(&lang)
+                    .map(|client| client.capabilities().semantic_tokens)
+                else {
+                    return;
+                };
+                let Some(raw) = lsp_semantic_token_data(&value) else {
+                    return;
+                };
+                let spans = decode_lsp_semantic_tokens(
+                    &raw,
+                    &self.docs[idx].doc,
+                    &caps.token_types,
+                    &caps.token_modifiers,
+                );
+                self.docs[idx].merge_lsp_semantic_tokens_range(
+                    version, start_line, end_line, spans,
+                );
             }
             LspRequestTag::SemanticTokensDelta {
                 path,
