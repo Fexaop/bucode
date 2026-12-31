@@ -257,6 +257,9 @@ are reusable by debug/tasks/Git/extensions; headless tests pass.
 - Tree sorting, compact folders, hidden/exclude filters, file decorations from
   SCM/diagnostics/extension points.
 - Context menus derived from menu contributions.
+- Explorer Outline and Timeline footer views: active-document symbol outline
+  with click-to-jump, and per-file git history with parent-vs-working diffs.
+  (Implemented in `src/model/outline.rs` and `src/workbench/explorer_views.rs`.)
 
 ### 2.5 Status bar and title bar parity
 
@@ -420,8 +423,9 @@ TS/JS/JSON/Markdown/CSS/HTML/config files; no synchronous blocking on UI thread.
   discard, partial staging via diff, commit/amend, commit input history.
 - Branches/remotes/tags/stash: create/switch/merge/rebase/fetch/pull/push/abort/
   continue, conflict actions.
-- Diff/merge integration, quick diff/gutter changes, timeline/file history,
-  blame/inline blame.
+- Diff/merge integration, quick diff/gutter changes, blame/inline blame.
+  (Explorer Timeline file history and parent-vs-working diffs are implemented;
+  full graph view and inline blame remain.)
 - Multi-repository/multi-root workspaces, repository picker, decorations/badges.
 - SCM provider API boundary for extension providers (core UI only), commands and
   menus parity.
@@ -463,6 +467,8 @@ TS/JS/JSON/Markdown/CSS/HTML/config files; no synchronous blocking on UI thread.
 - Chat/secondary sidebar UI: participants, follow-ups, context, agents, tools,
   inline/terminal chat surfaces; depends on extension LM/chat track.
 - Output/Problems/Outline/Timeline/Call Hierarchy/Type Hierarchy views.
+  (Output, Problems, and Explorer Outline/Timeline footer views are implemented;
+  dedicated Call Hierarchy/Type Hierarchy panels remain.)
 
 ### 5.6 Remote workflows
 

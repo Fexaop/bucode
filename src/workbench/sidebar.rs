@@ -502,32 +502,7 @@ impl Workbench {
         }
         let ext_views = self.render_ext_explorer_views(cx);
         body = body.child(ext_views);
-        body = body.child(
-            div()
-                .class("sidebar-footer-sections")
-                .child(
-                    div()
-                        .id("explorer-outline")
-                        .class("section-header collapsed")
-                        .child(
-                            div()
-                                .class("chevron")
-                                .child(icons::icon(icons::CHEVRON_RIGHT)),
-                        )
-                        .child("Outline"),
-                )
-                .child(
-                    div()
-                        .id("explorer-timeline")
-                        .class("section-header collapsed")
-                        .child(
-                            div()
-                                .class("chevron")
-                                .child(icons::icon(icons::CHEVRON_RIGHT)),
-                        )
-                        .child("Timeline"),
-                ),
-        );
+        body = body.child(self.render_explorer_footer_sections(cx));
         body
     }
 
