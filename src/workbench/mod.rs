@@ -53,7 +53,7 @@ pub use output::{
 use crate::model::commands::{CommandGroup, canonical_command_id};
 use crate::model::document::{
     CaseTransform, DocumentChange, FindMatch, LineCommentMode, Position, Selection, TextDocument,
-    display_col, raw_col_for_display,
+    display_col_with_tab_size, raw_col_for_display_with_tab_size,
 };
 use crate::model::extension_state::ExtensionState;
 use crate::model::git::GitStatus;
@@ -223,6 +223,7 @@ impl OpenDoc {
             scope_cache: None,
             bracket_cache: None,
             word_wrap_override: None,
+            indent_override: None,
             wrap: None,
             wrap_key: None,
             fold_ranges: Vec::new(),
@@ -936,6 +937,9 @@ pub struct OpenDoc {
     /// Per-model transient word wrap override (`editor.action.toggleWordWrap`).
     /// `None` inherits `editor.wordWrap`; `Some(!setting)` temporarily inverts it.
     pub word_wrap_override: Option<bool>,
+    /// Per-document indentation chosen from the status picker. `None` follows
+    /// `editor.tabSize`/`editor.insertSpaces` and detection settings.
+    pub indent_override: Option<(usize, bool)>,
     /// Cached word-wrap/fold layout (None when wrapping is off, no folds are
     /// active, or the file is above the wrap line limit).
     pub wrap: Option<crate::model::viewmap::WrapLayout>,
@@ -1221,7 +1225,7 @@ pub fn compute_max_line_cols(doc: &TextDocument) -> usize {
     let mut max_disp = 0usize;
     for i in 0..doc.line_count().min(5000) {
         let line = doc.line(i);
-        let d = display_col(&line, doc.line_len(i));
+        let d = display_col_with_tab_size(&line, doc.line_len(i), doc.tab_size);
         if d > max_disp {
             max_disp = d;
         }
@@ -1250,6 +1254,7 @@ pub enum PaletteMode {
     DebugConfigs,
     DebugInputPick,
     ReopenWith,
+    Indent,
     QuickPick,
 }
 
@@ -1375,6 +1380,17 @@ pub enum PalettePayload {
         path: PathBuf,
         view_type: String,
     },
+    IndentAction(IndentAction),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndentAction {
+    Spaces,
+    Tabs,
+    ConvertToSpaces,
+    ConvertToTabs,
+    Detect,
+    TabSize(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3485,6 +3501,7 @@ impl Workbench {
         open.wrap_key = None;
         open.backup_version = open.doc.dirty.then_some(open.doc.version);
         self.docs[idx] = open;
+        self.apply_indent_settings_to_doc(idx);
         if lsp_active {
             self.lsp_did_open(idx);
         }
@@ -3809,6 +3826,7 @@ impl Workbench {
             Ok(doc) => {
                 let idx = self.docs.len();
                 self.docs.push(OpenDoc::fresh(doc, 0.0, 0.0, None));
+                self.apply_indent_settings_to_doc(idx);
                 self.active = Some(idx);
                 self.active_webview = None;
                 self.settings_open = false;
@@ -3840,7 +3858,9 @@ impl Workbench {
         let doc = TextDocument::empty();
         let untitled = Some(format!("Untitled-{}", self.untitled_counter));
         self.docs.push(OpenDoc::fresh(doc, 0.0, 0.0, untitled));
-        self.active = Some(self.docs.len() - 1);
+        let new_idx = self.docs.len() - 1;
+        self.apply_indent_settings_to_doc(new_idx);
+        self.active = Some(new_idx);
         self.active_webview = None;
         self.settings_open = false;
         self.keybindings_open = false;
@@ -4749,6 +4769,7 @@ impl Workbench {
         self.sync_navigation_location(navigation::NavReason::Normal);
         let idx = self.docs.len();
         self.docs.push(open);
+        self.apply_indent_settings_to_doc(idx);
         self.active = Some(idx);
         self.active_webview = None;
         self.settings_open = false;
@@ -6377,6 +6398,7 @@ impl Workbench {
                 Ok(doc) => {
                     let idx = self.docs.len();
                     self.docs.push(OpenDoc::fresh(doc, 0.0, 0.0, None));
+                    self.apply_indent_settings_to_doc(idx);
                     idx
                 }
                 Err(e) => {
@@ -7042,6 +7064,30 @@ impl Workbench {
                 }
                 self.ensure_cursor_visible();
                 self.lsp_after_editor_edit(None, cx);
+            }
+            "edit.indent_using_spaces" => {
+                self.set_active_indentation_choice(None, Some(true));
+            }
+            "edit.indent_using_tabs" => {
+                self.set_active_indentation_choice(None, Some(false));
+            }
+            "edit.change_tab_display_size" => {
+                self.open_palette(PaletteMode::Indent);
+            }
+            "edit.convert_indentation_to_spaces" => {
+                let changed = self.convert_active_indentation(true);
+                if changed {
+                    self.lsp_after_editor_edit(None, cx);
+                }
+            }
+            "edit.convert_indentation_to_tabs" => {
+                let changed = self.convert_active_indentation(false);
+                if changed {
+                    self.lsp_after_editor_edit(None, cx);
+                }
+            }
+            "edit.detect_indentation" => {
+                self.detect_active_indentation();
             }
             "edit.move_line_up" => {
                 self.multi_move_lines(false);
@@ -8163,6 +8209,101 @@ impl Workbench {
             .unwrap_or(base)
     }
 
+    /// Resolve an integer setting for one document, honoring language overrides.
+    pub fn doc_usize_setting(&self, idx: usize, key: &str, base: usize) -> usize {
+        self.doc_language_id(idx)
+            .and_then(|lang| self.settings.language_usize(lang, key))
+            .unwrap_or(base)
+    }
+
+    /// Apply editor indentation options (and optional content detection) to a
+    /// document, then refresh display-width caches that depend on tab stops.
+    pub fn apply_indent_settings_to_doc(&mut self, idx: usize) {
+        let Some(open) = self.docs.get_mut(idx) else {
+            return;
+        };
+        if let Some((tab_size, insert_spaces)) = open.indent_override {
+            open.doc.set_indentation(tab_size, insert_spaces);
+        } else {
+            let language = open.doc.language.lsp_id();
+            let tab_size = language
+                .and_then(|lang| self.settings.language_usize(lang, "editor.tabSize"))
+                .unwrap_or(self.settings.tab_size)
+                .clamp(1, crate::model::document::MAX_TAB_SIZE);
+            let insert_spaces = language
+                .and_then(|lang| self.settings.language_bool(lang, "editor.insertSpaces"))
+                .unwrap_or(self.settings.insert_spaces);
+            let detect = language
+                .and_then(|lang| self.settings.language_bool(lang, "editor.detectIndentation"))
+                .unwrap_or(self.settings.detect_indentation);
+            open.doc.set_indentation(tab_size, insert_spaces);
+            if detect {
+                open.doc.detect_indentation();
+            }
+        }
+        open.wrap_key = None;
+        open.minimap = None;
+        open.refresh_max_line_cols();
+    }
+
+    /// Re-apply indentation settings to every open document after config reload.
+    pub fn apply_indent_settings_to_all_docs(&mut self) {
+        for idx in 0..self.docs.len() {
+            self.apply_indent_settings_to_doc(idx);
+        }
+    }
+
+    /// Apply an explicit indentation choice to the active document and keep it
+    /// for the lifetime of that buffer (matching the status bar picker).
+    pub(crate) fn set_active_indentation_choice(
+        &mut self,
+        tab_size: Option<usize>,
+        insert_spaces: Option<bool>,
+    ) {
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
+        let size = tab_size
+            .unwrap_or(open.doc.tab_size)
+            .clamp(1, crate::model::document::MAX_TAB_SIZE);
+        let spaces = insert_spaces.unwrap_or(open.doc.insert_spaces);
+        open.doc.set_indentation(size, spaces);
+        open.indent_override = Some((size, spaces));
+        open.wrap_key = None;
+        open.minimap = None;
+        open.refresh_max_line_cols();
+        self.ensure_cursor_visible();
+    }
+
+    /// Convert the active document's leading indentation in one undoable edit.
+    pub(crate) fn convert_active_indentation(&mut self, to_spaces: bool) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        let size = open.doc.tab_size;
+        let changed = open.doc.convert_indentation(to_spaces);
+        open.doc.set_indentation(size, to_spaces);
+        open.indent_override = Some((size, to_spaces));
+        open.wrap_key = None;
+        open.minimap = None;
+        open.refresh_max_line_cols();
+        self.ensure_cursor_visible();
+        changed
+    }
+
+    /// Detect indentation from the active document's contents and remember it.
+    pub(crate) fn detect_active_indentation(&mut self) {
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
+        open.doc.detect_indentation();
+        open.indent_override = Some((open.doc.tab_size, open.doc.insert_spaces));
+        open.wrap_key = None;
+        open.minimap = None;
+        open.refresh_max_line_cols();
+        self.ensure_cursor_visible();
+    }
+
     /// Whether the given document currently wraps, including a transient
     /// per-model override from Toggle Word Wrap and language overrides.
     pub fn doc_word_wrap(&self, idx: usize) -> bool {
@@ -9096,7 +9237,7 @@ impl Workbench {
         let line_count = open.doc.line_count();
         let line = raw_row.clamp(0.0, (line_count.saturating_sub(1)) as f32) as usize;
         let line_str = open.doc.line(line);
-        let col = raw_col_for_display(&line_str, target_disp);
+        let col = raw_col_for_display_with_tab_size(&line_str, target_disp, open.doc.tab_size);
         Some(Position::new(line, col))
     }
 
@@ -9127,7 +9268,7 @@ impl Workbench {
             }
             open.scroll_y = open.scroll_y.max(0.0);
             let text_w = (vp_w - gutter - TEXT_PAD - 14.0).max(40.0);
-            let disp = display_col(&open.doc.line(cursor.line), cursor.col);
+            let disp = display_col_with_tab_size(&open.doc.line(cursor.line), cursor.col, open.doc.tab_size);
             if disp > open.max_line_cols {
                 open.max_line_cols = disp;
             }
@@ -9969,6 +10110,7 @@ impl Workbench {
     pub(super) fn persist_user_setting(&mut self, key: &str, value: Value) -> bool {
         match crate::model::settings::write_user_setting(&self.config_dir, key, value) {
             Ok(()) => {
+                self.apply_indent_settings_to_all_docs();
                 if let Some(host) = &self.exthost {
                     host.update_settings(crate::model::settings::raw_settings(
                         &self.config_dir,
@@ -10009,6 +10151,7 @@ impl Workbench {
         let (settings, mut warnings) =
             Settings::load(&self.config_dir, self.workspace.root.as_deref());
         self.settings = settings;
+        self.apply_indent_settings_to_all_docs();
         let (user_bindings, user_warnings) =
             Self::parse_user_keybindings(&user_keybindings_path(&self.config_dir));
         self.keymap_user_bindings = user_bindings;
@@ -10605,6 +10748,7 @@ impl Workbench {
                     active = active.min(docs.len() - 1);
                     self.docs = docs;
                     self.active = Some(active);
+                    self.apply_indent_settings_to_all_docs();
                 }
             }
         }

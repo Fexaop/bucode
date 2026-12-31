@@ -28215,3 +28215,77 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn indentation_settings_status_picker_commands_and_settings_ui() {
+    let dir = temp_dir("indentation-settings");
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "fn a() {\n\tx\n}\n").unwrap();
+    let cfg = temp_config("indentation-settings");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "editor.tabSize": 2, "editor.insertSpaces": false, "editor.detectIndentation": false }"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.tab_size, 2);
+            assert!(!wb.docs[0].doc.insert_spaces);
+            assert_eq!(wb.docs[0].doc.indent_label(), "Tab Size: 2");
+        }
+        let indent = cx.element_bounds(w, "status-indent").expect("status indent item");
+        cx.simulate_click(w, indent.origin.x + 8.0, indent.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(
+                matches!(&wb.overlay, Overlay::Palette(state) if state.mode == PaletteMode::Indent),
+                "status indent click should open the indentation picker"
+            );
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.indent_using_spaces", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].doc.insert_spaces);
+            assert_eq!(wb.docs[0].doc.indent_label(), "Spaces: 2");
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.convert_indentation_to_spaces", window, cx);
+        });
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "fn a() {\n  x\n}\n");
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.convert_indentation_to_tabs", window, cx);
+        });
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "fn a() {\n\tx\n}\n");
+
+        // Settings UI exposes the indentation controls and writes the selected scope.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("preferences.open_settings_ui", window, cx);
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "settings-row-tab-size").is_some());
+        assert!(cx.element_bounds(w, "settings-row-insert-spaces").is_some());
+        assert!(cx.element_bounds(w, "settings-row-detect-indentation").is_some());
+        let row = cx.element_bounds(w, "settings-row-detect-indentation").unwrap();
+        cx.simulate_click(w, row.origin.x + 80.0, row.origin.y + 16.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).settings.detect_indentation);
+        let user_text = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(
+            user_text.contains("\"editor.detectIndentation\": false"),
+            "{user_text}"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

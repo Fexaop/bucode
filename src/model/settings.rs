@@ -183,6 +183,12 @@ pub struct Settings {
     pub icon_theme: String,
     /// `editor.wordWrap`: render long lines folded to the viewport width.
     pub word_wrap: bool,
+    /// `editor.tabSize`: spaces per indentation level and tab stop.
+    pub tab_size: usize,
+    /// `editor.insertSpaces`: insert spaces instead of tabs for indentation.
+    pub insert_spaces: bool,
+    /// `editor.detectIndentation`: infer indent style/size from file contents.
+    pub detect_indentation: bool,
     /// `editor.minimap.enabled`: draw the minimap column.
     pub minimap: bool,
     /// `editor.lineNumbers`: show the gutter.
@@ -248,6 +254,9 @@ impl Default for Settings {
             color_theme: Theme::Dark.name().to_string(),
             icon_theme: "Bucode Classic".to_string(),
             word_wrap: false,
+            tab_size: crate::model::document::DEFAULT_TAB_SIZE,
+            insert_spaces: true,
+            detect_indentation: true,
             minimap: true,
             line_numbers: true,
             breadcrumbs: true,
@@ -529,6 +538,14 @@ impl Settings {
         }
     }
 
+    /// Resolve a positive integer setting override for a language.
+    pub fn language_usize(&self, language_id: &str, key: &str) -> Option<usize> {
+        let value = self.language_value(language_id, key)?;
+        value
+            .as_u64()
+            .map(|n| n.clamp(1, crate::model::document::MAX_TAB_SIZE as u64) as usize)
+    }
+
     fn apply_value(&mut self, v: &Value, warnings: &mut Vec<String>) {
         if let Some(val) = Self::lookup(v, &["workbench.colorTheme", "theme"]) {
             match val.as_str() {
@@ -570,6 +587,38 @@ impl Settings {
                     self.word_wrap
                 }
             };
+        }
+        if let Some(val) = Self::lookup(v, &["editor.tabSize", "tabSize", "tab_size"]) {
+            match val.as_u64() {
+                Some(n) if (1..=crate::model::document::MAX_TAB_SIZE as u64).contains(&n) => {
+                    self.tab_size = n as usize;
+                }
+                _ => warnings.push(format!(
+                    "editor.tabSize: expected an integer between 1 and {}",
+                    crate::model::document::MAX_TAB_SIZE
+                )),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.insertSpaces", "insertSpaces", "insert_spaces"]) {
+            if let Some(b) = val.as_bool() {
+                self.insert_spaces = b;
+            } else {
+                warnings.push("editor.insertSpaces: expected a boolean".into());
+            }
+        }
+        if let Some(val) = Self::lookup(
+            v,
+            &[
+                "editor.detectIndentation",
+                "detectIndentation",
+                "detect_indentation",
+            ],
+        ) {
+            if let Some(b) = val.as_bool() {
+                self.detect_indentation = b;
+            } else {
+                warnings.push("editor.detectIndentation: expected a boolean".into());
+            }
         }
         if let Some(val) = Self::lookup(v, &["editor.minimap.enabled", "minimap"]) {
             if let Some(b) = val.as_bool() {
@@ -783,6 +832,22 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
     (
         "editor.wordWrap",
         &["editor.wordWrap", "wordWrap", "word_wrap"],
+    ),
+    (
+        "editor.tabSize",
+        &["editor.tabSize", "tabSize", "tab_size"],
+    ),
+    (
+        "editor.insertSpaces",
+        &["editor.insertSpaces", "insertSpaces", "insert_spaces"],
+    ),
+    (
+        "editor.detectIndentation",
+        &[
+            "editor.detectIndentation",
+            "detectIndentation",
+            "detect_indentation",
+        ],
     ),
     ("editor.minimap.enabled", &["editor.minimap.enabled", "minimap"]),
     (

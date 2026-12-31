@@ -27,6 +27,8 @@ use super::syntax::{
 
 pub const TAB_WIDTH: usize = 4;
 pub const INDENT: &str = "    ";
+pub const DEFAULT_TAB_SIZE: usize = 4;
+pub const MAX_TAB_SIZE: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Position {
@@ -251,6 +253,10 @@ pub struct TextDocument {
     snippet: Option<ActiveSnippet>,
     /// Active LSP linked-editing ranges mirrored while typing.
     linked_edit: Option<LinkedEditState>,
+    /// Effective `editor.tabSize` for this buffer.
+    pub tab_size: usize,
+    /// Effective `editor.insertSpaces` for this buffer.
+    pub insert_spaces: bool,
 }
 
 fn normalize_newlines_cow(text: &str) -> Cow<'_, str> {
@@ -353,16 +359,22 @@ pub fn char_col_from_utf16(line: &str, utf16: u32) -> usize {
 
 /// Display column of a character column, expanding tabs to the next tab stop.
 pub fn display_col(line: &str, raw_col: usize) -> usize {
+    display_col_with_tab_size(line, raw_col, TAB_WIDTH)
+}
+
+/// Display column of a character column using the document's tab size.
+pub fn display_col_with_tab_size(line: &str, raw_col: usize, tab_size: usize) -> usize {
     if line.is_ascii() && !line.as_bytes().contains(&b'\t') {
         return raw_col.min(line.len());
     }
+    let tab_size = tab_size.max(1);
     let mut disp = 0;
     for (i, ch) in line.chars().enumerate() {
         if i >= raw_col {
             break;
         }
         if ch == '\t' {
-            disp += TAB_WIDTH - (disp % TAB_WIDTH);
+            disp += tab_size - (disp % tab_size);
         } else {
             disp += 1;
         }
@@ -372,13 +384,23 @@ pub fn display_col(line: &str, raw_col: usize) -> usize {
 
 /// Nearest character column for a target display column.
 pub fn raw_col_for_display(line: &str, target_disp: usize) -> usize {
+    raw_col_for_display_with_tab_size(line, target_disp, TAB_WIDTH)
+}
+
+/// Nearest character column for a target display column using `tab_size`.
+pub fn raw_col_for_display_with_tab_size(
+    line: &str,
+    target_disp: usize,
+    tab_size: usize,
+) -> usize {
     if line.is_ascii() && !line.as_bytes().contains(&b'\t') {
         return target_disp.min(line.len());
     }
+    let tab_size = tab_size.max(1);
     let mut disp = 0;
     for (i, ch) in line.chars().enumerate() {
         let w = if ch == '\t' {
-            TAB_WIDTH - (disp % TAB_WIDTH)
+            tab_size - (disp % tab_size)
         } else {
             1
         };
@@ -403,6 +425,15 @@ pub fn expand_tabs(text: &str, start_disp: usize) -> String {
 /// Expand tabs and also return the display width of the result, avoiding a
 /// second pass over the expanded text in hot rendering loops.
 pub(crate) fn expand_tabs_with_width(text: &str, start_disp: usize) -> (String, usize) {
+    expand_tabs_with_width_and_tab_size(text, start_disp, TAB_WIDTH)
+}
+
+/// Expand tabs with an explicit tab stop width.
+pub(crate) fn expand_tabs_with_width_and_tab_size(
+    text: &str,
+    start_disp: usize,
+    tab_size: usize,
+) -> (String, usize) {
     if memchr::memchr(b'\t', text.as_bytes()).is_none() {
         let width = if text.is_ascii() {
             text.len()
@@ -411,11 +442,12 @@ pub(crate) fn expand_tabs_with_width(text: &str, start_disp: usize) -> (String, 
         };
         return (text.to_string(), start_disp + width);
     }
+    let tab_size = tab_size.max(1);
     let mut out = String::with_capacity(text.len());
     let mut disp = start_disp;
     for ch in text.chars() {
         if ch == '\t' {
-            let w = TAB_WIDTH - (disp % TAB_WIDTH);
+            let w = tab_size - (disp % tab_size);
             for _ in 0..w {
                 out.push(' ');
             }
@@ -482,13 +514,13 @@ fn builtin_bracket_pairs() -> &'static [(String, String)] {
     &BUILTIN_BRACKET_PAIRS
 }
 
-fn outdent_indent(leading: &str) -> String {
+fn outdent_indent_width(leading: &str, tab_size: usize) -> String {
     if let Some(rest) = leading.strip_suffix('\t') {
         return rest.to_string();
     }
     let mut out = leading.to_string();
     let mut removed = 0usize;
-    while removed < TAB_WIDTH && out.ends_with(' ') {
+    while removed < tab_size.max(1) && out.ends_with(' ') {
         out.pop();
         removed += 1;
     }
@@ -968,6 +1000,184 @@ impl TextDocument {
             changes: Vec::new(),
             snippet: None,
             linked_edit: None,
+            tab_size: DEFAULT_TAB_SIZE,
+            insert_spaces: true,
+        }
+    }
+
+    /// Current indentation unit for Enter/Tab insertion (`editor.insertSpaces`,
+    /// `editor.tabSize`).
+    pub fn indent_unit(&self) -> String {
+        if self.insert_spaces {
+            " ".repeat(self.tab_size.max(1))
+        } else {
+            "\t".to_string()
+        }
+    }
+
+    /// Apply editor indentation options without modifying the buffer.
+    pub fn set_indentation(&mut self, tab_size: usize, insert_spaces: bool) {
+        self.tab_size = tab_size.clamp(1, MAX_TAB_SIZE);
+        self.insert_spaces = insert_spaces;
+    }
+
+    /// Infer indentation from the first non-empty lines, matching the common
+    /// VS Code detection behavior: tab-indented files use tabs; space-indented
+    /// files use spaces with the indentation step guessed from leading widths.
+    /// Returns true when the effective indentation changed.
+    pub fn detect_indentation(&mut self) -> bool {
+        let mut tab_lines = 0usize;
+        let mut space_levels: Vec<usize> = Vec::new();
+        let limit = self.line_count().min(2000);
+        for i in 0..limit {
+            let line = self.line(i);
+            let trimmed = line.trim_start_matches([' ', '\t']);
+            if trimmed.is_empty() || trimmed.len() == line.len() {
+                continue;
+            }
+            let prefix = &line[..line.len() - trimmed.len()];
+            if prefix.as_bytes().contains(&b'\t') {
+                tab_lines += 1;
+            } else if prefix.as_bytes().contains(&b' ') {
+                space_levels.push(prefix.chars().count());
+            }
+        }
+        let space_lines = space_levels.len();
+        if tab_lines == 0 && space_lines == 0 {
+            return false;
+        }
+        let insert_spaces = space_lines >= tab_lines;
+        let tab_size = if insert_spaces {
+            fn gcd(mut a: usize, mut b: usize) -> usize {
+                while b != 0 {
+                    let r = a % b;
+                    a = b;
+                    b = r;
+                }
+                a
+            }
+            let mut step = 0usize;
+            let mut prev: Option<usize> = None;
+            for level in &space_levels {
+                if let Some(p) = prev {
+                    let diff = level.abs_diff(p);
+                    if diff > 0 && diff <= MAX_TAB_SIZE {
+                        step = if step == 0 { diff } else { gcd(step, diff) };
+                    }
+                }
+                prev = Some(*level);
+            }
+            if step == 0 {
+                step = space_levels
+                    .iter()
+                    .copied()
+                    .find(|n| (2..=MAX_TAB_SIZE).contains(n))
+                    .unwrap_or(DEFAULT_TAB_SIZE);
+            }
+            step.clamp(1, MAX_TAB_SIZE)
+        } else {
+            self.tab_size
+        };
+        let changed = self.insert_spaces != insert_spaces || self.tab_size != tab_size;
+        self.tab_size = tab_size;
+        self.insert_spaces = insert_spaces;
+        changed
+    }
+
+    /// Convert leading indentation between spaces and tabs in one undoable edit.
+    /// Tabs expand to their visual tab stops; tabs are formed from full
+    /// `tab_size` columns with any remainder kept as spaces.
+    pub fn convert_indentation(&mut self, to_spaces: bool) -> bool {
+        let tab_size = self.tab_size.max(1);
+        let line_count = self.line_count();
+        let mut edits: Vec<(Position, Position, String)> = Vec::new();
+        for line_idx in 0..line_count {
+            let line = self.line(line_idx);
+            let trimmed = line.trim_start_matches([' ', '\t']);
+            if trimmed.len() == line.len() {
+                continue;
+            }
+            let prefix = &line[..line.len() - trimmed.len()];
+            let converted = if to_spaces {
+                let mut out = String::with_capacity(prefix.len() * tab_size);
+                let mut col = 0usize;
+                for ch in prefix.chars() {
+                    if ch == '\t' {
+                        let width = tab_size - (col % tab_size);
+                        for _ in 0..width {
+                            out.push(' ');
+                        }
+                        col += width;
+                    } else {
+                        out.push(' ');
+                        col += 1;
+                    }
+                }
+                out
+            } else {
+                let mut col = 0usize;
+                for ch in prefix.chars() {
+                    if ch == '\t' {
+                        col += tab_size - (col % tab_size);
+                    } else {
+                        col += 1;
+                    }
+                }
+                let mut out = "\t".repeat(col / tab_size);
+                out.push_str(&" ".repeat(col % tab_size));
+                out
+            };
+            if converted != prefix {
+                let old_len = prefix.chars().count();
+                let new_len = converted.chars().count();
+                edits.push((
+                    Position::new(line_idx, 0),
+                    Position::new(line_idx, old_len),
+                    converted,
+                ));
+                let _ = new_len;
+            }
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        let original = self.selection;
+        let mut diffs: Vec<(usize, usize, isize)> = Vec::with_capacity(edits.len());
+        for (start, end, text) in &edits {
+            diffs.push((
+                start.line,
+                end.col,
+                text.chars().count() as isize - end.col as isize,
+            ));
+        }
+        let map_pos = |pos: Position| -> Position {
+            for &(line, old_len, delta) in &diffs {
+                if pos.line == line {
+                    let new_col = if pos.col >= old_len {
+                        (pos.col as isize + delta).max(0) as usize
+                    } else {
+                        pos.col.min((old_len as isize + delta).max(0) as usize)
+                    };
+                    return Position::new(pos.line, new_col);
+                }
+            }
+            pos
+        };
+        let selection_after =
+            Selection::between(map_pos(original.anchor), map_pos(original.cursor));
+        let refs: Vec<(Position, Position, &str)> = edits
+            .iter()
+            .map(|(start, end, text)| (*start, *end, text.as_str()))
+            .collect();
+        self.apply_edits_atomic(&refs, selection_after)
+    }
+
+    /// Status-bar indentation label reflecting the effective options.
+    pub fn indent_label(&self) -> String {
+        if self.insert_spaces {
+            format!("Spaces: {}", self.tab_size)
+        } else {
+            format!("Tab Size: {}", self.tab_size)
         }
     }
 
@@ -4070,13 +4280,17 @@ impl TextDocument {
     /// Indent the selected lines (or the current line), matching VS Code's
     /// Indent Line command. Returns true when the buffer changed.
     pub fn indent_lines(&mut self) -> bool {
-        self.shift_lines(false, TAB_WIDTH, TAB_WIDTH, true, true)
+        let tab_size = self.tab_size.max(1);
+        let insert_spaces = self.insert_spaces;
+        self.shift_lines(false, tab_size, tab_size, insert_spaces, true)
     }
 
     /// Outdent the selected lines (or the current line), matching VS Code's
     /// Outdent Line command. Returns true when the buffer changed.
     pub fn outdent_lines(&mut self) -> bool {
-        self.shift_lines(true, TAB_WIDTH, TAB_WIDTH, true, true)
+        let tab_size = self.tab_size.max(1);
+        let insert_spaces = self.insert_spaces;
+        self.shift_lines(true, tab_size, tab_size, insert_spaces, true)
     }
 
     fn shift_enter_action(
@@ -5301,14 +5515,16 @@ impl TextDocument {
                         (indent, String::new(), Position::new(s.line + 1, col))
                     }
                     IndentAction::Indent => {
+                        let unit = self.indent_unit();
                         let indent =
-                            trim_indent_chars(format!("{leading}{INDENT}"), action.remove_text);
+                            trim_indent_chars(format!("{leading}{unit}"), action.remove_text);
                         let col = indent.chars().count() + append.chars().count();
                         (indent, String::new(), Position::new(s.line + 1, col))
                     }
                     IndentAction::IndentOutdent => {
+                        let unit = self.indent_unit();
                         let indent =
-                            trim_indent_chars(format!("{leading}{INDENT}"), action.remove_text);
+                            trim_indent_chars(format!("{leading}{unit}"), action.remove_text);
                         let col = indent.chars().count() + append.chars().count();
                         (
                             indent,
@@ -5317,8 +5533,10 @@ impl TextDocument {
                         )
                     }
                     IndentAction::Outdent => {
-                        let indent =
-                            trim_indent_chars(outdent_indent(&leading), action.remove_text);
+                        let indent = trim_indent_chars(
+                            outdent_indent_width(&leading, self.tab_size.max(1)),
+                            action.remove_text,
+                        );
                         let col = indent.chars().count() + append.chars().count();
                         (indent, String::new(), Position::new(s.line + 1, col))
                     }
@@ -5422,7 +5640,7 @@ impl TextDocument {
                     .as_ref()
                     .is_some_and(|re| re.is_match(line_text));
                 let base = if decrease {
-                    outdent_indent(&leading)
+                    outdent_indent_width(&leading, self.tab_size.max(1))
                 } else {
                     leading
                 };
@@ -5435,7 +5653,7 @@ impl TextDocument {
         };
 
         let first_indent = if extra {
-            format!("{base_indent}{INDENT}")
+            format!("{base_indent}{}", self.indent_unit())
         } else {
             base_indent.clone()
         };
@@ -5731,8 +5949,10 @@ impl TextDocument {
         true
     }
 
-    /// Tab: indent the selected lines, or insert spaces at the cursor.
+    /// Tab: indent the selected lines, or insert the indentation unit at the cursor.
     pub fn indent(&mut self) {
+        let unit = self.indent_unit();
+        let unit_width = unit.chars().count();
         if let Some((s, e)) = self.selected_range() {
             if e.line > s.line {
                 let first = s.line;
@@ -5745,12 +5965,12 @@ impl TextDocument {
                 let old = self.slice(start, end);
                 let new: String = old
                     .split('\n')
-                    .map(|l| format!("{INDENT}{l}"))
+                    .map(|l| format!("{unit}{l}"))
                     .collect::<Vec<_>>()
                     .join("\n");
                 let shift = |p: Position| -> Position {
                     if p.line >= first && p.line <= last {
-                        Position::new(p.line, p.col + INDENT.len())
+                        Position::new(p.line, p.col + unit_width)
                     } else {
                         p
                     }
@@ -5767,7 +5987,7 @@ impl TextDocument {
                 return;
             }
         }
-        self.insert_text(INDENT);
+        self.insert_text(&unit);
     }
 
     /// Shift+Tab: remove one indent level from the selected lines (or current).
@@ -5788,6 +6008,7 @@ impl TextDocument {
         let start = Position::new(first, 0);
         let end = Position::new(last, self.line_len(last));
         let old = self.slice(start, end);
+        let tab_size = self.tab_size.max(1);
         let mut removed_per_line = Vec::new();
         let new: Vec<String> = old
             .split('\n')
@@ -5796,7 +6017,7 @@ impl TextDocument {
                     removed_per_line.push(1);
                     rest.to_string()
                 } else {
-                    let spaces = l.chars().take_while(|c| *c == ' ').count().min(TAB_WIDTH);
+                    let spaces = l.chars().take_while(|c| *c == ' ').count().min(tab_size);
                     removed_per_line.push(spaces);
                     l.chars().skip(spaces).collect()
                 }
@@ -9812,6 +10033,104 @@ mod tests {
         m.type_char('x');
         assert_eq!(m.text(), "foo fxoo");
         assert!(!m.linked_editing_active());
+    }
+
+
+    #[test]
+    fn indentation_settings_drive_tab_and_newline_insertion() {
+        let mut d = TextDocument::from_text(Some(PathBuf::from("a.rs")), "fn main() {");
+        d.set_indentation(2, true);
+        d.set_cursor(Position::new(0, 11), false);
+        d.insert_newline();
+        assert_eq!(d.text(), "fn main() {\n  ");
+        assert_eq!(d.cursor(), Position::new(1, 2));
+
+        let mut tabs = TextDocument::from_text(Some(PathBuf::from("a.rs")), "fn main() {}");
+        tabs.set_indentation(3, false);
+        tabs.set_cursor(Position::new(0, 11), false);
+        tabs.insert_newline();
+        assert_eq!(tabs.text(), "fn main() {\n\t\n}");
+        assert_eq!(tabs.cursor(), Position::new(1, 1));
+
+        let mut u = doc("abc");
+        u.set_indentation(2, true);
+        u.set_cursor(Position::new(0, 3), false);
+        u.indent();
+        assert_eq!(u.text(), "abc  ");
+        u.set_indentation(8, false);
+        u.indent();
+        assert_eq!(u.text(), "abc  \t");
+    }
+
+    #[test]
+    fn indentation_detection_infers_spaces_and_tabs() {
+        let mut spaces = doc("fn a() {\n    x\n        y\n    z\n}\n");
+        spaces.set_indentation(2, false);
+        assert!(spaces.detect_indentation());
+        assert_eq!((spaces.tab_size, spaces.insert_spaces), (4, true));
+        let mut two = doc("a\n  b\n    c\n");
+        assert!(two.detect_indentation());
+        assert_eq!((two.tab_size, two.insert_spaces), (2, true));
+        let mut tabs = doc("a\n\tb\n\t\tc\n\n   \n");
+        assert!(tabs.detect_indentation());
+        assert_eq!((tabs.tab_size, tabs.insert_spaces), (4, false));
+        let mut empty = doc("\n\n");
+        assert!(!empty.detect_indentation());
+        assert_eq!((empty.tab_size, empty.insert_spaces), (4, true));
+        // Already-matching settings report no change.
+        let mut same = doc("\tindented\n");
+        same.set_indentation(4, false);
+        assert!(!same.detect_indentation());
+    }
+
+    #[test]
+    fn indentation_conversion_updates_leading_whitespace_in_one_undo_step() {
+        let mut d = doc("fn a() {\n\tif x {\n\t  y\n\t}\n}\n");
+        d.set_indentation(4, false);
+        assert!(d.convert_indentation(true));
+        assert_eq!(d.text(), "fn a() {\n    if x {\n      y\n    }\n}\n");
+        assert!(d.undo());
+        assert_eq!(d.text(), "fn a() {\n\tif x {\n\t  y\n\t}\n}\n");
+        assert!(d.redo());
+        assert!(d.convert_indentation(false));
+        assert_eq!(d.text(), "fn a() {\n\tif x {\n\t  y\n\t}\n}\n");
+        // Conversion is a no-op when already in the target style.
+        assert!(!d.convert_indentation(false));
+        let mut spaces = doc("  a\n    b\n");
+        assert!(!spaces.convert_indentation(true));
+    }
+
+    #[test]
+    fn indent_and_outdent_lines_respect_document_options() {
+        let mut d = doc("a\nb");
+        d.set_indentation(2, true);
+        d.set_selection(Position::new(0, 0), Position::new(1, 1));
+        assert!(d.indent_lines());
+        assert_eq!(d.text(), "  a\n  b");
+        assert!(d.outdent_lines());
+        assert_eq!(d.text(), "a\nb");
+        d.set_indentation(3, false);
+        d.set_cursor(Position::new(0, 0), false);
+        assert!(d.indent_lines());
+        assert_eq!(d.text(), "\ta\nb");
+        d.set_cursor(Position::new(0, 1), false);
+        assert!(d.outdent_lines());
+        assert_eq!(d.text(), "a\nb");
+
+        let mut subset = doc("a\n  b\n    c");
+        subset.set_indentation(2, true);
+        subset.set_cursor(Position::new(1, 2), false);
+        assert!(subset.outdent_lines());
+        assert_eq!(subset.text(), "a\nb\n    c");
+    }
+
+    #[test]
+    fn display_columns_use_document_tab_size() {
+        let line = "\tx\t";
+        assert_eq!(display_col_with_tab_size(line, 3, 4), 9);
+        assert_eq!(display_col_with_tab_size(line, 3, 8), 17);
+        assert_eq!(raw_col_for_display_with_tab_size(line, 8, 8), 2);
+        assert_eq!(display_col(line, 1), 4);
     }
 
 }

@@ -1,6 +1,6 @@
 //! Horizontal word-wrap layout: maps logical lines to one or more display rows.
 //!
-//! Wrap width is measured in display columns (tabs expand to 4-column stops).
+//! Wrap width is measured in display columns (tabs expand to the document tab size).
 //! A line always occupies at least one row; tabs that alone fill a row are
 //! placed on their own row. Cursor and click mapping go through this module so
 //! wrapped lines behave like the unwrapped editor.
@@ -10,7 +10,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::model::document::{Position, TAB_WIDTH, TextDocument, display_col, raw_col_for_display};
+use crate::model::document::{
+    Position, TextDocument, display_col_with_tab_size, raw_col_for_display_with_tab_size,
+};
 
 pub const MAX_WRAP_LINES: usize = 50_000;
 
@@ -71,6 +73,7 @@ impl WrapLayout {
         inlay_widths: Option<&HashMap<usize, Vec<(usize, usize)>>>,
     ) -> WrapLayout {
         let wrap_cols = wrap_cols.max(1);
+        let tab_size = doc.tab_size.max(1);
         let line_count = doc.line_count();
         let mut fold_ends: HashMap<usize, usize> = HashMap::new();
         for &(start, end) in fold_ranges {
@@ -143,7 +146,7 @@ impl WrapLayout {
                         hint_ptr += 1;
                     }
                     let preview_w = if ch == '\t' {
-                        TAB_WIDTH - ((disp + hint_w) % TAB_WIDTH)
+                        tab_size - ((disp + hint_w) % tab_size)
                     } else {
                         1
                     };
@@ -165,7 +168,7 @@ impl WrapLayout {
                     }
                     disp = disp.saturating_add(hint_w);
                     let w = if ch == '\t' {
-                        TAB_WIDTH - (disp % TAB_WIDTH)
+                        tab_size - (disp % tab_size)
                     } else {
                         1
                     };
@@ -255,7 +258,7 @@ impl WrapLayout {
             .skip(row.start_col)
             .take(row.end_col.saturating_sub(row.start_col))
             .collect();
-        let local = raw_col_for_display(&segment, target_disp);
+        let local = raw_col_for_display_with_tab_size(&segment, target_disp, doc.tab_size);
         Some(Position::new(row.line, row.start_col + local))
     }
 
@@ -274,7 +277,7 @@ impl WrapLayout {
             .take(row.end_col.saturating_sub(row.start_col))
             .collect();
         let local = col.saturating_sub(row.start_col).min(segment.chars().count());
-        display_col(&segment, local)
+        display_col_with_tab_size(&segment, local, doc.tab_size)
     }
 }
 
@@ -369,7 +372,7 @@ pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
                 let mut indent = 0usize;
                 for &b in &bytes[..p] {
                     if b == b'\t' {
-                        indent += TAB_WIDTH - (indent % TAB_WIDTH);
+                        indent += doc.tab_size.max(1) - (indent % doc.tab_size.max(1));
                     } else {
                         indent += 1;
                     }

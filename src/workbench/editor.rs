@@ -10,8 +10,9 @@ use blenderui::prelude::*;
 use std::rc::Rc;
 
 use crate::model::document::{
-    FindMatch, LineCommentMode, Motion, Position, Selection, TAB_WIDTH, TextDocument,
-    byte_of_col, char_col_from_utf16, display_col, expand_tabs_with_width,
+    FindMatch, LineCommentMode, Motion, Position, Selection, TextDocument,
+    byte_of_col, char_col_from_utf16, display_col_with_tab_size,
+    expand_tabs_with_width_and_tab_size,
 };
 use crate::model::keymap::{Chord, Lookup, normalize_key};
 use crate::model::settings::Theme;
@@ -47,6 +48,7 @@ struct RowView {
     foldable: bool,
     folded: bool,
     line_len: usize,
+    tab_size: usize,
     text: Rc<String>,
 }
 
@@ -62,7 +64,8 @@ fn segment_disp(rv: &RowView, col: usize) -> usize {
         }
         if idx >= rv.start_col {
             if ch == '\t' {
-                disp += TAB_WIDTH - (disp % TAB_WIDTH);
+                let tab_size = rv.tab_size.max(1);
+                disp += tab_size - (disp % tab_size);
             } else {
                 disp += 1;
             }
@@ -1378,12 +1381,14 @@ impl Workbench {
             };
         }
         let mut states = Self::multi_selection_states(open);
+        let tab_size = open.doc.tab_size.max(1);
+        let insert_spaces = open.doc.insert_spaces;
         let changed = open.doc.shift_lines_multi(
             &mut states,
             is_unshift,
-            TAB_WIDTH,
-            TAB_WIDTH,
-            true,
+            tab_size,
+            tab_size,
+            insert_spaces,
             true,
         );
         if !changed {
@@ -1623,7 +1628,11 @@ impl Workbench {
                                 && open.extra_selections.is_empty()
                         });
                         if point_only {
-                            self.multi_insert_text(crate::model::document::INDENT);
+                            let unit = self
+                                .active_doc()
+                                .map(|o| o.doc.indent_unit())
+                                .unwrap_or_else(|| " ".repeat(crate::model::document::DEFAULT_TAB_SIZE));
+                            self.multi_insert_text(&unit);
                         } else {
                             self.multi_shift_lines(false);
                         }
@@ -3471,7 +3480,7 @@ impl Workbench {
         let find_replace_focus = self.find.focus_replace && find_focus;
 
         // Snapshot what the layout needs, then compute rows/tokens/find hits.
-        let (line_count, scroll_x, scroll_y, cursor, selection) = {
+        let (line_count, scroll_x, scroll_y, cursor, selection, tab_size) = {
             let open = &self.docs[idx];
             (
                 open.doc.line_count(),
@@ -3479,6 +3488,7 @@ impl Workbench {
                 open.scroll_y,
                 open.doc.cursor(),
                 open.doc.selection,
+                open.doc.tab_size,
             )
         };
         let doc_path = self.docs[idx].doc.path.clone();
@@ -3552,6 +3562,7 @@ impl Workbench {
                 foldable,
                 folded,
                 line_len,
+                tab_size,
                 text,
             });
         }
@@ -3659,7 +3670,7 @@ impl Workbench {
                     + code_lens_shift(cursor_lenses, rv)
             })
             .unwrap_or_else(|| {
-                display_col(&self.docs[idx].doc.line(cursor.line), cursor.col)
+                display_col_with_tab_size(&self.docs[idx].doc.line(cursor.line), cursor.col, tab_size)
                     + inlay_shift_before(cursor_hints, 0, cursor.col)
                     + code_lens_shift_total(cursor_lenses)
             });
@@ -4206,7 +4217,7 @@ impl Workbench {
                     if e <= s {
                         return;
                     }
-                    let (expanded, next) = expand_tabs_with_width(&rv.text[s..e], *disp);
+                    let (expanded, next) = expand_tabs_with_width_and_tab_size(&rv.text[s..e], *disp, tab_size);
                     *disp = next;
                     spans.push(styled_span(
                         style.unwrap_or(SpanStyle::INHERIT),
@@ -4248,8 +4259,11 @@ impl Workbench {
                     let expanded = if run.end <= run.start {
                         continue;
                     } else {
-                        let (expanded, next) =
-                            expand_tabs_with_width(&rv.text[run.start..run.end], disp);
+                        let (expanded, next) = expand_tabs_with_width_and_tab_size(
+                            &rv.text[run.start..run.end],
+                            disp,
+                            tab_size,
+                        );
                         disp = next;
                         expanded
                     };
@@ -4304,8 +4318,11 @@ impl Workbench {
                         .filter(|run| run.start <= s && run.end >= e)
                         .map(|run| (run.style, run.sem, run.start))
                         .unwrap_or((SpanStyle::INHERIT, None, s));
-                    let (expanded, next) =
-                        expand_tabs_with_width(&rv.text[s..e], disp);
+                    let (expanded, next) = expand_tabs_with_width_and_tab_size(
+                        &rv.text[s..e],
+                        disp,
+                        tab_size,
+                    );
                     disp = next;
                     let id = sem.map(|sem_idx| {
                         if group == 0 {

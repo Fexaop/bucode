@@ -316,6 +316,85 @@ impl Workbench {
         let mut scored: Vec<(i64, PaletteItem)> = Vec::new();
         let mut palette_matcher = (!query.is_empty()).then(|| FuzzyMatcher::new(query));
         match mode {
+            PaletteMode::Indent => {
+                let (tab_size, insert_spaces) = self
+                    .active
+                    .and_then(|idx| self.docs.get(idx))
+                    .map(|open| (open.doc.tab_size, open.doc.insert_spaces))
+                    .unwrap_or((crate::model::document::DEFAULT_TAB_SIZE, true));
+                let mut entries: Vec<(String, String, PalettePayload)> = vec![
+                    (
+                        "Indent Using Spaces".to_string(),
+                        if insert_spaces {
+                            format!("Spaces: {tab_size} · Active")
+                        } else {
+                            "Spaces".to_string()
+                        },
+                        PalettePayload::IndentAction(super::IndentAction::Spaces),
+                    ),
+                    (
+                        "Indent Using Tabs".to_string(),
+                        if insert_spaces {
+                            "Tabs".to_string()
+                        } else {
+                            format!("Tab Size: {tab_size} · Active")
+                        },
+                        PalettePayload::IndentAction(super::IndentAction::Tabs),
+                    ),
+                    (
+                        "Convert Indentation to Spaces".to_string(),
+                        String::new(),
+                        PalettePayload::IndentAction(super::IndentAction::ConvertToSpaces),
+                    ),
+                    (
+                        "Convert Indentation to Tabs".to_string(),
+                        String::new(),
+                        PalettePayload::IndentAction(super::IndentAction::ConvertToTabs),
+                    ),
+                    (
+                        "Detect Indentation".to_string(),
+                        String::new(),
+                        PalettePayload::IndentAction(super::IndentAction::Detect),
+                    ),
+                ];
+                for size in 1..=8usize {
+                    entries.push((
+                        format!("Tab Size: {size}"),
+                        if size == tab_size {
+                            "Active".to_string()
+                        } else {
+                            String::new()
+                        },
+                        PalettePayload::IndentAction(super::IndentAction::TabSize(size)),
+                    ));
+                }
+                for (label, detail, payload) in entries {
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
             PaletteMode::QuickPick => {
                 let Some(request) = self.ext_quick_pick.as_ref() else {
                     return Vec::new();
@@ -1269,6 +1348,36 @@ impl Workbench {
                     self.reopen_with_path = None;
                     self.load_file_with_view_type(&path, Some(&view_type));
                 }
+                PalettePayload::IndentAction(action) => {
+                    use super::IndentAction;
+                    match action {
+                        IndentAction::Spaces => {
+                            self.set_active_indentation_choice(None, Some(true));
+                        }
+                        IndentAction::Tabs => {
+                            self.set_active_indentation_choice(None, Some(false));
+                        }
+                        IndentAction::ConvertToSpaces => {
+                            let changed = self.convert_active_indentation(true);
+                            if changed {
+                                self.lsp_after_editor_edit(None, cx);
+                            }
+                        }
+                        IndentAction::ConvertToTabs => {
+                            let changed = self.convert_active_indentation(false);
+                            if changed {
+                                self.lsp_after_editor_edit(None, cx);
+                            }
+                        }
+                        IndentAction::Detect => self.detect_active_indentation(),
+                        IndentAction::TabSize(size) => {
+                            self.set_active_indentation_choice(Some(size), None);
+                        }
+                    }
+                    self.focus = FocusArea::Editor;
+                    cx.notify();
+                    return;
+                }
             }
         }
         cx.notify();
@@ -2155,6 +2264,7 @@ impl Workbench {
                     .unwrap_or_default();
                 format!("Select editor for '{name}'")
             }
+            PaletteMode::Indent => "Select indentation action".to_string(),
             PaletteMode::QuickPick => self
                 .ext_quick_pick
                 .as_ref()

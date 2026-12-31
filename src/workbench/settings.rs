@@ -51,6 +51,9 @@ const LANGUAGE_OVERRIDABLE_KEYS: &[&str] = &[
     "editor.wordWrap",
     "editor.minimap.enabled",
     "editor.lineNumbers",
+    "editor.tabSize",
+    "editor.insertSpaces",
+    "editor.detectIndentation",
     "breadcrumbs.enabled",
     "editor.formatOnSave",
     "files.trimTrailingWhitespace",
@@ -662,6 +665,88 @@ impl Workbench {
                 ));
             }
         }
+        if row_matches(
+            "Tab Size",
+            "The number of spaces a tab is equal to. This setting is overridden based on the file contents when Detect Indentation is on.",
+            "editor.tabSize",
+        ) {
+            let value = s.tab_size;
+            let modified = modified_for("editor.tabSize");
+            let lang_for_click = language.clone();
+            let row = div()
+                .id("settings-row-tab-size")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    const STEPS: [u64; 5] = [1, 2, 3, 4, 8];
+                    let current = this.settings.tab_size as u64;
+                    let idx = STEPS.iter().position(|v| *v == current).unwrap_or(3);
+                    let next = STEPS[(idx + 1) % STEPS.len()];
+                    this.write_setting_target(
+                        scope,
+                        lang_for_click.as_deref(),
+                        "editor.tabSize",
+                        json!(next),
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Tab Size", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("The number of spaces a tab is equal to. This setting is overridden based on the file contents when Detect Indentation is on."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "editor.tabSize",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(format!("{value}")))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
+        }
+        if row_matches(
+            "Insert Spaces",
+            "Insert spaces when pressing Tab. This setting is overridden based on the file contents when Detect Indentation is on.",
+            "editor.insertSpaces",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                language.as_deref(),
+                "settings-row-insert-spaces",
+                "Insert Spaces",
+                "Insert spaces when pressing Tab. This setting is overridden based on the file contents when Detect Indentation is on.",
+                "editor.insertSpaces",
+                modified_for("editor.insertSpaces"),
+                s.insert_spaces,
+                false,
+                cx,
+            ));
+        }
+        if row_matches(
+            "Detect Indentation",
+            "Controls whether the editor should automatically guess tabSize and insertSpaces from file contents.",
+            "editor.detectIndentation",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                language.as_deref(),
+                "settings-row-detect-indentation",
+                "Detect Indentation",
+                "Controls whether the editor should automatically guess tabSize and insertSpaces from file contents.",
+                "editor.detectIndentation",
+                modified_for("editor.detectIndentation"),
+                s.detect_indentation,
+                false,
+                cx,
+            ));
+        }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(
                 div().class("settings-category-title").child("Editor"),
@@ -999,6 +1084,8 @@ impl Workbench {
                     "editor.wordWrap" => this.settings.word_wrap,
                     "editor.minimap.enabled" => this.settings.minimap,
                     "editor.lineNumbers" => this.settings.line_numbers,
+                    "editor.insertSpaces" => this.settings.insert_spaces,
+                    "editor.detectIndentation" => this.settings.detect_indentation,
                     "breadcrumbs.enabled" => this.settings.breadcrumbs,
                     "window.menuBarVisibility" => this.settings.menu_bar_visible(),
                     "workbench.activityBar.visible" => this.settings.activity_bar_visible,

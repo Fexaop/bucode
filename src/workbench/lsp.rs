@@ -17,7 +17,8 @@ use blenderui::prelude::*;
 use serde_json::json;
 
 use crate::model::document::{
-    Position, TAB_WIDTH, TextDocument, byte_of_col, char_col_from_utf16, display_col, utf16_col,
+    Position, TextDocument, byte_of_col, char_col_from_utf16, display_col_with_tab_size,
+    utf16_col,
 };
 use crate::model::syntax::{Language, TokenKind};
 use crate::model::viewmap::WrapLayout;
@@ -357,7 +358,9 @@ fn raw_col_in_span(
     start_col: usize,
     end_col: usize,
     target_disp: usize,
+    tab_size: usize,
 ) -> Option<usize> {
+    let tab_size = tab_size.max(1);
     let mut disp = 0usize;
     for (local, ch) in line
         .chars()
@@ -366,7 +369,7 @@ fn raw_col_in_span(
         .enumerate()
     {
         let w = if ch == '\t' {
-            TAB_WIDTH - (disp % TAB_WIDTH)
+            tab_size - (disp % tab_size)
         } else {
             1
         };
@@ -464,14 +467,15 @@ impl HoverHitbox {
             }
             let row = wrap.row(raw_row)?;
             let line_text = doc.line(row.line);
-            let col = raw_col_in_span(&line_text, row.start_col, row.end_col, target_disp)?;
+            let col =
+                raw_col_in_span(&line_text, row.start_col, row.end_col, target_disp, doc.tab_size)?;
             return Some(Position::new(row.line, col));
         }
         if raw_row >= doc.line_count() {
             return None;
         }
         let line_text = doc.line(raw_row);
-        let col = raw_col_in_span(&line_text, 0, usize::MAX, target_disp)?;
+        let col = raw_col_in_span(&line_text, 0, usize::MAX, target_disp, doc.tab_size)?;
         Some(Position::new(raw_row, col))
     }
 }
@@ -5808,7 +5812,7 @@ impl Workbench {
         let vp_h = self.geom.vp_h;
         let line_idx = state.pos.line.min(open.doc.line_count().saturating_sub(1));
         let line = open.doc.line(line_idx).into_owned();
-        let disp = display_col(&line, state.pos.col);
+        let disp = display_col_with_tab_size(&line, state.pos.col, open.doc.tab_size);
         let mut x = self.gutter_w + TEXT_PAD + disp as f32 * self.char_w - open.scroll_x;
         x = x.clamp(4.0, (vp_w - 380.0).max(4.0));
         let rows_shown = state.filtered.len().min(MAX_COMPLETION_ROWS).max(1);
@@ -5921,7 +5925,7 @@ impl Workbench {
         let vp_h = self.geom.vp_h;
         let line_idx = hover.pos.line.min(open.doc.line_count().saturating_sub(1));
         let line = open.doc.line(line_idx).into_owned();
-        let disp = display_col(&line, hover.pos.col);
+        let disp = display_col_with_tab_size(&line, hover.pos.col, open.doc.tab_size);
         let x = (self.gutter_w + TEXT_PAD + disp as f32 * self.char_w - open.scroll_x)
             .clamp(4.0, (vp_w - 450.0).max(4.0));
         let mut lines: Vec<(String, bool)> = Vec::new();
@@ -5976,7 +5980,7 @@ impl Workbench {
         let vp_h = self.geom.vp_h;
         let line_idx = state.pos.line.min(open.doc.line_count().saturating_sub(1));
         let line = open.doc.line(line_idx).into_owned();
-        let disp = display_col(&line, state.pos.col);
+        let disp = display_col_with_tab_size(&line, state.pos.col, open.doc.tab_size);
         let x = (self.gutter_w + TEXT_PAD + disp as f32 * self.char_w - open.scroll_x)
             .clamp(4.0, (vp_w - 480.0).max(4.0));
         let sig_idx = state
@@ -7656,24 +7660,24 @@ mod tests {
 
     #[test]
     fn raw_col_in_span_maps_columns_and_tab_halves() {
-        assert_eq!(raw_col_in_span("abcdef", 0, 6, 0), Some(0));
-        assert_eq!(raw_col_in_span("abcdef", 0, 6, 5), Some(5));
-        assert_eq!(raw_col_in_span("abcdef", 0, 6, 6), None);
-        assert_eq!(raw_col_in_span("abcdef", 2, 4, 0), Some(2));
-        assert_eq!(raw_col_in_span("abcdef", 2, 4, 1), Some(3));
-        assert_eq!(raw_col_in_span("abcdef", 2, 4, 2), None);
-        assert_eq!(raw_col_in_span("abcdef", 2, 2, 0), None);
-        assert_eq!(raw_col_in_span("", 0, 0, 0), None);
+        assert_eq!(raw_col_in_span("abcdef", 0, 6, 0, 4), Some(0));
+        assert_eq!(raw_col_in_span("abcdef", 0, 6, 5, 4), Some(5));
+        assert_eq!(raw_col_in_span("abcdef", 0, 6, 6, 4), None);
+        assert_eq!(raw_col_in_span("abcdef", 2, 4, 0, 4), Some(2));
+        assert_eq!(raw_col_in_span("abcdef", 2, 4, 1, 4), Some(3));
+        assert_eq!(raw_col_in_span("abcdef", 2, 4, 2, 4), None);
+        assert_eq!(raw_col_in_span("abcdef", 2, 2, 0, 4), None);
+        assert_eq!(raw_col_in_span("", 0, 0, 0, 4), None);
 
         let line = "\tx";
         // The tab spans display columns 0..4 and snaps to the next column
         // when clicked in its right half.
-        assert_eq!(raw_col_in_span(line, 0, 2, 0), Some(0));
-        assert_eq!(raw_col_in_span(line, 0, 2, 1), Some(0));
-        assert_eq!(raw_col_in_span(line, 0, 2, 2), Some(1));
-        assert_eq!(raw_col_in_span(line, 0, 2, 3), Some(1));
-        assert_eq!(raw_col_in_span(line, 0, 2, 4), Some(1));
-        assert_eq!(raw_col_in_span(line, 0, 2, 5), None);
+        assert_eq!(raw_col_in_span(line, 0, 2, 0, 4), Some(0));
+        assert_eq!(raw_col_in_span(line, 0, 2, 1, 4), Some(0));
+        assert_eq!(raw_col_in_span(line, 0, 2, 2, 4), Some(1));
+        assert_eq!(raw_col_in_span(line, 0, 2, 3, 4), Some(1));
+        assert_eq!(raw_col_in_span(line, 0, 2, 4, 4), Some(1));
+        assert_eq!(raw_col_in_span(line, 0, 2, 5, 4), None);
     }
 
     fn test_hover_box() -> HoverHitbox {

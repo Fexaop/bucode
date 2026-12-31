@@ -1,7 +1,6 @@
 //! Status bar: git branch on the left; cursor, indentation, encoding,
 //! language on the right.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use blenderui::prelude::*;
@@ -592,8 +591,13 @@ impl Workbench {
             );
             right = right.child(
                 div()
+                    .id("status-indent")
                     .class("status-item status-core")
-                    .child(indent_label(&open.doc)),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_palette(super::PaletteMode::Indent);
+                        cx.notify();
+                    }))
+                    .child(open.doc.indent_label()),
             );
             right = right.child(div().class("status-item status-core").child("UTF-8"));
             right = right.child(div().class("status-item status-core").child("LF"));
@@ -672,42 +676,6 @@ impl Workbench {
     }
 }
 
-/// Infer the active document's indentation style from its contents. The
-/// editor inserts `INDENT` spaces for new indentation; files dominated by
-/// tab-indented lines are labelled accordingly.
-fn indent_label(doc: &crate::model::document::TextDocument) -> Cow<'static, str> {
-    let mut tab_lines = 0usize;
-    let mut space_lines = 0usize;
-    let limit = doc.line_count().min(2000);
-    for i in 0..limit {
-        let line = doc.line(i);
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let leading_len = line.len().saturating_sub(trimmed.len());
-        if leading_len == 0 {
-            continue;
-        }
-        let prefix = &line.as_bytes()[..leading_len];
-        if prefix.contains(&b'\t') {
-            tab_lines += 1;
-        } else if prefix.contains(&b' ') {
-            space_lines += 1;
-        }
-    }
-    if tab_lines > space_lines {
-        Cow::Borrowed("Tabs")
-    } else {
-        let indent = crate::model::document::INDENT.len();
-        if indent == 4 {
-            Cow::Borrowed("Spaces: 4")
-        } else {
-            Cow::Owned(format!("Spaces: {indent}"))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,33 +696,41 @@ mod tests {
     }
 
     #[test]
-    fn indent_label_reflects_document_content() {
-        let spaces = crate::model::document::TextDocument::from_text(
+    fn indent_label_reflects_document_options_and_detection() {
+        let mut spaces = crate::model::document::TextDocument::from_text(
             None,
             "fn a() {\n    let x = 1;\n}\n",
         );
-        assert_eq!(indent_label(&spaces), "Spaces: 4");
-        let tabs =
+        assert_eq!(spaces.indent_label(), "Spaces: 4");
+        spaces.detect_indentation();
+        assert_eq!(spaces.indent_label(), "Spaces: 4");
+        let mut tabs =
             crate::model::document::TextDocument::from_text(None, "fn a() {\n\tlet x = 1;\n}\n");
-        assert_eq!(indent_label(&tabs), "Tabs");
+        assert_eq!(tabs.indent_label(), "Spaces: 4");
+        tabs.detect_indentation();
+        assert_eq!(tabs.indent_label(), "Tab Size: 4");
+        tabs.set_indentation(8, false);
+        assert_eq!(tabs.indent_label(), "Tab Size: 8");
         let empty = crate::model::document::TextDocument::from_text(None, "");
-        assert_eq!(indent_label(&empty), "Spaces: 4");
+        assert_eq!(empty.indent_label(), "Spaces: 4");
     }
 
     #[test]
-    fn indent_label_counts_labeled_lines_and_ignores_blank_whitespace() {
-        let mixed = crate::model::document::TextDocument::from_text(
+    fn indent_detection_counts_labelled_lines_and_ignores_blank_whitespace() {
+        let mut mixed = crate::model::document::TextDocument::from_text(
             None,
             "a\n\tone\n  two\n    three\n\t  four\n   \n\u{00a0}nbsp\n",
         );
-        // 2 tab-indented vs 3 space-indented lines; whitespace-only lines and
+        mixed.detect_indentation();
+        // 2 tab-indented vs 4 space-indented lines; whitespace-only lines and
         // non-ASCII leading whitespace do not vote.
-        assert_eq!(indent_label(&mixed), "Spaces: 4");
-        let more_tabs = crate::model::document::TextDocument::from_text(
+        assert_eq!(mixed.indent_label(), "Spaces: 2");
+        let mut more_tabs = crate::model::document::TextDocument::from_text(
             None,
             "a\n\tone\n  two\n\t\tthree\n",
         );
-        assert_eq!(indent_label(&more_tabs), "Tabs");
+        more_tabs.detect_indentation();
+        assert_eq!(more_tabs.indent_label(), "Tab Size: 4");
     }
 
     #[test]
