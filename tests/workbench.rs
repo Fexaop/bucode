@@ -28215,3 +28215,267 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn task_picker_lists_visible_tasks_and_runs_depends_on_plans() {
+    use bucode::workbench::PaletteMode;
+
+    let dir = temp_dir("task-picker");
+    let file = dir.join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let cfg = temp_config("task-picker");
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let tasks = serde_json::json!({
+        "version": "2.0.0",
+        "tasks": [
+            {
+                "label": "Prepare",
+                "type": "shell",
+                "command": "printf 'prepare\\n' >> task_order.txt"
+            },
+            {
+                "label": "Compile",
+                "type": "shell",
+                "command": "printf 'compile\\n' >> task_order.txt",
+                "dependsOn": "Prepare",
+                "dependsOrder": "sequence"
+            },
+            {
+                "label": "Build All",
+                "dependsOn": ["Compile"],
+                "dependsOrder": "sequence"
+            },
+            {
+                "label": "Hidden Task",
+                "type": "shell",
+                "command": "printf 'hidden\\n' >> task_order.txt",
+                "hidden": true
+            },
+            {
+                "label": "Fail Prep",
+                "type": "shell",
+                "command": "exit 9"
+            },
+            {
+                "label": "Fail All",
+                "dependsOn": ["Fail Prep", "Prepare"],
+                "dependsOrder": "sequence"
+            },
+            {
+                "label": "Parallel A",
+                "type": "shell",
+                "command": "sh -c 'touch a_started; i=0; while [ ! -f b_started ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done; [ -f b_started ] || exit 7; printf \"a\\n\" >> parallel.txt'"
+            },
+            {
+                "label": "Parallel B",
+                "type": "shell",
+                "command": "sh -c 'touch b_started; i=0; while [ ! -f a_started ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done; [ -f a_started ] || exit 7; printf \"b\\n\" >> parallel.txt'"
+            },
+            {
+                "label": "Parallel Group",
+                "dependsOn": ["Parallel A", "Parallel B"],
+                "dependsOrder": "parallel"
+            }
+        ]
+    });
+    std::fs::write(
+        dir.join(".vscode/tasks.json"),
+        serde_json::to_string_pretty(&tasks).unwrap(),
+    )
+    .unwrap();
+    let order_path = dir.join("task_order.txt");
+    let parallel_path = dir.join("parallel.txt");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        cx.draw(w);
+
+        // The command palette exposes Tasks: Run Task and opens the picker.
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "Run Task");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let Overlay::Palette(state) = &wb.overlay else {
+                panic!("expected command palette");
+            };
+            assert!(
+                state.items.iter().any(|item| item.label == "Tasks: Run Task"),
+                "items: {:?}",
+                state
+                    .items
+                    .iter()
+                    .map(|item| item.label.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Palette(state) => {
+                    assert_eq!(state.mode, PaletteMode::Tasks);
+                    let labels: Vec<&str> =
+                        state.items.iter().map(|item| item.label.as_str()).collect();
+                    assert!(labels.contains(&"Build All"));
+                    assert!(labels.contains(&"Prepare"));
+                    assert!(labels.contains(&"Parallel Group"));
+                    assert!(!labels.contains(&"Hidden Task"));
+                }
+                other => panic!("expected task picker, got {other:?}"),
+            }
+        }
+
+        // Filtering to Build All and accepting runs Prepare then Compile.
+        type_str(cx, w, "Build All");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let selected = match &wb.overlay {
+                Overlay::Palette(state) => state
+                    .items
+                    .get(state.selected)
+                    .map(|item| item.label.clone()),
+                _ => None,
+            };
+            assert_eq!(selected.as_deref(), Some("Build All"));
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let built = pump_until(cx, w, &h, timeout, |wb| {
+            std::fs::read_to_string(&order_path).ok().as_deref()
+                == Some("prepare\ncompile\n")
+                && wb
+                    .status_message
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("Task 'Build All' completed"))
+        });
+        assert!(
+            built,
+            "sequential dependsOn build did not complete: order={:?} status={:?}",
+            std::fs::read_to_string(&order_path).ok(),
+            wb(&h, cx).status_message
+        );
+
+        // Direct label argument runs a parallel dependsOn group concurrently.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command_with_args(
+                "workbench.action.tasks.runTask",
+                &[serde_json::json!("Parallel Group")],
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+        let parallel = pump_until(cx, w, &h, timeout, |wb| {
+            let text = std::fs::read_to_string(&parallel_path).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            lines.len() == 2
+                && lines.contains(&"a")
+                && lines.contains(&"b")
+                && wb
+                    .status_message
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("Task 'Parallel Group' completed"))
+        });
+        assert!(
+            parallel,
+            "parallel dependsOn tasks did not run concurrently: parallel={:?} status={:?}",
+            std::fs::read_to_string(&parallel_path).ok(),
+            wb(&h, cx).status_message
+        );
+
+        // A failing dependency aborts the plan and blocks later tasks.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command_with_args(
+                "workbench.action.tasks.runTask",
+                &[serde_json::json!("Fail All")],
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+        let failed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Task 'Fail Prep' exited with code 9"))
+        });
+        assert!(
+            failed,
+            "failing task dependency did not abort the plan: status={:?}",
+            wb(&h, cx).status_message
+        );
+        assert_eq!(
+            std::fs::read_to_string(&order_path).ok().as_deref(),
+            Some("prepare\ncompile\n"),
+            "tasks after a failed dependency must not run"
+        );
+
+        // Unknown labels report a status message.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command_with_args(
+                "workbench.action.tasks.runTask",
+                &[serde_json::json!("Missing Task")],
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            wb(&h, cx).status_message.as_deref(),
+            Some("Task 'Missing Task' not found")
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn task_picker_handles_missing_workspace_and_hidden_only_tasks() {
+    let cfg = temp_config("task-picker-empty");
+    let dir = temp_dir("task-picker-empty");
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    std::fs::write(
+        dir.join(".vscode/tasks.json"),
+        r#"{"version":"2.0.0","tasks":[{"label":"Secret","type":"shell","command":"true","hidden":true}]}"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, None, &cfg);
+        let w = h.id;
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("tasks.run", window, cx);
+        })
+        .unwrap();
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(
+                wb.status_message.as_deref(),
+                Some("Tasks require an open folder")
+            );
+        }
+
+        let h2 = open_with_config(cx, Some(&dir), &cfg);
+        let w2 = h2.id;
+        cx.draw(w2);
+        h2.update(cx, |wb, window, cx| {
+            wb.execute_command("tasks.run", window, cx);
+        })
+        .unwrap();
+        {
+            let wb = wb(&h2, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(
+                wb.status_message.as_deref(),
+                Some("No tasks found in tasks.json")
+            );
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

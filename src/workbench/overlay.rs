@@ -971,6 +971,51 @@ impl Workbench {
                     }
                 }
             }
+            PaletteMode::Tasks => {
+                for task in &self.task_picker_tasks {
+                    let label = task.label.clone();
+                    let detail = if task.is_compound() {
+                        format!("{} · dependsOn", task.kind)
+                    } else if let Some(line) = task
+                        .command_line
+                        .as_deref()
+                        .filter(|line| !line.trim().is_empty())
+                    {
+                        format!("{} · {}", task.kind, line)
+                    } else if let Some(command) = task.command.as_deref() {
+                        for_display_task_detail(&task.kind, command, &task.args)
+                    } else if let Some(process) = task.process.as_deref() {
+                        format!("{} · {}", task.kind, process)
+                    } else {
+                        task.kind.clone()
+                    };
+                    let payload = PalettePayload::Task(label.clone());
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
             PaletteMode::DebugConfigs => {
                 for (idx, config) in self.debug.configs.iter().enumerate() {
                     let label = config.name.clone();
@@ -1224,6 +1269,10 @@ impl Workbench {
                 }
                 PalettePayload::DebugInputOption(idx) => {
                     self.debug_submit_launch_pick(idx, cx);
+                    return;
+                }
+                PalettePayload::Task(label) => {
+                    self.run_local_task(&label, cx);
                     return;
                 }
                 PalettePayload::Location {
@@ -2139,6 +2188,7 @@ impl Workbench {
                 })
                 .unwrap_or_else(|| "Select a hierarchy item".to_string()),
             PaletteMode::DebugConfigs => "Select a debug configuration".to_string(),
+            PaletteMode::Tasks => "Select a task to run".to_string(),
             PaletteMode::DebugInputPick => self
                 .debug
                 .pending_launch
@@ -2341,6 +2391,25 @@ impl Workbench {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().class("confirm-message").child(state.message.clone()))
             .child(buttons)
+    }
+}
+
+fn for_display_task_detail(kind: &str, command: &str, args: &[String]) -> String {
+    let mut line = command.trim().to_string();
+    for arg in args {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(arg.trim());
+    }
+    let mut bounded: String = line.chars().take(120).collect();
+    if line.chars().count() > 120 {
+        bounded.push('…');
+    }
+    if bounded.is_empty() {
+        kind.to_string()
+    } else {
+        format!("{kind} · {bounded}")
     }
 }
 

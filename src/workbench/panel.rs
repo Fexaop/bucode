@@ -1074,6 +1074,7 @@ impl Workbench {
                     host.notify_task_ended(&execution_id, None);
                 }
                 self.debug_prelaunch_task_exited(&execution_id, None, cx);
+                self.local_task_exited(&execution_id, None, cx);
             }
         }
         self.panel_visible = true;
@@ -1267,6 +1268,7 @@ impl Workbench {
                     host.notify_task_ended(&id, exit_code);
                 }
                 self.debug_prelaunch_task_exited(&id, exit_code, cx);
+                self.local_task_exited(&id, exit_code, cx);
             }
             return;
         }
@@ -1301,6 +1303,7 @@ impl Workbench {
             host.notify_task_ended(execution_id, exit_code);
         }
         self.debug_prelaunch_task_exited(execution_id, exit_code, cx);
+        self.local_task_exited(execution_id, exit_code, cx);
     }
 
     pub(super) fn on_task_terminate(&mut self, execution_id: &str, cx: &mut Context<Self>) {
@@ -1322,6 +1325,7 @@ impl Workbench {
                     host.notify_task_ended(&id, None);
                 }
                 self.debug_prelaunch_task_exited(&id, None, cx);
+                self.local_task_exited(&id, None, cx);
             }
             return;
         }
@@ -1355,6 +1359,7 @@ impl Workbench {
             host.notify_task_ended(execution_id, None);
         }
         self.debug_prelaunch_task_exited(execution_id, None, cx);
+        self.local_task_exited(execution_id, None, cx);
     }
 
     pub(super) fn on_terminal_event(
@@ -1405,6 +1410,7 @@ impl Workbench {
                         host.notify_task_ended(&execution_id, code);
                     }
                     self.debug_prelaunch_task_exited(&execution_id, code, cx);
+                    self.local_task_exited(&execution_id, code, cx);
                 }
             }
         }
@@ -1475,6 +1481,7 @@ impl Workbench {
                     host.notify_task_ended(&execution_id, code);
                 }
                 self.debug_prelaunch_task_exited(&execution_id, code, cx);
+                self.local_task_exited(&execution_id, code, cx);
             }
         }
     }
