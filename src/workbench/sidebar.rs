@@ -533,6 +533,9 @@ impl Workbench {
 
     fn render_run_body(&mut self, cx: &mut Context<Self>) -> Div {
         let mut body = div().id("run-scroll").class("sidebar-body");
+        if let Some(toolbar) = self.render_docked_debug_toolbar(cx) {
+            body = body.child(toolbar);
+        }
         if self.debug.configs.is_empty() {
             let mut empty = div()
                 .class("sidebar-empty run-empty")
@@ -1502,17 +1505,47 @@ impl Workbench {
     }
 
     pub(crate) fn render_debug_toolbar(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.settings.debug_toolbar_location == "hidden"
+            || self.settings.debug_toolbar_location == "docked"
+        {
+            return None;
+        }
+        self.render_debug_toolbar_inner(false, cx)
+    }
+
+    /// Render the debug toolbar inside the Run and Debug sidebar when
+    /// `debug.toolBarLocation` is `"docked"`.
+    pub(crate) fn render_docked_debug_toolbar(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if self.settings.debug_toolbar_location != "docked" {
+            return None;
+        }
+        self.render_debug_toolbar_inner(true, cx)
+    }
+
+    fn render_debug_toolbar_inner(
+        &mut self,
+        docked: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         if !self.debug.is_active() {
             return None;
         }
         let paused = self.debug.selected_is_paused();
-        let x = (self.geom.vp_x + self.geom.vp_w / 2.0 - 150.0).max(12.0);
         let mut bar = div()
             .id("debug-toolbar")
-            .class("debug-toolbar")
-            .left(px(x))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().class("debug-drag").child("⠿"));
+            .class(if docked {
+                "debug-toolbar docked"
+            } else {
+                "debug-toolbar"
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if !docked {
+            let x = (self.geom.vp_x + self.geom.vp_w / 2.0 - 150.0).max(12.0);
+            bar = bar.left(px(x)).child(div().class("debug-drag").child("⠿"));
+        }
         if paused {
             bar = bar.child(
                 div()

@@ -13393,6 +13393,220 @@ fn settings_view_filters_and_edits_language_overrides() {
 }
 
 #[test]
+fn debug_settings_control_toolbar_status_bar_and_console() {
+    use bucode::workbench::{DebugStatus, PanelTab};
+
+    let dir = temp_dir("debug-settings");
+    let file = dir.join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let cfg = temp_config("debug-settings");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("preferences.open_settings_ui", window, cx);
+        });
+        cx.draw(w);
+        let search = cx.element_bounds(w, "settings-search").unwrap();
+        cx.simulate_click(w, search.origin.x + 40.0, search.origin.y + 12.0);
+        cx.draw(w);
+        type_str(cx, w, "debug");
+        cx.draw(w);
+        assert!(cx
+            .element_bounds(w, "settings-row-debug-toolbar-location")
+            .is_some());
+        assert!(cx.element_bounds(w, "settings-row-debug-status-bar").is_some());
+        assert!(cx
+            .element_bounds(w, "settings-row-debug-console-wrap")
+            .is_some());
+        assert!(cx
+            .element_bounds(w, "settings-row-debug-console-font-size")
+            .is_some());
+
+        let open_debug_settings = |cx: &mut App| {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("preferences.open_settings_ui", window, cx);
+                wb.settings_query = "debug".to_string();
+                cx.notify();
+            });
+            cx.draw(w);
+        };
+        let click_setting = |cx: &mut App, id: &str| {
+            let row = cx.element_bounds(w, id).expect(id);
+            cx.simulate_click(w, row.origin.x + 80.0, row.origin.y + 16.0);
+            cx.draw(w);
+        };
+
+        // Toolbar location cycles floating -> docked -> hidden -> floating.
+        click_setting(cx, "settings-row-debug-toolbar-location");
+        assert_eq!(wb(&h, cx).settings.debug_toolbar_location, "docked");
+        let user_text = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(
+            user_text.contains("\"debug.toolBarLocation\": \"docked\""),
+            "{user_text}"
+        );
+
+        // Docked toolbar renders inside the Run view, not as a floating layer.
+        h.update(cx, |wb, _, cx| {
+            wb.settings_open = false;
+            wb.debug.status = DebugStatus::Paused;
+            wb.sidebar_visible = false;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "debug-toolbar").is_none(),
+            "docked toolbar should not float when the sidebar is hidden"
+        );
+        h.update(cx, |wb, _, cx| {
+            wb.sidebar = SidebarView::Run;
+            wb.sidebar_visible = true;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "debug-toolbar").is_some());
+
+        // Hidden removes the toolbar even with the Run view open.
+        open_debug_settings(cx);
+        click_setting(cx, "settings-row-debug-toolbar-location");
+        assert_eq!(wb(&h, cx).settings.debug_toolbar_location, "hidden");
+        h.update(cx, |wb, _, cx| {
+            wb.settings_open = false;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "debug-toolbar").is_none());
+
+        // Floating renders again as a top-level overlay.
+        open_debug_settings(cx);
+        click_setting(cx, "settings-row-debug-toolbar-location");
+        assert_eq!(wb(&h, cx).settings.debug_toolbar_location, "floating");
+        h.update(cx, |wb, _, cx| {
+            wb.settings_open = false;
+            wb.sidebar_visible = false;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "debug-toolbar").is_some());
+
+        // Status bar visibility: onFirstSessionStart -> always -> never.
+        assert!(cx.element_bounds(w, "status-debug").is_some());
+        open_debug_settings(cx);
+        click_setting(cx, "settings-row-debug-status-bar");
+        assert_eq!(wb(&h, cx).settings.debug_show_in_status_bar, "always");
+        h.update(cx, |wb, _, cx| {
+            wb.settings_open = false;
+            wb.debug.status = DebugStatus::Idle;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "status-debug").is_some(),
+            "always should show the idle debug status item"
+        );
+        open_debug_settings(cx);
+        click_setting(cx, "settings-row-debug-status-bar");
+        assert_eq!(wb(&h, cx).settings.debug_show_in_status_bar, "never");
+        h.update(cx, |wb, _, cx| {
+            wb.settings_open = false;
+            wb.debug.status = DebugStatus::Paused;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "status-debug").is_none(),
+            "never should hide the active debug status item"
+        );
+
+        // Debug Console word wrap and font size affect rendered output.
+        let long_line = "debug-console-wrap-".repeat(120);
+        h.update(cx, |wb, _, cx| {
+            wb.debug.output.clear();
+            wb.debug.output.push(long_line.clone());
+            wb.panel_visible = true;
+            wb.panel_tab = PanelTab::DebugConsole;
+            wb.focus = bucode::workbench::FocusArea::DebugConsole;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let wrap_bounds = cx
+            .element_bounds(w, "debug-output-0")
+            .expect("debug output line");
+
+        // Turning word wrap off renders the long line as a single row.
+        open_debug_settings(cx);
+        click_setting(cx, "settings-row-debug-console-wrap");
+        assert!(!wb(&h, cx).settings.debug_console_word_wrap);
+        let user_text = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(
+            user_text.contains("\"debug.console.wordWrap\": false"),
+            "{user_text}"
+        );
+        h.update(cx, |wb, _, cx| {
+            wb.settings_open = false;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let nowrap_bounds = cx
+            .element_bounds(w, "debug-output-0")
+            .expect("debug output line");
+        assert!(
+            nowrap_bounds.size.height + 1.0 < wrap_bounds.size.height,
+            "nowrap should collapse the long line: wrap={wrap_bounds:?} nowrap={nowrap_bounds:?}"
+        );
+
+        // Turning word wrap back on wraps the long line again.
+        open_debug_settings(cx);
+        click_setting(cx, "settings-row-debug-console-wrap");
+        assert!(wb(&h, cx).settings.debug_console_word_wrap);
+        h.update(cx, |wb, _, cx| {
+            wb.settings_open = false;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let wrap_bounds = cx
+            .element_bounds(w, "debug-output-0")
+            .expect("debug output line");
+        assert!(
+            wrap_bounds.size.height > nowrap_bounds.size.height + 1.0,
+            "wrapped long line should be taller: nowrap={nowrap_bounds:?} wrap={wrap_bounds:?}"
+        );
+
+        // Font size row cycles 14 -> 16 and changes the line height.
+        open_debug_settings(cx);
+        click_setting(cx, "settings-row-debug-console-font-size");
+        assert_eq!(wb(&h, cx).settings.debug_console_font_size, 16);
+        let user_text = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(
+            user_text.contains("\"debug.console.fontSize\": 16"),
+            "{user_text}"
+        );
+        h.update(cx, |wb, _, cx| {
+            wb.settings_open = false;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let bigger_bounds = cx
+            .element_bounds(w, "debug-output-0")
+            .expect("debug output line");
+        assert!(
+            bigger_bounds.size.height > wrap_bounds.size.height,
+            "16px console text should be taller than 14px: 14={wrap_bounds:?} 16={bigger_bounds:?}"
+        );
+    });
+}
+
+#[test]
 fn keybindings_view_records_searches_conflicts_resets_and_closes() {
     let dir = temp_dir("keybindings-ui");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();

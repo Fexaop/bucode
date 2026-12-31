@@ -294,6 +294,10 @@ scope's `"[lang]"` block (with a removable language chip).
 | `terminal.integrated.defaultProfile.windows` | — | unset | user, workspace | implemented |
 | `bucode.lspServers` | `lspServers` | `{}` | user, workspace | implemented |
 | `bucode.debugAdapters` | `debugAdapters` | `{}` | user, workspace | implemented |
+| `debug.toolBarLocation` | — | `"floating"` | user, workspace | implemented |
+| `debug.showInStatusBar` | — | `"onFirstSessionStart"` | user, workspace | implemented |
+| `debug.console.wordWrap` | — | `true` | user, workspace | implemented |
+| `debug.console.fontSize` | — | `14` | user, workspace | implemented |
 
 Known settings gaps (Workstream 2.2): folder/remote scopes, schema
 metadata/validation, profile sync, `@ext:`/`@tag:`/`@feature:` search filters,
@@ -343,7 +347,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Notifications | partial | Severity, actions, dedupe, notification center history with severity filter/clear/read state, persisted do-not-show-again, source labels, notification-location progress toasts with cancellation; per-toast timers/settings and source attribution for extension API messages gaps. |
 | Output channels | partial | Separate bounded per-channel buffers with selector, extension append/clear/show selection, per-channel filter/level/timestamp/word-wrap/scroll-lock state, clear, and channel removal; extension-driven disposal events remain a gap. |
 | Source control | partial | Core git CLI flows: statuses, staging, commit, branches, branch create/checkout/merge/rebase with continue/skip/abort and in-progress operation state, stash push/apply/pop/drop (indexed), diff preview, SCM menus and `Git:` palette commands; partial staging, multi-repo, and conflict editor integration gaps. |
-| Debug | partial | Primary session plus compounds, breakpoints, variables, watch, console, exceptionInfo/loadedSources and capabilities events; remaining reverse requests and settings UI gaps. |
+| Debug | partial | Primary session plus compounds, breakpoints, variables, watch, console, exceptionInfo/loadedSources and capabilities events; debug toolbar location, status bar visibility, and Debug Console wrap/font settings; remaining reverse requests and launch editor/schema gaps. |
 | Terminal | partial | PTY-backed VT100, tabs via task/extension terminals, platform `profiles.*`/`defaultProfile.*` settings with profile picker and default-profile persistence, find widget with case toggle/next/previous match highlighting and scrollback navigation; splits, reflow, mouse reporting gaps. |
 | Tasks | partial | `tasks.json` with per-task platform overrides, local `problemMatcher` declarations/inline/built-in catalogs producing Problems diagnostics, `applyTo` open/closed/all document filtering, `fileLocation: ["search", {include, exclude}]` resolution, extension matchers, custom execution; extension task dependency composition gap. |
 | Testing / Comments / Notebooks | gap | Core UI surfaces and extension contracts still to be built. |

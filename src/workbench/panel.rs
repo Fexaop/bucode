@@ -2780,7 +2780,19 @@ impl Workbench {
     }
 
     fn render_debug_console_body(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut lines = div().id("debug-console-lines").class("debug-console-lines");
+        let wrap = self.settings.debug_console_word_wrap;
+        let font_size = self.settings.debug_console_font_size.clamp(8, 32) as f32;
+        let line_height = (font_size * 1.4).round();
+        let line_class = if wrap {
+            "output-line debug-output-line debug-console-line wrap"
+        } else {
+            "output-line debug-output-line debug-console-line"
+        };
+        let mut lines = div()
+            .id("debug-console-lines")
+            .class("debug-console-lines")
+            .text_size(px(font_size))
+            .line_height(px(line_height));
         if self.debug.output.is_empty() {
             lines = lines.child(
                 div()
@@ -2793,7 +2805,9 @@ impl Workbench {
                 lines = lines.child(
                     div()
                         .id(format!("debug-output-{}", skip + offset))
-                        .class("output-line debug-output-line debug-console-line")
+                        .class(line_class)
+                        .text_size(px(font_size))
+                        .line_height(px(line_height))
                         .child(line.clone()),
                 );
             }
@@ -2851,7 +2865,10 @@ impl Workbench {
                 suggestions = Some(list);
             }
         }
-        let mut input = span().class("debug-console-input");
+        let mut input = span()
+            .class("debug-console-input")
+            .text_size(px(font_size))
+            .line_height(px(line_height));
         if self.debug.console_input.is_empty() {
             input = input.child(span().class("placeholder").child("Evaluate expression"));
         } else {
@@ -2868,6 +2885,7 @@ impl Workbench {
         let row = div()
             .id("debug-console-input-row")
             .class(row_class)
+            .h(px((font_size * 1.8).round().max(25.0)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -2876,7 +2894,13 @@ impl Workbench {
                     cx.notify();
                 }),
             )
-            .child(span().class("debug-console-prompt").child(">"))
+            .child(
+                span()
+                    .class("debug-console-prompt")
+                    .text_size(px(font_size))
+                    .line_height(px(line_height))
+                    .child(">"),
+            )
             .child(input);
         let mut body = div()
             .id("panel-body")
