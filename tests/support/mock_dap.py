@@ -124,6 +124,7 @@ MOCK = {
     "capabilityUpdate": None,
     "exceptionInfo": None,
     "stopOnException": False,
+    "supportsSetExpression": True,
 }
 
 
@@ -326,26 +327,34 @@ def mock_emit_stopped(reason):
     event("stopped", body)
 
 
+def mock_override(key, expr, default):
+    overrides = MOCK["overrides"]
+    if key is not None and key in overrides:
+        return overrides[key]
+    if expr is not None and f"expr:{expr}" in overrides:
+        return overrides[f"expr:{expr}"]
+    return default
+
+
 def mock_evaluate(expression):
     expression = (expression or "").strip()
     if expression == "boom":
         return None
-    overrides = MOCK["overrides"]
-    x_value = overrides.get("1000:x")
-    name_value = overrides.get("1000:name")
+    x_value = mock_override("1000:x", "x", None)
+    name_value = mock_override("1000:name", "name", None)
     if expression == "x" and x_value is not None:
         return {"result": x_value, "type": "int", "variablesReference": 0}
     if expression == "name" and name_value is not None:
         return {"result": name_value, "type": "str", "variablesReference": 0}
     if expression == "obj.a":
         return {
-            "result": overrides.get("1002:a", "1"),
+            "result": mock_override("1002:a", "obj.a", "1"),
             "type": "int",
             "variablesReference": 0,
         }
     if expression == "obj":
         return {
-            "result": "{a: 1, inner: {b: 2}}",
+            "result": mock_override("1000:obj", "obj", "{a: 1, inner: {b: 2}}"),
             "type": "dict",
             "variablesReference": 1002,
             "indexedVariables": 0,
@@ -372,6 +381,7 @@ def mock_capabilities():
         "supportsEvaluateForHovers": True,
         "supportsTerminateRequest": True,
         "supportsSetVariable": True,
+        "supportsSetExpression": MOCK.get("supportsSetExpression", True),
         "supportsCompletionsRequest": True,
         "completionTriggerCharacters": [".", "["],
         "supportsFunctionBreakpoints": True,
@@ -458,6 +468,10 @@ def handle_mock(req):
             dict(exception_info) if isinstance(exception_info, dict) else None
         )
         MOCK["stopOnException"] = bool(args.get("stopOnException"))
+        supports_set_expression = args.get("supportsSetExpression")
+        MOCK["supportsSetExpression"] = (
+            True if supports_set_expression is None else bool(supports_set_expression)
+        )
         MOCK["nested"] = bool(args.get("nestedVariables"))
         MOCK["paged"] = bool(args.get("pagedVariables"))
         MOCK["mixed"] = bool(args.get("mixedVariables"))
@@ -687,14 +701,14 @@ def handle_mock(req):
             variables = [
                 {
                     "name": "x",
-                    "value": overrides.get("1000:x", "42"),
+                    "value": mock_override("1000:x", "x", "42"),
                     "type": "int",
                     "variablesReference": 0,
                     "evaluateName": "x",
                 },
                 {
                     "name": "name",
-                    "value": overrides.get("1000:name", '"mock"'),
+                    "value": mock_override("1000:name", "name", '"mock"'),
                     "type": "str",
                     "variablesReference": 0,
                     "evaluateName": "name",
@@ -704,7 +718,7 @@ def handle_mock(req):
                 variables.append(
                     {
                         "name": "obj",
-                        "value": "{a: 1, inner: {b: 2}}",
+                        "value": mock_override("1000:obj", "obj", "{a: 1, inner: {b: 2}}"),
                         "type": "dict",
                         "variablesReference": 1002,
                         "evaluateName": "obj",
@@ -801,7 +815,7 @@ def handle_mock(req):
             variables = [
                 {
                     "name": "GLOBAL",
-                    "value": "true",
+                    "value": mock_override("1001:GLOBAL", None, "true"),
                     "type": "bool",
                     "variablesReference": 0,
                 }
@@ -810,14 +824,14 @@ def handle_mock(req):
             variables = [
                 {
                     "name": "a",
-                    "value": overrides.get("1002:a", "1"),
+                    "value": mock_override("1002:a", "obj.a", "1"),
                     "type": "int",
                     "variablesReference": 0,
                     "evaluateName": "obj.a",
                 },
                 {
                     "name": "inner",
-                    "value": "{b: 2}",
+                    "value": mock_override("1002:inner", "obj.inner", "{b: 2}"),
                     "type": "dict",
                     "variablesReference": 1003,
                     "evaluateName": "obj.inner",
@@ -827,7 +841,7 @@ def handle_mock(req):
             variables = [
                 {
                     "name": "b",
-                    "value": overrides.get("1003:b", "2"),
+                    "value": mock_override("1003:b", "obj.inner.b", "2"),
                     "type": "int",
                     "variablesReference": 0,
                     "evaluateName": "obj.inner.b",
@@ -845,6 +859,19 @@ def handle_mock(req):
             {"variablesReference": ref, "name": name, "value": value},
         )
         MOCK["overrides"][f"{ref}:{name}"] = value
+        respond(req, {"value": value, "type": "int", "variablesReference": 0})
+    elif command == "setExpression":
+        expression = str(args.get("expression", ""))
+        value = str(args.get("value", ""))
+        log(
+            "setExpression",
+            {
+                "expression": expression,
+                "frameId": args.get("frameId"),
+                "value": value,
+            },
+        )
+        MOCK["overrides"][f"expr:{expression}"] = value
         respond(req, {"value": value, "type": "int", "variablesReference": 0})
     elif command == "evaluate":
         expression = args.get("expression", "")
