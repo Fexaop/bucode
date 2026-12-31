@@ -9607,6 +9607,9 @@ impl Workbench {
                     ("file.close_others", "0_close@20"),
                     ("file.close_saved", "0_close@30"),
                     ("file.close_all", "0_close@40"),
+                    ("file.keep_editor", "0_pin@10"),
+                    ("file.pin_editor", "0_pin@20"),
+                    ("file.unpin_editor", "0_pin@30"),
                     ("view.split_editor", "1_layout@10"),
                     ("view.split_editor_down", "1_layout@20"),
                     ("view.close_editor_group", "1_layout@30"),
@@ -9654,6 +9657,9 @@ impl Workbench {
                     !ctx.eval("fileCopied") || !ctx.eval("explorerResourceIsFolder")
                 }
                 "file.reopen_with" => !ctx.eval("activeEditorAvailableEditorIds"),
+                "file.keep_editor" => !ctx.eval("activeEditorIsPreview"),
+                "file.pin_editor" => ctx.eval("activeEditorIsPinned"),
+                "file.unpin_editor" => !ctx.eval("activeEditorIsPinned"),
                 _ => false,
             };
             if suppressed {

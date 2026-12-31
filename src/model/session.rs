@@ -39,6 +39,9 @@ pub struct SessionFile {
     /// Stored start lines of explicitly folded ranges.
     #[serde(default)]
     pub folds: Vec<usize>,
+    /// Whether the tab was pinned when the session was saved.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -241,6 +244,7 @@ mod tests {
                 scroll_x: 0.0,
                 scroll_y: 57.0,
                 folds: vec![2, 9],
+                pinned: true,
             }],
             active: Some(0),
             sidebar: Some("Explorer".into()),

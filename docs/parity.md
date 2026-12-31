@@ -30,7 +30,7 @@ commit.
 
 Every ID in `src/model/commands.rs` (`COMMANDS`) is listed below by group.
 
-**File** — `file.new`, `file.open_file`, `file.open_folder`, `file.save`, `file.save_as`, `file.save_all`, `file.revert`, `file.duplicate`, `file.rename`, `file.close_editor`, `file.close_all`, `file.close_saved`, `file.close_others`, `file.close_to_right`, `file.reopen_closed_editor`, `file.reopen_with`, `workbench.action.toggleAutoSave`
+**File** — `file.new`, `file.open_file`, `file.open_folder`, `file.save`, `file.save_as`, `file.save_all`, `file.revert`, `file.duplicate`, `file.rename`, `file.close_editor`, `file.close_all`, `file.close_saved`, `file.close_others`, `file.close_to_right`, `file.keep_editor`, `file.pin_editor`, `file.unpin_editor`, `file.unpin_all_editors`, `file.reopen_closed_editor`, `file.reopen_with`, `workbench.action.toggleAutoSave`
 **Workspaces** — `workbench.action.closeFolder`
 **Explorer** — `explorer.new_file`, `explorer.new_folder`, `explorer.rename`, `explorer.delete`, `explorer.refresh`, `explorer.collapse_folders`, `explorer.reveal_active_file`, `explorer.open_to_side`, `explorer.reveal_in_os`, `explorer.copy_path`, `explorer.copy_relative_path`, `explorer.cut`, `explorer.copy`, `explorer.paste`, `explorer.cancel_cut`
 **View** — `view.next_editor`, `view.prev_editor`, `view.split_editor`, `view.split_editor_down`, `view.close_editor_group`, `view.move_editor_to_next_group`, `view.move_editor_to_previous_group`, `view.move_editor_to_new_group`, `editor.toggle_fold`, `editor.fold`, `editor.unfold`, `editor.fold_recursively`, `editor.unfold_recursively`, `editor.toggle_fold_recursively`, `editor.fold_all`, `editor.unfold_all`, `editor.fold_all_except`, `editor.unfold_all_except`, `editor.fold_level_1`, `editor.fold_level_2`, `editor.fold_level_3`, `editor.fold_level_4`, `editor.fold_level_5`, `editor.fold_level_6`, `editor.fold_level_7`, `editor.create_manual_fold`, `editor.remove_manual_folds`, `editor.fold_all_marker_regions`, `editor.unfold_all_marker_regions`, `editor.fold_all_block_comments`, `editor.toggle_import_fold`, `view.command_palette`, `view.quick_open`, `view.toggle_sidebar`, `breadcrumbs.toggle`, `editor.action.toggleWordWrap`, `editor.action.toggleMinimap`, `workbench.action.toggleMenuBar`, `workbench.action.toggleActivityBarVisibility`, `workbench.action.toggleStatusbarVisibility`, `view.explorer`, `view.search`, `view.replace`, `view.source_control`, `view.extensions`, `workbench.action.toggleMaximizedPanel`, `workbench.action.toggleZenMode`, `view.toggle_panel`, `view.problems`, `view.output`, `view.debug_console`, `view.chat`, `view.toggle_chat_sidebar`
@@ -68,6 +68,10 @@ keybindings, menus, and extension command references.
 | `workbench.action.closeSavedEditors` | `file.close_saved` | implemented |
 | `workbench.action.closeEditorsInOtherGroups` | `file.close_others` | implemented |
 | `workbench.action.closeEditorsToTheRight` | `file.close_to_right` | implemented |
+| `workbench.action.keepEditor` | `file.keep_editor` | implemented |
+| `workbench.action.pinEditor` | `file.pin_editor` | implemented |
+| `workbench.action.unpinEditor` | `file.unpin_editor` | implemented |
+| `workbench.action.unpinAllEditors` | `file.unpin_all_editors` | implemented |
 | `workbench.action.reopenClosedEditor` | `file.reopen_closed_editor` | implemented |
 | `workbench.action.reopenWithEditor` | `file.reopen_with` | implemented |
 | `explorer.newFile` | `explorer.new_file` | implemented |
@@ -336,6 +340,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Editor groups, split/move/close | implemented | Horizontal/vertical splits, group focus, close group, move tab commands. |
 | Tab drag/reorder | implemented | Pointer drag reorders single-group tabs and moves tabs between split groups with a drop marker; empty source groups collapse. |
 | Tab overflow scrolling | implemented | Tab strip scrolls horizontally with the wheel and reveals the active tab on activation; bar actions stay pinned. |
+| Pinned and preview tabs | implemented | Explorer single-click and Quick Open open previews (italic, replaced by the next preview, promoted on edit/pin/double-click); pinned tabs sort before unpinned tabs, render a pin glyph, persist in session state, and expose Keep/Pin/Unpin commands plus `activeEditorIsPinned`/`activeEditorIsPreview` context keys. |
 | Explorer file operations | partial | Create/rename/delete/copy path/reveal active/open to side/reveal in OS/cut/copy/paste with incremental naming/cut-move rebasing, File: Duplicate/Rename active file, multi-select (click/Ctrl/Shift/keyboard), batch copy/cut/paste/delete, VS Code root/folder/paste menu gating, pointer drag/drop move and copy with multi-select sources and root/folder targets; undo gaps. |
 | Workspace search and replace | implemented | Filters, include/exclude, regex/whole-word/preserve-case, background replace, atomic writes. |
 | Search editor | gap | Workspace search only; no dedicated search editor. |

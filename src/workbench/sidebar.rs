@@ -444,6 +444,7 @@ impl Workbench {
             let ctx_path = path.clone();
             let drag_path = path.clone();
             let click_path = path.clone();
+            let double_click_path = path.clone();
 
             let mut row_el = div()
                 .id(id)
@@ -466,6 +467,13 @@ impl Workbench {
                         return;
                     }
                     this.activate_explorer_row(&click_path, is_dir);
+                    cx.notify();
+                }))
+                .on_double_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    if is_dir || e.down.modifiers.control || e.down.modifiers.shift {
+                        return;
+                    }
+                    this.activate_explorer_row_permanent(&double_click_path, false);
                     cx.notify();
                 }))
                 .on_context_menu(cx.listener(

@@ -216,6 +216,8 @@ impl OpenDoc {
             scroll_y,
             untitled,
             restore_token,
+            pinned: false,
+            preview: false,
             backup_version: None,
             max_line_cols,
             minimap: None,
@@ -920,6 +922,11 @@ pub struct OpenDoc {
     /// Set while this is a deferred-restore placeholder awaiting its
     /// background load result. Cleared when the real document is installed.
     pub restore_token: Option<u64>,
+    /// Pinned tabs are kept permanently and ordered before unpinned tabs.
+    pub pinned: bool,
+    /// Preview tabs are temporary targets (Explorer single-click, Quick Open)
+    /// replaced by the next preview open and promoted on edit or double-click.
+    pub preview: bool,
     /// Document version captured in the hot-exit backup file, if one exists.
     pub(super) backup_version: Option<u64>,
     /// Cached maximum display width over the first 5,000 lines; clamp_scroll
@@ -3484,6 +3491,11 @@ impl Workbench {
         open.folds = meta.folds.iter().copied().collect();
         open.wrap_key = None;
         open.backup_version = open.doc.dirty.then_some(open.doc.version);
+        // Preserve tab pin/preview flags set when the placeholder was created.
+        if let Some(existing) = self.docs.get(idx) {
+            open.pinned = existing.pinned;
+            open.preview = existing.preview;
+        }
         self.docs[idx] = open;
         if lsp_active {
             self.lsp_did_open(idx);
@@ -3704,9 +3716,16 @@ impl Workbench {
 
     // ---- documents --------------------------------------------------------
 
-    /// Loads a file into a tab (or activates its existing tab).
+    /// Loads a file into a permanent tab (or activates its existing tab).
     pub fn load_file(&mut self, path: &Path) {
         let _ = self.load_file_checked(path);
+    }
+
+    /// Loads a file into a preview tab (Explorer single-click, Quick Open).
+    /// The preview is replaced by the next preview open and promoted on edit,
+    /// pin, or a permanent open of the same file.
+    pub fn load_file_preview(&mut self, path: &Path) {
+        let _ = self.load_file_with_options(path, None, true);
     }
 
     /// Open CLI positional paths in order, keeping the last one active.
@@ -3755,6 +3774,15 @@ impl Workbench {
         path: &Path,
         view_type: Option<&str>,
     ) -> bool {
+        self.load_file_with_options(path, view_type, false)
+    }
+
+    fn load_file_with_options(
+        &mut self,
+        path: &Path,
+        view_type: Option<&str>,
+        preview: bool,
+    ) -> bool {
         self.sync_navigation_location(navigation::NavReason::Normal);
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         match view_type.map(str::trim).filter(|value| !value.is_empty()) {
@@ -3792,6 +3820,9 @@ impl Workbench {
                 else {
                     return false;
                 };
+                if !preview && self.docs.get(i).is_some_and(|open| open.preview) {
+                    self.docs[i].preview = false;
+                }
                 self.active = Some(i);
                 self.active_webview = None;
                 self.settings_open = false;
@@ -3807,8 +3838,37 @@ impl Workbench {
         }
         match TextDocument::open(&path) {
             Ok(doc) => {
-                let idx = self.docs.len();
-                self.docs.push(OpenDoc::fresh(doc, 0.0, 0.0, None));
+                let mut open = OpenDoc::fresh(doc, 0.0, 0.0, None);
+                open.preview = preview;
+                let idx = if let Some(idx) = preview
+                    .then(|| self.replaceable_preview_doc())
+                    .flatten()
+                {
+                    // Reuse the preview tab's slot so splits and tab order
+                    // stay intact. Only replace when the old preview is
+                    // confined to the active group; other groups keep it.
+                    if let Some(old) = self.docs.get(idx) {
+                        if let Some(old_path) = old.doc.path.clone() {
+                            let lang = old.doc.language;
+                            self.lsp_did_close(&old_path, lang);
+                        }
+                    }
+                    self.forget_deferred_doc(idx);
+                    self.clear_doc_backup(idx);
+                    let old_untitled = self.docs[idx]
+                        .untitled
+                        .clone()
+                        .filter(|_| self.docs[idx].doc.path.is_none());
+                    self.docs[idx] = open;
+                    if let Some(name) = old_untitled {
+                        self.navigation.remove_untitled(&name);
+                    }
+                    idx
+                } else {
+                    let idx = self.docs.len();
+                    self.docs.push(open);
+                    idx
+                };
                 self.active = Some(idx);
                 self.active_webview = None;
                 self.settings_open = false;
@@ -3830,6 +3890,140 @@ impl Workbench {
             Err(e) => {
                 self.status_message = Some(format!("Cannot open {}: {}", path.display(), e));
                 false
+            }
+        }
+    }
+
+    /// Slot of a non-pinned clean preview tab that a new preview open may
+    /// reuse. In split mode the preview must live only in the active group so
+    /// replacing it never changes another group's contents.
+    fn replaceable_preview_doc(&self) -> Option<usize> {
+        let eligible = |idx: usize| {
+            self.docs.get(idx).is_some_and(|open| {
+                open.preview
+                    && !open.pinned
+                    && !open.doc.dirty
+                    && open.restore_token.is_none()
+            })
+        };
+        if let Some(split) = self.split.as_ref() {
+            let group = split.active_group.min(split.groups.len().saturating_sub(1));
+            split.tabs(group).iter().copied().find(|&idx| {
+                eligible(idx)
+                    && (0..split.group_count())
+                        .filter(|&g| split.tabs(g).contains(&idx))
+                        .count()
+                        == 1
+            })
+        } else {
+            (0..self.docs.len()).find(|&idx| eligible(idx))
+        }
+    }
+
+    /// Keep pinned tabs before unpinned tabs in every tab strip. Stable so
+    /// relative order within each partition is preserved.
+    pub(crate) fn normalize_pinned_order(&mut self) {
+        if let Some(split) = self.split.as_mut() {
+            let mut changed = false;
+            for group in &mut split.groups {
+                let mut pinned = Vec::new();
+                let mut unpinned = Vec::new();
+                for &tab in &group.tabs {
+                    if self.docs.get(tab).is_some_and(|open| open.pinned) {
+                        pinned.push(tab);
+                    } else {
+                        unpinned.push(tab);
+                    }
+                }
+                if !pinned.is_empty() && !unpinned.is_empty() {
+                    pinned.extend(unpinned);
+                    if pinned != group.tabs {
+                        group.tabs = pinned;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                split.sync_legacy();
+            }
+        } else {
+            let mut order: Vec<usize> = (0..self.docs.len()).collect();
+            order.sort_by_key(|&i| !self.docs[i].pinned);
+            if order.iter().enumerate().any(|(pos, &old)| pos != old) {
+                self.reorder_docs(&order);
+            }
+        }
+    }
+
+    /// Pin a tab at the end of the pinned region and make it permanent.
+    pub fn pin_doc(&mut self, idx: usize) {
+        let Some(open) = self.docs.get_mut(idx) else {
+            return;
+        };
+        if open.pinned && !open.preview {
+            return;
+        }
+        open.pinned = true;
+        open.preview = false;
+        self.normalize_pinned_order();
+        self.schedule_session_save();
+    }
+
+    /// Unpin a tab; it stays a permanent tab.
+    pub fn unpin_doc(&mut self, idx: usize) {
+        let Some(open) = self.docs.get_mut(idx) else {
+            return;
+        };
+        if !open.pinned {
+            return;
+        }
+        open.pinned = false;
+        self.normalize_pinned_order();
+        self.schedule_session_save();
+    }
+
+    pub fn unpin_all_editors(&mut self) {
+        if self.docs.iter().any(|open| open.pinned) {
+            for open in &mut self.docs {
+                open.pinned = false;
+            }
+            self.normalize_pinned_order();
+            self.schedule_session_save();
+        }
+    }
+
+    /// Turn the active preview tab (if any) into a permanent tab.
+    pub fn keep_active_editor(&mut self) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        if let Some(open) = self.docs.get_mut(idx) {
+            if open.preview {
+                open.preview = false;
+                self.schedule_session_save();
+            }
+        }
+    }
+
+    pub fn pin_active_editor(&mut self) {
+        if let Some(idx) = self.active {
+            self.pin_doc(idx);
+        }
+    }
+
+    pub fn unpin_active_editor(&mut self) {
+        if let Some(idx) = self.active {
+            self.unpin_doc(idx);
+        }
+    }
+
+    /// Editing a preview tab turns it into a permanent tab (VS Code preview
+    /// promotion). Hot path: one bool read, no allocation when already
+    /// permanent.
+    pub(super) fn promote_active_preview(&mut self) {
+        if let Some(open) = self.active.and_then(|idx| self.docs.get_mut(idx)) {
+            if open.preview {
+                open.preview = false;
             }
         }
     }
@@ -4119,6 +4313,7 @@ impl Workbench {
             let mut order = order;
             order.insert(target, doc);
             self.reorder_docs(&order);
+            self.normalize_pinned_order();
             self.find.index = 0;
             self.schedule_session_save();
             return true;
@@ -4137,6 +4332,7 @@ impl Workbench {
                 changed = self.reorder_group_tabs(to_group, doc, index);
             }
             if changed {
+                self.normalize_pinned_order();
                 self.find.index = 0;
                 self.tab_menu_reset();
                 self.schedule_session_save();
@@ -4181,6 +4377,7 @@ impl Workbench {
         split.set_active(group, Some(doc));
         self.active = Some(doc);
         self.split = Some(split);
+        self.normalize_pinned_order();
         if self.split.as_ref().is_some_and(|s| s.groups.len() <= 1) {
             self.collapse_single_group_split();
         }
@@ -5624,6 +5821,19 @@ impl Workbench {
             self.workspace.toggle_dir(path);
             self.prune_explorer_selection_to_visible();
         } else {
+            self.load_file_preview(path);
+        }
+    }
+
+    /// Double-clicking an Explorer file opens/promotes it as a permanent tab.
+    pub(crate) fn activate_explorer_row_permanent(&mut self, path: &Path, is_dir: bool) {
+        self.focus = FocusArea::Explorer;
+        self.focused_view = None;
+        self.select_explorer_single(path);
+        if is_dir {
+            self.workspace.toggle_dir(path);
+            self.prune_explorer_selection_to_visible();
+        } else {
             self.load_file(path);
         }
     }
@@ -6889,7 +7099,21 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let active_version = self
+            .active
+            .and_then(|idx| self.docs.get(idx).map(|open| (idx, open.doc.version)));
         self.with_cursor_history(|this| this.execute_command_inner(id, args, window, cx));
+        // Commands that mutate the active buffer (format, replace, transform,
+        // LSP rename/actions) promote a preview tab just like typing does.
+        if let Some((idx, version)) = active_version {
+            if self
+                .docs
+                .get(idx)
+                .is_some_and(|open| open.preview && open.doc.version != version)
+            {
+                self.docs[idx].preview = false;
+            }
+        }
     }
 
     fn execute_command_inner(
@@ -6974,6 +7198,10 @@ impl Workbench {
             "file.close_saved" => self.request_close_saved(),
             "file.close_others" => self.request_close_others(),
             "file.close_to_right" => self.request_close_to_right(),
+            "file.keep_editor" => self.keep_active_editor(),
+            "file.pin_editor" => self.pin_active_editor(),
+            "file.unpin_editor" => self.unpin_active_editor(),
+            "file.unpin_all_editors" => self.unpin_all_editors(),
             "file.reopen_closed_editor" => self.reopen_closed_editor(),
             "file.reopen_with" => {
                 self.open_reopen_with_picker();
@@ -9375,22 +9603,41 @@ impl Workbench {
     pub fn key_context(&self) -> KeyContext {
         let focus = self.focus;
         let active = self.active_doc();
-        let (has_selection, has_multiple_selections, editor_is_open, resource_is_dirty, language, path) =
-            match active {
-                Some(open) => (
-                    open.doc.selected_range().is_some(),
-                    open.has_multi_cursor(),
-                    true,
-                    open.doc.dirty,
-                    open.doc
-                        .language
-                        .lsp_id()
-                        .unwrap_or("plaintext")
-                        .to_string(),
-                    open.doc.path.clone(),
-                ),
-                None => (false, false, false, false, "plaintext".to_string(), None),
-            };
+        let (
+            has_selection,
+            has_multiple_selections,
+            editor_is_open,
+            resource_is_dirty,
+            active_editor_is_pinned,
+            active_editor_is_preview,
+            language,
+            path,
+        ) = match active {
+            Some(open) => (
+                open.doc.selected_range().is_some(),
+                open.has_multi_cursor(),
+                true,
+                open.doc.dirty,
+                open.pinned,
+                open.preview,
+                open.doc
+                    .language
+                    .lsp_id()
+                    .unwrap_or("plaintext")
+                    .to_string(),
+                open.doc.path.clone(),
+            ),
+            None => (
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                "plaintext".to_string(),
+                None,
+            ),
+        };
         let resource_is_untitled = editor_is_open && path.is_none();
         let (scheme, filename, extname, dirname, path_str) = match path {
             Some(path) => {
@@ -9589,6 +9836,8 @@ impl Workbench {
             editor_is_open,
             resource_is_untitled,
             resource_is_dirty,
+            active_editor_is_pinned,
+            active_editor_is_preview,
             active_editor_group_empty: self.active.is_none(),
             readonly: false,
             can_navigate_back: self.navigation.can_go_back(),
@@ -9818,6 +10067,9 @@ impl Workbench {
             .lsp_id()
             .unwrap_or("plaintext")
             .to_string();
+        ctx.resource_is_dirty = open.doc.dirty;
+        ctx.active_editor_is_pinned = open.pinned;
+        ctx.active_editor_is_preview = open.preview;
         ctx.active_editor_available_editor_ids = open
             .doc
             .path
@@ -10271,6 +10523,7 @@ impl Workbench {
                 scroll_x,
                 scroll_y,
                 folds,
+                pinned: open.pinned,
             });
         }
         let debug_source_breakpoints = self
@@ -10540,7 +10793,7 @@ impl Workbench {
                     let scroll_x = file.scroll_x;
                     let scroll_y = file.scroll_y;
                     let folds = file.folds.clone();
-                    let open = if let Some(path) = &entry.path {
+                    let mut open = if let Some(path) = &entry.path {
                         if idx == active {
                             if let Some(doc) = active_doc.take() {
                                 let mut open = OpenDoc::restored(
@@ -10599,10 +10852,39 @@ impl Workbench {
                     } else {
                         continue;
                     };
+                    open.pinned = file.pinned;
                     docs.push(open);
                 }
                 if !docs.is_empty() {
-                    active = active.min(docs.len() - 1);
+                    // Stable pinned-first partition while remapping active,
+                    // because restored pinned state may not match file order.
+                    let count = docs.len();
+                    let mut remap = vec![0usize; count];
+                    let mut is_pinned = vec![false; count];
+                    let mut pinned = Vec::new();
+                    let mut unpinned = Vec::new();
+                    for (old, open) in docs.into_iter().enumerate() {
+                        if open.pinned {
+                            is_pinned[old] = true;
+                            remap[old] = pinned.len();
+                            pinned.push(open);
+                        } else {
+                            remap[old] = unpinned.len();
+                            unpinned.push(open);
+                        }
+                    }
+                    let pinned_len = pinned.len();
+                    let mut docs = pinned;
+                    docs.extend(unpinned);
+                    for (old, slot) in remap.iter_mut().enumerate() {
+                        if !is_pinned[old] {
+                            *slot += pinned_len;
+                        }
+                    }
+                    active = active
+                        .min(count.saturating_sub(1))
+                        .min(docs.len().saturating_sub(1));
+                    active = remap.get(active).copied().unwrap_or(active);
                     self.docs = docs;
                     self.active = Some(active);
                 }
@@ -11502,6 +11784,7 @@ mod tests {
             scroll_x: 0.0,
             scroll_y: 0.0,
             folds: Vec::new(),
+            pinned: false,
         }
     }
 

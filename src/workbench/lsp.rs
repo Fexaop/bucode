@@ -2132,6 +2132,7 @@ impl Workbench {
         typed: Option<char>,
         cx: &mut Context<Self>,
     ) {
+        self.promote_active_preview();
         let _ = self.lsp_cancel_hover();
         // Explicit completion popups filter in place and leave the document
         // untouched, so post-edit sync must not disturb them.
