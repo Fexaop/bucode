@@ -5,7 +5,8 @@ use blenderui::prelude::*;
 use serde_json::{Value, json};
 
 use crate::model::settings::{
-    user_settings_path, workspace_settings_path, write_user_setting, write_workspace_setting,
+    FoldingStrategy, ShowFoldingControls, user_settings_path, workspace_settings_path,
+    write_user_setting, write_workspace_setting,
 };
 
 use super::icons;
@@ -51,6 +52,11 @@ const LANGUAGE_OVERRIDABLE_KEYS: &[&str] = &[
     "editor.wordWrap",
     "editor.minimap.enabled",
     "editor.lineNumbers",
+    "editor.folding",
+    "editor.foldingStrategy",
+    "editor.showFoldingControls",
+    "editor.foldingHighlight",
+    "editor.foldingImportsByDefault",
     "breadcrumbs.enabled",
     "editor.formatOnSave",
     "files.trimTrailingWhitespace",
@@ -639,6 +645,30 @@ impl Workbench {
                 true,
             ),
             (
+                "settings-row-folding",
+                "Folding",
+                "Controls whether folding is enabled in the editor.",
+                "editor.folding",
+                s.folding,
+                false,
+            ),
+            (
+                "settings-row-folding-highlight",
+                "Folding Highlight",
+                "Controls whether the editor highlights folded lines.",
+                "editor.foldingHighlight",
+                s.folding_highlight,
+                false,
+            ),
+            (
+                "settings-row-folding-imports-by-default",
+                "Fold Imports By Default",
+                "Controls whether import blocks are folded by default.",
+                "editor.foldingImportsByDefault",
+                s.folding_imports_by_default,
+                false,
+            ),
+            (
                 "settings-row-breadcrumbs",
                 "Breadcrumbs",
                 "Controls whether breadcrumbs are shown above the editor.",
@@ -661,6 +691,139 @@ impl Workbench {
                     cx,
                 ));
             }
+        }
+        if row_matches(
+            "Folding Strategy",
+            "Controls how the editor calculates folding ranges.",
+            "editor.foldingStrategy",
+        ) {
+            let modified = modified_for("editor.foldingStrategy");
+            let current = language
+                .as_deref()
+                .and_then(|lang| self.settings.language_value(lang, "editor.foldingStrategy"))
+                .and_then(|value| value.as_str())
+                .and_then(FoldingStrategy::parse)
+                .unwrap_or(s.folding_strategy);
+            let click_language = language.clone();
+            let row = div()
+                .id("settings-row-folding-strategy")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let current = click_language
+                        .as_deref()
+                        .and_then(|lang| {
+                            this.settings.language_value(lang, "editor.foldingStrategy")
+                        })
+                        .and_then(|value| value.as_str())
+                        .and_then(FoldingStrategy::parse)
+                        .unwrap_or(this.settings.folding_strategy);
+                    let next = match current {
+                        FoldingStrategy::Auto => FoldingStrategy::Indentation,
+                        FoldingStrategy::Indentation => FoldingStrategy::Auto,
+                    };
+                    this.write_setting_target(
+                        scope,
+                        click_language.as_deref(),
+                        "editor.foldingStrategy",
+                        json!(next.as_str()),
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Folding Strategy", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls how the editor calculates folding ranges."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "editor.foldingStrategy",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(
+                        span()
+                            .class("setting-select-label")
+                            .child(current.as_str()),
+                    )
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
+        }
+        if row_matches(
+            "Show Folding Controls",
+            "Controls when the folding controls are shown in the gutter.",
+            "editor.showFoldingControls",
+        ) {
+            let modified = modified_for("editor.showFoldingControls");
+            let current = language
+                .as_deref()
+                .and_then(|lang| {
+                    self.settings
+                        .language_value(lang, "editor.showFoldingControls")
+                })
+                .and_then(|value| value.as_str())
+                .and_then(ShowFoldingControls::parse)
+                .unwrap_or(s.show_folding_controls);
+            let click_language = language.clone();
+            let row = div()
+                .id("settings-row-show-folding-controls")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let current = click_language
+                        .as_deref()
+                        .and_then(|lang| {
+                            this.settings
+                                .language_value(lang, "editor.showFoldingControls")
+                        })
+                        .and_then(|value| value.as_str())
+                        .and_then(ShowFoldingControls::parse)
+                        .unwrap_or(this.settings.show_folding_controls);
+                    let next = match current {
+                        ShowFoldingControls::Mouseover => ShowFoldingControls::Always,
+                        ShowFoldingControls::Always => ShowFoldingControls::Never,
+                        ShowFoldingControls::Never => ShowFoldingControls::Mouseover,
+                    };
+                    this.write_setting_target(
+                        scope,
+                        click_language.as_deref(),
+                        "editor.showFoldingControls",
+                        json!(next.as_str()),
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Show Folding Controls", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child(
+                                    "Controls when the folding controls are shown in the gutter.",
+                                ),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "editor.showFoldingControls",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(
+                        span()
+                            .class("setting-select-label")
+                            .child(current.as_str()),
+                    )
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
         }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(
@@ -999,6 +1162,11 @@ impl Workbench {
                     "editor.wordWrap" => this.settings.word_wrap,
                     "editor.minimap.enabled" => this.settings.minimap,
                     "editor.lineNumbers" => this.settings.line_numbers,
+                    "editor.folding" => this.settings.folding,
+                    "editor.foldingHighlight" => this.settings.folding_highlight,
+                    "editor.foldingImportsByDefault" => {
+                        this.settings.folding_imports_by_default
+                    }
                     "breadcrumbs.enabled" => this.settings.breadcrumbs,
                     "window.menuBarVisibility" => this.settings.menu_bar_visible(),
                     "workbench.activityBar.visible" => this.settings.activity_bar_visible,

@@ -11785,6 +11785,106 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
 }
 
 #[test]
+fn folding_settings_disable_controls_strategy_and_import_defaults() {
+    // Disabled folding clears ranges, hides chevrons, and guards commands.
+    let dir = temp_dir("fold-disabled");
+    let file = dir.join("main.rs");
+    std::fs::write(&file, "fn a() {\n    let x = 1;\n}\n").unwrap();
+    let cfg = temp_config("fold-disabled");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "editor.folding": false, "editor.showFoldingControls": "never" }"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].fold_ranges.is_empty());
+            assert!(!wb.foldable_at_line(0));
+        }
+        assert!(cx.element_bounds(w, "fold-toggle-0").is_none());
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.fold_all", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).docs[0].folds.is_empty());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+
+    // Indentation strategy folds brace languages by leading whitespace.
+    let dir = temp_dir("fold-strategy");
+    let file = dir.join("main.rs");
+    std::fs::write(
+        &file,
+        "fn f() {\n    if true {\n        let x = 1;\n    }\n}\n",
+    )
+    .unwrap();
+    let cfg = temp_config("fold-strategy");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "editor.foldingStrategy": "indentation" }"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let ranges = &wb(&h, cx).docs[0].fold_ranges;
+        assert!(ranges.contains(&(0, 3)), "{ranges:?}");
+        assert!(!ranges.contains(&(0, 4)), "{ranges:?}");
+        // Changing the strategy invalidates cached ranges without an edit.
+        h.update(cx, |wb, _, _| {
+            wb.settings.folding_strategy =
+                bucode::model::settings::FoldingStrategy::Auto;
+            wb.refresh_active_wrap();
+        });
+        let ranges = &wb(&h, cx).docs[0].fold_ranges;
+        assert!(ranges.contains(&(0, 4)), "{ranges:?}");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+
+    // Imports fold once by default and stay unfolded after a refresh.
+    let dir = temp_dir("fold-imports");
+    let file = dir.join("main.rs");
+    std::fs::write(
+        &file,
+        "use std::fmt;\nuse std::fs::{\n    File,\n};\nfn main() {}\n",
+    )
+    .unwrap();
+    let cfg = temp_config("fold-imports");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "editor.foldingImportsByDefault": true }"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].fold_ranges.contains(&(0, 3)));
+            assert!(wb.docs[0].folds.contains(&0), "imports folded by default");
+        }
+        h.update(cx, |wb, _, _| {
+            wb.unfold_all();
+            wb.refresh_active_wrap();
+        });
+        assert!(!wb(&h, cx).docs[0].folds.contains(&0));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn folding_navigation_goto_parent_previous_and_next() {
     let dir = temp_dir("fold-nav");
     let file = dir.join("main.rs");

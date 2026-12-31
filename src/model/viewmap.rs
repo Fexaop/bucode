@@ -347,130 +347,32 @@ fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
 /// folds after an edit does not allocate per-line char buffers or rescan
 /// nested blocks quadratically.
 pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
+    detect_folds_with_strategy(doc, crate::model::settings::FoldingStrategy::Auto)
+}
+
+/// Detect heuristic fold ranges using `strategy`. `Auto` keeps the language's
+/// native heuristic (braces or indentation); `Indentation` forces the
+/// indentation stack even for brace-based languages.
+pub fn detect_folds_with_strategy(
+    doc: &TextDocument,
+    strategy: crate::model::settings::FoldingStrategy,
+) -> Vec<(usize, usize)> {
+    use crate::model::settings::FoldingStrategy;
+
     let line_count = doc.line_count();
     if line_count > MAX_WRAP_LINES {
         return Vec::new();
     }
     let lang = doc.language;
     let mut ranges: Vec<(usize, usize)> = Vec::new();
-    if lang.indent_folds() {
-            let mut stack: Vec<(usize, usize)> = Vec::new();
-            let mut last_meaningful: Option<usize> = None;
-            for i in 0..line_count {
-                let line = doc.line(i);
-                let bytes = line.as_bytes();
-                let mut p = 0;
-                while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
-                    p += 1;
-                }
-                if p >= bytes.len() || bytes[p] == b'#' {
-                    continue;
-                }
-                let mut indent = 0usize;
-                for &b in &bytes[..p] {
-                    if b == b'\t' {
-                        indent += TAB_WIDTH - (indent % TAB_WIDTH);
-                    } else {
-                        indent += 1;
-                    }
-                }
-                while let Some(&(top_indent, start)) = stack.last() {
-                    if indent > top_indent {
-                        break;
-                    }
-                    stack.pop();
-                    if let Some(end) = last_meaningful {
-                        if end > start {
-                            ranges.push((start, end));
-                        }
-                    }
-                }
-                stack.push((indent, i));
-                last_meaningful = Some(i);
-            }
-            while let Some((_, start)) = stack.pop() {
-                if let Some(end) = last_meaningful {
-                    if end > start {
-                        ranges.push((start, end));
-                    }
-                }
-            }
-    } else if lang.brace_folds() {
-            let mut stack: Vec<usize> = Vec::new();
-            let mut in_block_comment = false;
-            // Template literals may span lines; single/double quotes are reset
-            // at each line end below so Rust lifetimes ('a) don't look like
-            // unclosed strings.
-            let mut in_string: Option<u8> = None;
-            for i in 0..line_count {
-                let line = doc.line(i);
-                let bytes = line.as_bytes();
-                let len = bytes.len();
-                let mut k = 0usize;
-                while k < len {
-                    let ch = bytes[k];
-                    if in_block_comment {
-                        if ch == b'*' && k + 1 < len && bytes[k + 1] == b'/' {
-                            in_block_comment = false;
-                            k += 2;
-                        } else {
-                            k += 1;
-                        }
-                        continue;
-                    }
-                    if let Some(q) = in_string {
-                        if ch == b'\\' {
-                            k += 2;
-                        } else {
-                            if ch == q {
-                                in_string = None;
-                            }
-                            k += 1;
-                        }
-                        continue;
-                    }
-                    if ch == b'/' && k + 1 < len {
-                        let next = bytes[k + 1];
-                        if next == b'/' {
-                            break;
-                        }
-                        if next == b'*' {
-                            in_block_comment = true;
-                            k += 2;
-                            continue;
-                        }
-                    }
-                    if ch == b'\'' {
-                        // Rust lifetimes (`'a`) and C++ digit separators
-                        // (`1'000`) are not strings; only skip real char
-                        // literals so braces after them still count.
-                        if let Some(end) = char_literal_end(bytes, k) {
-                            k = end;
-                        } else {
-                            k += 1;
-                        }
-                        continue;
-                    }
-                    if ch == b'"' || ch == b'`' {
-                        in_string = Some(ch);
-                        k += 1;
-                        continue;
-                    }
-                    if ch == b'{' {
-                        stack.push(i);
-                    } else if ch == b'}' {
-                        if let Some(start) = stack.pop() {
-                            if i > start {
-                                ranges.push((start, i));
-                            }
-                        }
-                    }
-                    k += 1;
-                }
-                if in_string != Some(b'`') {
-                    in_string = None;
-                }
-            }
+    let use_indent = match strategy {
+        FoldingStrategy::Indentation => true,
+        FoldingStrategy::Auto => lang.indent_folds(),
+    };
+    if use_indent {
+        indent_fold_ranges(doc, line_count, &mut ranges);
+    } else if strategy == FoldingStrategy::Auto && lang.brace_folds() {
+        brace_fold_ranges(doc, line_count, &mut ranges);
     }
     ranges.extend(region_fold_ranges(doc));
     ranges.extend(block_comment_fold_ranges(doc));
@@ -488,6 +390,135 @@ pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
         out.push((start, end));
     }
     out
+}
+
+fn indent_fold_ranges(
+    doc: &TextDocument,
+    line_count: usize,
+    ranges: &mut Vec<(usize, usize)>,
+) {
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut last_meaningful: Option<usize> = None;
+    for i in 0..line_count {
+        let line = doc.line(i);
+        let bytes = line.as_bytes();
+        let mut p = 0;
+        while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
+            p += 1;
+        }
+        if p >= bytes.len() || bytes[p] == b'#' {
+            continue;
+        }
+        let mut indent = 0usize;
+        for &b in &bytes[..p] {
+            if b == b'\t' {
+                indent += TAB_WIDTH - (indent % TAB_WIDTH);
+            } else {
+                indent += 1;
+            }
+        }
+        while let Some(&(top_indent, start)) = stack.last() {
+            if indent > top_indent {
+                break;
+            }
+            stack.pop();
+            if let Some(end) = last_meaningful {
+                if end > start {
+                    ranges.push((start, end));
+                }
+            }
+        }
+        stack.push((indent, i));
+        last_meaningful = Some(i);
+    }
+    while let Some((_, start)) = stack.pop() {
+        if let Some(end) = last_meaningful {
+            if end > start {
+                ranges.push((start, end));
+            }
+        }
+    }
+}
+
+fn brace_fold_ranges(
+    doc: &TextDocument,
+    line_count: usize,
+    ranges: &mut Vec<(usize, usize)>,
+) {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut in_block_comment = false;
+    // Template literals may span lines; single/double quotes are reset at each
+    // line end below so Rust lifetimes ('a) don't look like unclosed strings.
+    let mut in_string: Option<u8> = None;
+    for i in 0..line_count {
+        let line = doc.line(i);
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let mut k = 0usize;
+        while k < len {
+            let ch = bytes[k];
+            if in_block_comment {
+                if ch == b'*' && k + 1 < len && bytes[k + 1] == b'/' {
+                    in_block_comment = false;
+                    k += 2;
+                } else {
+                    k += 1;
+                }
+                continue;
+            }
+            if let Some(q) = in_string {
+                if ch == b'\\' {
+                    k += 2;
+                } else {
+                    if ch == q {
+                        in_string = None;
+                    }
+                    k += 1;
+                }
+                continue;
+            }
+            if ch == b'/' && k + 1 < len {
+                let next = bytes[k + 1];
+                if next == b'/' {
+                    break;
+                }
+                if next == b'*' {
+                    in_block_comment = true;
+                    k += 2;
+                    continue;
+                }
+            }
+            if ch == b'\'' {
+                // Rust lifetimes (`'a`) and C++ digit separators (`1'000`) are
+                // not strings; only skip real char literals so braces after
+                // them still count.
+                if let Some(end) = char_literal_end(bytes, k) {
+                    k = end;
+                } else {
+                    k += 1;
+                }
+                continue;
+            }
+            if ch == b'"' || ch == b'`' {
+                in_string = Some(ch);
+                k += 1;
+                continue;
+            }
+            if ch == b'{' {
+                stack.push(i);
+            } else if ch == b'}' {
+                if let Some(start) = stack.pop() {
+                    if i > start {
+                        ranges.push((start, i));
+                    }
+                }
+            }
+            k += 1;
+        }
+        if in_string != Some(b'`') {
+            in_string = None;
+        }
+    }
 }
 
 /// Parse a VS Code region marker from a (trimmed) comment line.
@@ -977,5 +1008,29 @@ mod tests {
             "use std::fmt;\nuse std::fs::{\n    File,\n};\nfn main() {}\n",
         );
         assert_eq!(import_fold_ranges(&rust_imports), vec![(0, 3)]);
+    }
+
+    #[test]
+    fn folding_strategy_switches_brace_language_to_indentation() {
+        use crate::model::settings::FoldingStrategy;
+
+        let rs = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "fn f() {\n    if true {\n        let x = 1;\n    }\n}\n",
+        );
+        let auto = detect_folds(&rs);
+        assert!(auto.contains(&(0, 4)), "{auto:?}");
+        let indent = detect_folds_with_strategy(&rs, FoldingStrategy::Indentation);
+        assert!(!indent.contains(&(0, 4)), "{indent:?}");
+        assert!(indent.contains(&(0, 3)), "{indent:?}");
+
+        let py = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.py")),
+            "def f():\n    if True:\n        x = 1\n    return x\n",
+        );
+        assert_eq!(
+            detect_folds_with_strategy(&py, FoldingStrategy::Indentation),
+            detect_folds_with_strategy(&py, FoldingStrategy::Auto)
+        );
     }
 }

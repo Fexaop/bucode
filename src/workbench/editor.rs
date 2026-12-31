@@ -14,7 +14,7 @@ use crate::model::document::{
     byte_of_col, char_col_from_utf16, display_col, expand_tabs_with_width,
 };
 use crate::model::keymap::{Chord, Lookup, normalize_key};
-use crate::model::settings::Theme;
+use crate::model::settings::{ShowFoldingControls, Theme};
 use crate::model::syntax::{Language, Token, TokenKind};
 use crate::model::theme::ColorTheme;
 
@@ -3456,6 +3456,13 @@ impl Workbench {
         let show_cursor = focused && matches!(self.focus, FocusArea::Editor | FocusArea::Find);
         let line_numbers =
             self.doc_bool_setting(idx, "editor.lineNumbers", self.settings.line_numbers);
+        let folding_enabled = self.doc_folding_enabled(idx);
+        let show_folding_controls = self.doc_show_folding_controls(idx);
+        let folding_highlight = self.doc_bool_setting(
+            idx,
+            "editor.foldingHighlight",
+            self.settings.folding_highlight,
+        );
 
         let find_open = self.find.open;
         let find_focus = self.focus == FocusArea::Find;
@@ -3691,6 +3698,22 @@ impl Workbench {
                         div()
                             .id(format!("debug-line-{group}"))
                             .class("debug-line")
+                            .left(px(gutter_w))
+                            .top(px(y))
+                            .w(px((vp_w - gutter_w - 14.0).max(10.0)))
+                            .h(px(LINE_H)),
+                    );
+                }
+            }
+        }
+
+        if folding_enabled && folding_highlight {
+            for rv in &rows {
+                if rv.folded {
+                    let y = rv.row as f32 * LINE_H - scroll_y;
+                    layers.push(
+                        div()
+                            .class("fold-highlight")
                             .left(px(gutter_w))
                             .top(px(y))
                             .w(px((vp_w - gutter_w - 14.0).max(10.0)))
@@ -4365,18 +4388,28 @@ impl Workbench {
             }
             line_els.push(line_el);
 
-            if rv.first_seg && rv.foldable {
+            if folding_enabled
+                && rv.first_seg
+                && rv.foldable
+                && show_folding_controls != ShowFoldingControls::Never
+            {
                 let fold_id = if group == 0 {
                     format!("fold-toggle-{}", rv.line)
                 } else {
                     format!("fold-toggle-{}-g{}", rv.line, group)
                 };
+                let hover_class = if show_folding_controls == ShowFoldingControls::Mouseover {
+                    " hover-only"
+                } else {
+                    ""
+                };
                 numbers.push(
                     div()
                         .id(fold_id)
                         .class(format!(
-                            "fold-chevron{}",
-                            if rv.folded { " collapsed" } else { "" }
+                            "fold-chevron{}{}",
+                            if rv.folded { " collapsed" } else { "" },
+                            hover_class
                         ))
                         .top(px(y))
                         .child(icons::icon(if rv.folded {
@@ -4640,8 +4673,13 @@ impl Workbench {
         }
 
         // gutter (fixed horizontally, scrolls vertically with the text)
+        let gutter_class = if show_folding_controls == ShowFoldingControls::Mouseover {
+            "gutter fold-hover"
+        } else {
+            "gutter"
+        };
         let mut gutter = div()
-            .class("gutter")
+            .class(gutter_class)
             .w(px(gutter_w))
             .on_mouse_down(
                 MouseButton::Left,
@@ -4666,7 +4704,12 @@ impl Workbench {
                         let rel_x = e.position.x.0 - this.geom.vp_x;
                         if rel_x < 18.0 {
                             let is_active = idx == this.active.unwrap_or(idx);
-                            if is_active && this.foldable_at_line(line) {
+                            let fold_click = is_active
+                                && this.doc_folding_enabled(idx)
+                                && this.doc_show_folding_controls(idx)
+                                    != ShowFoldingControls::Never
+                                && this.foldable_at_line(line);
+                            if fold_click {
                                 this.toggle_fold_at(line);
                             } else {
                                 this.debug_toggle_breakpoint_for_line(idx, line, cx);
