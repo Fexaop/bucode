@@ -222,6 +222,11 @@ pub struct Settings {
     /// `explorer.incrementalNaming`: collision strategy for pasted Explorer
     /// entries (`simple`, `smart`, or `disabled`).
     pub explorer_incremental_naming: IncrementalNaming,
+    /// `explorer.decorations.colors`: color Explorer labels/badges by
+    /// decoration (SCM status, diagnostics).
+    pub explorer_decorations_colors: bool,
+    /// `explorer.decorations.badges`: show Explorer decoration badges.
+    pub explorer_decorations_badges: bool,
     /// Shell used by the integrated terminal (`bucode.terminalShell`).
     pub terminal_shell: Option<String>,
     /// Terminal profiles configured for the current platform
@@ -264,6 +269,8 @@ impl Default for Settings {
             files_exclude: Vec::new(),
             search_exclude: Vec::new(),
             explorer_incremental_naming: IncrementalNaming::Simple,
+            explorer_decorations_colors: true,
+            explorer_decorations_badges: true,
             terminal_shell: None,
             terminal_profiles: BTreeMap::new(),
             terminal_default_profile: None,
@@ -682,6 +689,16 @@ impl Settings {
                 ),
             }
         }
+        if let Some(val) = Self::lookup(v, &["explorer.decorations.colors"]) {
+            if let Some(b) = val.as_bool() {
+                self.explorer_decorations_colors = b;
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["explorer.decorations.badges"]) {
+            if let Some(b) = val.as_bool() {
+                self.explorer_decorations_badges = b;
+            }
+        }
         if let Some(val) = Self::lookup(v, &["bucode.terminalShell", "terminal.integrated.shell"]) {
             if let Some(t) = val.as_str() {
                 if !t.trim().is_empty() {
@@ -837,6 +854,8 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
         &["bucode.searchExclude", "search.exclude"],
     ),
     ("explorer.incrementalNaming", &["explorer.incrementalNaming"]),
+    ("explorer.decorations.colors", &["explorer.decorations.colors"]),
+    ("explorer.decorations.badges", &["explorer.decorations.badges"]),
     (
         "bucode.terminalShell",
         &["bucode.terminalShell", "terminal.integrated.shell"],
@@ -2033,6 +2052,24 @@ mod tests {
                 .any(|w| w.contains("explorer.incrementalNaming")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn explorer_decorations_settings_parse() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "explorer.decorations.colors": false,
+                "explorer.decorations.badges": false
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!s.explorer_decorations_colors);
+        assert!(!s.explorer_decorations_badges);
+        let defaults = Settings::default();
+        assert!(defaults.explorer_decorations_colors);
+        assert!(defaults.explorer_decorations_badges);
     }
 
     #[test]

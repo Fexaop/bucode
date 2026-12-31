@@ -352,7 +352,7 @@ impl Workbench {
         let root = self.workspace.root.clone();
         if self.git_root != root {
             self.git_root = root.clone();
-            self.git_status = Default::default();
+            self.set_git_status(Default::default());
             self.git_branches.clear();
             self.scm_collapsed_folders.clear();
             self.workspace.git_branch = None;
@@ -372,7 +372,7 @@ impl Workbench {
         let generation = self.git_generation;
         let Some(root) = self.workspace.root.clone() else {
             self.git_root = None;
-            self.git_status = Default::default();
+            self.set_git_status(Default::default());
             self.git_branches.clear();
             self.workspace.git_branch = None;
             cx.notify();
@@ -438,7 +438,7 @@ impl Workbench {
                         } else {
                             wb.git_branches.clear();
                         }
-                        wb.git_status = status;
+                        wb.set_git_status(status);
                         wb.refresh_git_palette_items();
                         cx.notify();
                     });
