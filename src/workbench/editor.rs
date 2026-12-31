@@ -1939,7 +1939,10 @@ impl Workbench {
             regex,
             selection,
         };
-        let matches = Rc::new(open.doc.find_all_with_options(&query, options, 2000));
+        // Keep every match so navigation, counts and replace-all are exact.
+        // Rendering only walks the matches intersecting visible line ranges
+        // (see below), so this does not add per-frame work for large match sets.
+        let matches = Rc::new(open.doc.find_all_with_options(&query, options, usize::MAX));
         open.find_cache = Some(FindCache {
             version,
             query,
@@ -2174,7 +2177,10 @@ impl Workbench {
             None
         };
         let mut total_delta: isize = 0;
-        let mut replacements: Vec<String> = Vec::with_capacity(matches.len());
+        // Borrow `base` for each replacement unless preserve-case needs a
+        // per-match transformed string, avoiding one allocation per match in
+        // the common replace-all case.
+        let mut replacements: Vec<Cow<'_, str>> = Vec::with_capacity(matches.len());
         {
             let open = self.active_doc();
             for m in matches.iter() {
@@ -2182,9 +2188,11 @@ impl Workbench {
                     let matched = open
                         .map(|o| o.doc.slice(m.start, m.end))
                         .unwrap_or_default();
-                    crate::model::document::preserve_case_replace(&matched, &base)
+                    Cow::Owned(crate::model::document::preserve_case_replace(
+                        &matched, &base,
+                    ))
                 } else {
-                    base.clone()
+                    Cow::Borrowed(base.as_str())
                 };
                 if let Some(o) = open {
                     let removed = o
@@ -2204,7 +2212,7 @@ impl Workbench {
         let edits: Vec<(Position, Position, &str)> = matches
             .iter()
             .zip(replacements.iter())
-            .map(|(m, replacement)| (m.start, m.end, replacement.as_str()))
+            .map(|(m, replacement)| (m.start, m.end, replacement.as_ref()))
             .collect();
         if let Some(open) = self.active_doc_mut() {
             open.doc.apply_edits_atomic(&edits, selection_after);
@@ -3568,26 +3576,46 @@ impl Workbench {
             find_count = matches.len();
             if find_count > 0 {
                 find_current = find_index.min(find_count - 1);
-                for (mi, m) in matches.iter().enumerate() {
-                    if m.end.line < first_line || m.start.line > last_line {
-                        continue;
-                    }
-                    let line_start = m.start.line.max(first_line);
-                    let line_end = m.end.line.min(last_line);
-                    for line in line_start..=line_end {
-                        let sc = if line == m.start.line { m.start.col } else { 0 };
-                        let ec = if line == m.end.line {
-                            m.end.col
-                        } else {
-                            self.docs[idx].doc.line_len(line)
-                        };
-                        if ec <= sc {
-                            continue;
+                // Matches are sorted by start and non-overlapping. Group the
+                // visible rows into contiguous line intervals and binary-search
+                // each interval so huge match sets cost O(log n + visible hits)
+                // per frame instead of scanning every match. This also skips
+                // matches hidden inside a folded region between visible rows.
+                let mut intervals: Vec<(usize, usize)> = Vec::new();
+                for rv in &rows {
+                    match intervals.last_mut() {
+                        Some((_, end)) if rv.line <= *end + 1 => {
+                            if rv.line > *end {
+                                *end = rv.line;
+                            }
                         }
-                        find_by_line
-                            .entry(line)
-                            .or_default()
-                            .push((sc, ec, mi == find_current));
+                        _ => intervals.push((rv.line, rv.line)),
+                    }
+                }
+                for (interval_start, interval_end) in intervals {
+                    let visible_start = Position::new(interval_start, 0);
+                    let start_idx = matches.partition_point(|m| m.end < visible_start);
+                    for (mi, m) in matches.iter().enumerate().skip(start_idx) {
+                        if m.start.line > interval_end {
+                            break;
+                        }
+                        let line_start = m.start.line.max(interval_start);
+                        let line_end = m.end.line.min(interval_end);
+                        for line in line_start..=line_end {
+                            let sc = if line == m.start.line { m.start.col } else { 0 };
+                            let ec = if line == m.end.line {
+                                m.end.col
+                            } else {
+                                self.docs[idx].doc.line_len(line)
+                            };
+                            if ec <= sc {
+                                continue;
+                            }
+                            find_by_line
+                                .entry(line)
+                                .or_default()
+                                .push((sc, ec, mi == find_current));
+                        }
                     }
                 }
             }

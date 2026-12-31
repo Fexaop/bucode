@@ -23630,6 +23630,72 @@ fn replace_all_is_a_single_undo_step() {
 }
 
 #[test]
+fn find_navigation_and_replace_all_beyond_2000_matches() {
+    let dir = temp_dir("find-uncapped");
+    let file = dir.join("many.txt");
+    std::fs::write(&file, "needle\n".repeat(2500)).unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        cx.simulate_key_with(w, "", "f", true, false);
+        cx.draw(w);
+        type_str(cx, w, "needle");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let cache = wb
+                .active_doc()
+                .and_then(|open| open.find_cache.as_ref())
+                .expect("find cache");
+            assert_eq!(cache.matches.len(), 2500);
+            assert_eq!(cache.matches[2499].start, Position::new(2499, 0));
+        }
+
+        // F3 wraps from the final match back to the first beyond the old cap.
+        h.update(cx, |wb, _, _| wb.find.index = 2499);
+        cx.draw(w);
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.index, 0);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection.anchor,
+            Position::new(0, 0)
+        );
+        cx.simulate_key_with(w, "", "F3", false, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.index, 2499);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection.anchor,
+            Position::new(2499, 0)
+        );
+
+        // Replace All covers every match in one undoable edit.
+        h.update(cx, |wb, _, cx| {
+            wb.find.replace = "x".to_string();
+            wb.find.replace_open = true;
+            cx.notify();
+        });
+        cx.draw(w);
+        let b = cx
+            .element_bounds(w, "find-replace-all")
+            .expect("replace all button");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "x\n".repeat(2500));
+        assert_eq!(
+            wb(&h, cx).status_message.as_deref(),
+            Some("Replaced 2500 occurrences")
+        );
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "needle\n".repeat(2500));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn expand_and_shrink_selection_use_local_smart_select_without_lsp() {
     use bucode::model::document::Selection;
 
