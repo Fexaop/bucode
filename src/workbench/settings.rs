@@ -921,6 +921,54 @@ impl Workbench {
             content = content.child(cat);
         }
 
+        // ---- Git ----------------------------------------------------------
+        let mut rows: Vec<Div> = Vec::new();
+        if row_matches(
+            "Decorations",
+            "Controls whether Git decorations such as quick-diff gutter markers are shown in editors.",
+            "git.decorations.enabled",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                language.as_deref(),
+                "settings-row-git-decorations",
+                "Decorations",
+                "Controls whether Git decorations such as quick-diff gutter markers are shown in editors.",
+                "git.decorations.enabled",
+                modified_for("git.decorations.enabled"),
+                s.git_decorations_enabled,
+                false,
+                cx,
+            ));
+        }
+        if row_matches(
+            "Editor Inline Blame",
+            "Controls whether inline Git blame annotations are shown on the current line.",
+            "git.blame.editorDecoration.enabled",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                language.as_deref(),
+                "settings-row-git-blame",
+                "Editor Inline Blame",
+                "Controls whether inline Git blame annotations are shown on the current line.",
+                "git.blame.editorDecoration.enabled",
+                modified_for("git.blame.editorDecoration.enabled"),
+                s.git_blame_enabled,
+                false,
+                cx,
+            ));
+        }
+        if !rows.is_empty() {
+            let mut cat = div().class("settings-category").child(
+                div().class("settings-category-title").child("Git"),
+            );
+            for row in rows {
+                cat = cat.child(row);
+            }
+            content = content.child(cat);
+        }
+
         // ---- Workspace files ---------------------------------------------
         if row_matches("Workspace Settings .bucode settings.json", "Open the workspace settings file in the editor.", "workspace settings") {
             let mut cat = div().class("settings-category").child(
@@ -1010,6 +1058,8 @@ impl Workbench {
                     }
                     "files.trimFinalNewlines" => this.settings.trim_final_newlines,
                     "files.insertFinalNewline" => this.settings.insert_final_newline,
+                    "git.decorations.enabled" => this.settings.git_decorations_enabled,
+                    "git.blame.editorDecoration.enabled" => this.settings.git_blame_enabled,
                     _ => value,
                 };
                 let current = click_language

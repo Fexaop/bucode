@@ -282,6 +282,8 @@ scope's `"[lang]"` block (with a removable language chip).
 | `files.trimTrailingWhitespaceInRegexAndStrings` | `trimTrailingWhitespaceInRegexAndStrings` | `true` | user, workspace | implemented |
 | `files.trimFinalNewlines` | `trimFinalNewlines` | `false` | user, workspace | implemented |
 | `files.insertFinalNewline` | `insertFinalNewline` | `false` | user, workspace | implemented |
+| `git.decorations.enabled` | — | `true` | user, workspace | implemented |
+| `git.blame.editorDecoration.enabled` | — | `true` | user, workspace | implemented |
 | `bucode.filesExclude` | `files.exclude` | `[]` | user, workspace | implemented |
 | `bucode.searchExclude` | `search.exclude` | `[]` | user, workspace | implemented |
 | `explorer.incrementalNaming` | — | `"simple"` | user, workspace | implemented |
@@ -342,7 +344,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Quick input / palette / confirm dialogs | partial | Single/multi pick, extension pick/input, confirm flows; shared single-line editing with cursor/selection/word motion and deletion; full VS Code QuickPick events/buttons and input validation partial. |
 | Notifications | partial | Severity, actions, dedupe, notification center history with severity filter/clear/read state, persisted do-not-show-again, source labels, notification-location progress toasts with cancellation; per-toast timers/settings and source attribution for extension API messages gaps. |
 | Output channels | partial | Separate bounded per-channel buffers with selector, extension append/clear/show selection, per-channel filter/level/timestamp/word-wrap/scroll-lock state, clear, and channel removal; extension-driven disposal events remain a gap. |
-| Source control | partial | Core git CLI flows: statuses, staging, commit, branches, branch create/checkout/merge/rebase with continue/skip/abort and in-progress operation state, stash push/apply/pop/drop (indexed), diff preview, SCM menus and `Git:` palette commands; partial staging, multi-repo, and conflict editor integration gaps. |
+| Source control | partial | Core git CLI flows: statuses, staging, commit, branches, branch create/checkout/merge/rebase with continue/skip/abort and in-progress operation state, stash push/apply/pop/drop (indexed), diff preview, quick-diff gutter markers and inline blame on the cursor line (background, version-cached), SCM menus and `Git:` palette commands; partial staging, multi-repo, blame hover/actions, and conflict editor integration gaps. |
 | Debug | partial | Primary session plus compounds, breakpoints, variables, watch, console, exceptionInfo/loadedSources and capabilities events; remaining reverse requests and settings UI gaps. |
 | Terminal | partial | PTY-backed VT100, tabs via task/extension terminals, platform `profiles.*`/`defaultProfile.*` settings with profile picker and default-profile persistence, find widget with case toggle/next/previous match highlighting and scrollback navigation; splits, reflow, mouse reporting gaps. |
 | Tasks | partial | `tasks.json` with per-task platform overrides, local `problemMatcher` declarations/inline/built-in catalogs producing Problems diagnostics, `applyTo` open/closed/all document filtering, `fileLocation: ["search", {include, exclude}]` resolution, extension matchers, custom execution; extension task dependency composition gap. |

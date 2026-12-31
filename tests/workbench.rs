@@ -28215,3 +28215,121 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn editor_quick_diff_gutter_and_inline_blame_follow_edits_and_settings() {
+    if !require_git("editor_quick_diff_gutter_and_inline_blame_follow_edits_and_settings") {
+        return;
+    }
+    let dir = temp_dir("quick-diff-blame");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-q", "-m", "initial"]);
+    let cfg = temp_config("quick-diff-blame");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            wb.load_file(&file);
+            cx.notify();
+        })
+        .unwrap();
+        let loaded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs.iter().any(|open| {
+                open.doc.path.as_deref() == Some(file.as_path())
+                    && open.quick_diff.is_some()
+                    && open.blame.is_some()
+            })
+        });
+        assert!(loaded, "quick diff/blame workers did not finish");
+        cx.draw(w);
+        let idx = wb(&h, cx)
+            .docs
+            .iter()
+            .position(|open| open.doc.path.as_deref() == Some(file.as_path()))
+            .unwrap();
+        assert_eq!(
+            wb(&h, cx).docs[idx]
+                .quick_diff
+                .as_ref()
+                .unwrap()
+                .2
+                .marker(0),
+            None
+        );
+        assert!(cx.element_bounds(w, "inline-blame").is_some());
+
+        // Edit line 2: quick diff marks it modified, inline blame hides while
+        // the buffer is dirty.
+        h.update(cx, |wb, _, cx| {
+            let open = &mut wb.docs[idx];
+            open.doc.set_cursor(Position::new(1, 0), false);
+            open.doc.insert_text("X");
+            cx.notify();
+        })
+        .unwrap();
+        let edited = pump_until(cx, w, &h, timeout, |wb| {
+            let open = &wb.docs[idx];
+            open.quick_diff
+                .as_ref()
+                .is_some_and(|(v, _, _)| *v == open.doc.version)
+        });
+        assert!(edited, "quick diff did not refresh after edit");
+        cx.draw(w);
+        {
+            let open = &wb(&h, cx).docs[idx];
+            assert_eq!(
+                open.quick_diff.as_ref().unwrap().2.marker(1),
+                Some(bucode::model::quick_diff::DiffMarker::Modified)
+            );
+            assert!(cx.element_bounds(w, "quick-diff-1").is_some());
+            assert!(cx.element_bounds(w, "inline-blame").is_none());
+        }
+
+        // Saving clears dirty and re-runs blame for the new version.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.save", window, cx);
+        })
+        .unwrap();
+        let saved = pump_until(cx, w, &h, timeout, |wb| {
+            let open = &wb.docs[idx];
+            !open.doc.dirty
+                && open
+                    .blame
+                    .as_ref()
+                    .is_some_and(|(v, _, _)| *v == open.doc.version)
+        });
+        assert!(saved, "blame did not refresh after save");
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-blame").is_some());
+
+        // Disabling inline blame hides the label even when blame data exists.
+        h.update(cx, |wb, _, cx| {
+            wb.settings.git_blame_enabled = false;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inline-blame").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

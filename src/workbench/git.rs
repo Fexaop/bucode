@@ -2,12 +2,15 @@
 //! discard/commit actions, commit-message input and the sidebar list.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::thread;
 
 use blenderui::prelude::*;
 
+use crate::model::blame::BlameFile;
 use crate::model::git::{self, GitChange, GitOperation};
 use crate::model::keymap::KeyContext;
+use crate::model::quick_diff::{self, MAX_QUICK_DIFF_LINES, QuickDiff};
 
 use super::extensions::serialize_path_uri;
 use super::icons;
@@ -444,6 +447,146 @@ impl Workbench {
                     });
                 });
             });
+    }
+
+    /// Kick off background quick-diff and inline-blame queries for the active
+    /// editor when its cached decoration data is stale. Called during render,
+    /// so it must stay O(1) on the UI thread: repository detection walks
+    /// parent directories without spawning git, and all git I/O happens on
+    /// short-lived workers whose results are validated by document version
+    /// and git generation before being installed.
+    pub(super) fn ensure_git_editor_decorations(
+        &mut self,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.docs.len() {
+            return;
+        }
+        let Some(path) = self.docs[idx].doc.path.clone() else {
+            return;
+        };
+        let version = self.docs[idx].doc.version;
+        let generation = self.git_generation;
+        let decorations = self.doc_bool_setting(
+            idx,
+            "git.decorations.enabled",
+            self.settings.git_decorations_enabled,
+        );
+        let blame_enabled = self.doc_bool_setting(
+            idx,
+            "git.blame.editorDecoration.enabled",
+            self.settings.git_blame_enabled,
+        );
+        if !decorations && !blame_enabled {
+            return;
+        }
+        let repo_root = git::find_repo_root(&path).or_else(|| {
+            self.workspace
+                .root
+                .as_deref()
+                .and_then(git::find_repo_root)
+        });
+        let Some(repo_root) = repo_root else {
+            return;
+        };
+        let expected_root = self.workspace.root.clone();
+        if decorations {
+            let valid = self.docs[idx]
+                .quick_diff
+                .as_ref()
+                .is_some_and(|(v, g, _)| *v == version && *g == generation);
+            if !valid && self.docs[idx].git_quick_diff_requested != Some((version, generation)) {
+                if self.docs[idx].doc.line_count() <= MAX_QUICK_DIFF_LINES {
+                    self.docs[idx].git_quick_diff_requested = Some((version, generation));
+                    let current = self.docs[idx].doc.text();
+                    let worker_root = repo_root.clone();
+                    let worker_path = path.clone();
+                    let expected_root = expected_root.clone();
+                    let sender = cx.ui_sender();
+                    let weak = cx.weak_entity();
+                    let _ = thread::Builder::new()
+                        .name("bucode-git-diff".into())
+                        .spawn(move || {
+                            let baseline = git::head_file_contents(&worker_root, &worker_path)
+                                .ok()
+                                .flatten()
+                                .unwrap_or_default();
+                            let diff = quick_diff::compute_quick_diff(&baseline, &current);
+                            sender.send(move |app| {
+                                weak.update(app, |wb, cx| {
+                                    if generation != wb.git_generation
+                                        || wb.workspace.root != expected_root
+                                    {
+                                        return;
+                                    }
+                                    let Some(open) = wb.docs.get_mut(idx) else {
+                                        return;
+                                    };
+                                    if open.doc.path.as_deref() != Some(worker_path.as_path())
+                                        || open.doc.version != version
+                                    {
+                                        return;
+                                    }
+                                    open.quick_diff =
+                                        Some((version, generation, Rc::new(diff)));
+                                    open.git_quick_diff_requested = None;
+                                    cx.notify();
+                                });
+                            });
+                        });
+                } else {
+                    self.docs[idx].quick_diff = Some((
+                        version,
+                        generation,
+                        Rc::new(QuickDiff {
+                            markers: Vec::new(),
+                            truncated: true,
+                        }),
+                    ));
+                }
+            }
+        }
+        if blame_enabled && !self.docs[idx].doc.dirty {
+            let valid = self.docs[idx]
+                .blame
+                .as_ref()
+                .is_some_and(|(v, g, _)| *v == version && *g == generation);
+            if !valid && self.docs[idx].git_blame_requested != Some((version, generation)) {
+                self.docs[idx].git_blame_requested = Some((version, generation));
+                let worker_root = repo_root;
+                let worker_path = path;
+                let sender = cx.ui_sender();
+                let weak = cx.weak_entity();
+                let _ = thread::Builder::new()
+                    .name("bucode-git-blame".into())
+                    .spawn(move || {
+                        let blamed = git::query_blame(&worker_root, &worker_path)
+                            .unwrap_or_else(|_| BlameFile::default());
+                        sender.send(move |app| {
+                            weak.update(app, |wb, cx| {
+                                if generation != wb.git_generation
+                                    || wb.workspace.root != expected_root
+                                {
+                                    return;
+                                }
+                                let Some(open) = wb.docs.get_mut(idx) else {
+                                    return;
+                                };
+                                if open.doc.path.as_deref() != Some(worker_path.as_path())
+                                    || open.doc.version != version
+                                {
+                                    return;
+                                }
+                                open.blame = Some((version, generation, Rc::new(blamed)));
+                                open.blame_label = None;
+                                open.git_blame_requested = None;
+                                cx.notify();
+                            });
+                        });
+                    });
+            }
+        }
     }
 
     /// Rebuild an open git palette when a background refresh delivers the
