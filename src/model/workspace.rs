@@ -478,6 +478,29 @@ impl Workspace {
         let destination = self.resolve_destination(destination)?;
         move_path(&source, &destination)
     }
+
+    /// Move an existing workspace entry to a destination outside the
+    /// workspace. The source stays confined to the workspace; used by the
+    /// Explorer undo stack's temporary trash.
+    pub fn move_entry_out(
+        &self,
+        source: &Path,
+        destination: &Path,
+    ) -> std::io::Result<PathBuf> {
+        let source = self.resolve_existing(source)?;
+        move_path(&source, destination)
+    }
+
+    /// Move an external entry back into the workspace at `destination`
+    /// without overwriting an existing workspace entry.
+    pub fn restore_entry_in(
+        &self,
+        source: &Path,
+        destination: &Path,
+    ) -> std::io::Result<PathBuf> {
+        let destination = self.resolve_destination(destination)?;
+        move_path(source, &destination)
+    }
 }
 
 /// Copy a resolved file, symlink, or directory tree to a destination path,
@@ -2050,6 +2073,39 @@ mod tests {
         std::fs::write(dir.join("src/main.rs"), "fn main() {}\nlet needle = 1;\n").unwrap();
         std::fs::write(dir.join("node_modules/pkg/index.js"), "needle").unwrap();
         dir
+    }
+
+    #[test]
+    fn explorer_undo_helpers_move_out_and_restore_confined_entries() {
+        let dir = temp_workspace("undo-helpers");
+        let root = dir.canonicalize().unwrap();
+        let mut ws = Workspace::new();
+        ws.open(root.clone()).unwrap();
+        let source = ws.root.as_ref().unwrap().join("src");
+        let outside = std::env::temp_dir().join(format!(
+            "bucode-ws-undo-Trash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // Move an entry out to an external trash path; source leaves workspace.
+        let trashed = ws.move_entry_out(&source, &outside).unwrap();
+        assert_eq!(trashed, outside);
+        assert!(!source.exists());
+        assert!(outside.join("main.rs").is_file());
+        // Restore it into the workspace without overwriting an existing entry.
+        let restored = ws.restore_entry_in(&outside, &source).unwrap();
+        assert_eq!(restored, source);
+        assert!(source.join("main.rs").is_file());
+        // Outside paths still cannot be moved out as workspace entries.
+        assert!(ws.move_entry_out(&root.join("missing.txt"), &outside).is_err());
+        // Restore refuses to overwrite an existing workspace entry.
+        std::fs::write(&outside, "x").unwrap();
+        assert!(ws.restore_entry_in(&outside, &source).is_err());
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -824,6 +824,77 @@ impl Workbench {
             content = content.child(cat);
         }
 
+        // ---- Explorer -----------------------------------------------------
+        let mut rows: Vec<Div> = Vec::new();
+        if row_matches(
+            "Enable Undo",
+            "Controls whether the Explorer should support undoing file and folder operations.",
+            "explorer.enableUndo",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                language.as_deref(),
+                "settings-row-explorer-enable-undo",
+                "Enable Undo",
+                "Controls whether the Explorer should support undoing file and folder operations.",
+                "explorer.enableUndo",
+                modified_for("explorer.enableUndo"),
+                s.explorer_enable_undo,
+                false,
+                cx,
+            ));
+        }
+        if row_matches(
+            "Confirm Undo",
+            "Controls whether the Explorer should ask for confirmation when undoing: verbose prompts before all undo operations, default prompts before destructive undo operations, light never prompts while focused.",
+            "explorer.confirmUndo",
+        ) {
+            let modified = modified_for("explorer.confirmUndo");
+            let label = s.explorer_confirm_undo.as_str().to_string();
+            let row = div()
+                .id("settings-row-explorer-confirm-undo")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = this.settings.explorer_confirm_undo.next();
+                    this.write_setting_in_scope(
+                        scope,
+                        "explorer.confirmUndo",
+                        json!(next.as_str()),
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Confirm Undo", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls whether the Explorer should ask for confirmation when undoing."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "explorer.confirmUndo",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(label))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
+        }
+        if !rows.is_empty() {
+            let mut cat = div().class("settings-category").child(
+                div().class("settings-category-title").child("Explorer"),
+            );
+            for row in rows {
+                cat = cat.child(row);
+            }
+            content = content.child(cat);
+        }
+
         // ---- Terminal -----------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
         if row_matches("Terminal Shell", "The shell used by the integrated terminal.", "bucode.terminalShell") {
@@ -1010,6 +1081,7 @@ impl Workbench {
                     }
                     "files.trimFinalNewlines" => this.settings.trim_final_newlines,
                     "files.insertFinalNewline" => this.settings.insert_final_newline,
+                    "explorer.enableUndo" => this.settings.explorer_enable_undo,
                     _ => value,
                 };
                 let current = click_language
