@@ -2,7 +2,7 @@
 //! session lifecycle, breakpoints, call stack/variables, debug toolbar and
 //! Debug Console output.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,7 +18,10 @@ use crate::model::launch::{
     load_launch_workspace, parse_configuration_value, resolve_launch_config, resolve_launch_value,
     substitute_launch_vars, substitute_launch_vars_with_inputs,
 };
-use crate::model::task::{TaskDefinition, TaskPlan, resolve_task_plan_tree};
+use crate::model::task::{
+    TaskDefinition, TaskPlan, load_task_workspace, resolve_task_plan_tree_from_tasks,
+    task_input_refs,
+};
 use crate::services::dap::{
     DapCallback, DapClient, DapEvent, DapResponse, DapReverseRequest, DapSpec,
     connect_server_async, decode_event_body,
@@ -1607,10 +1610,20 @@ impl TaskPlanState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DebugInputTarget {
+    Launch,
+    PreLaunch,
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingPreLaunch {
     pub config: LaunchConfig,
     pub resolved_inputs: BTreeMap<String, String>,
+    /// Resolved `tasks.json` input values for the local preLaunched task plan.
+    pub task_inputs: BTreeMap<String, String>,
+    /// Remaining `tasks.json` inputs to prompt before the plan starts.
+    pub task_input_queue: Vec<LaunchInput>,
     pub no_debug: bool,
     pub task_name: String,
     pub waiting_exit: bool,
@@ -1799,6 +1812,7 @@ pub struct DebugState {
     pub active_config: Option<LaunchConfig>,
     pub pending_launch: Option<PendingLaunch>,
     pub pending_launch_command: Option<(i64, String)>,
+    pub pending_task_input_command: Option<(i64, String)>,
     pub pending_prelaunch: Option<PendingPreLaunch>,
     pub pending_prelaunch_task_request: Option<(i64, String)>,
     pub pending_provider: Option<PendingProviderResolve>,
@@ -1904,6 +1918,7 @@ impl Default for DebugState {
             active_config: None,
             pending_launch: None,
             pending_launch_command: None,
+            pending_task_input_command: None,
             pending_prelaunch: None,
             pending_prelaunch_task_request: None,
             pending_provider: None,
@@ -1995,6 +2010,7 @@ impl DebugState {
         self.pending_provider = None;
         self.pending_prelaunch = None;
         self.pending_launch = None;
+        self.pending_task_input_command = None;
         deferred_acks
     }
 
@@ -2060,6 +2076,7 @@ impl DebugState {
     pub(crate) fn has_pending_start(&self) -> bool {
         self.pending_launch.is_some()
             || self.pending_launch_command.is_some()
+            || self.pending_task_input_command.is_some()
             || self.pending_prelaunch.is_some()
             || self.pending_prelaunch_task_request.is_some()
             || self.pending_provider.is_some()
@@ -2454,6 +2471,7 @@ impl DebugState {
         self.active_config = None;
         let deferred_acks = self.cancel_pending_reverse("debug session ended");
         self.pending_launch_command = None;
+        self.pending_task_input_command = None;
         self.pending_prelaunch_task_request = None;
         self.selected_session = None;
         self.stack.clear();
@@ -4429,6 +4447,8 @@ impl Workbench {
             self.debug.pending_prelaunch = Some(PendingPreLaunch {
                 config,
                 resolved_inputs,
+                task_inputs: BTreeMap::new(),
+                task_input_queue: Vec::new(),
                 no_debug,
                 task_name: task_name.clone(),
                 waiting_exit: false,
@@ -4689,8 +4709,66 @@ impl Workbench {
             }
             return;
         };
+        let resolved_inputs = self
+            .debug
+            .pending_launch
+            .as_ref()
+            .map(|pending| pending.resolved.clone())
+            .unwrap_or_default();
+        self.debug_present_input(
+            input,
+            DebugInputTarget::Launch,
+            &resolved_inputs,
+            cx,
+        );
+    }
+
+    fn debug_prompt_next_prelaunch_input(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self
+            .debug
+            .pending_prelaunch
+            .as_ref()
+            .and_then(|pending| pending.task_input_queue.first())
+            .cloned()
+        else {
+            self.debug_prelaunch_drive(cx);
+            return;
+        };
+        let resolved_inputs = self
+            .debug
+            .pending_prelaunch
+            .as_ref()
+            .map(|pending| pending.task_inputs.clone())
+            .unwrap_or_default();
+        self.debug_present_input(
+            input,
+            DebugInputTarget::PreLaunch,
+            &resolved_inputs,
+            cx,
+        );
+    }
+
+    fn debug_present_input(
+        &mut self,
+        input: LaunchInput,
+        target: DebugInputTarget,
+        resolved_inputs: &BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
         let root = self.workspace.root.clone();
         let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
+        let sub = |text: &str| {
+            substitute_launch_vars_with_inputs(
+                text,
+                root.as_deref(),
+                active_file.as_deref(),
+                resolved_inputs,
+            )
+        };
+        let label = match target {
+            DebugInputTarget::Launch => "Launch input",
+            DebugInputTarget::PreLaunch => "Task input",
+        };
         match input.kind.as_str() {
             "promptString" => {
                 let title = input
@@ -4698,13 +4776,7 @@ impl Workbench {
                     .clone()
                     .filter(|text| !text.is_empty())
                     .unwrap_or_else(|| input.id.clone());
-                let default = input
-                    .default
-                    .as_deref()
-                    .map(|text| {
-                        substitute_launch_vars(text, root.as_deref(), active_file.as_deref())
-                    })
-                    .unwrap_or_default();
+                let default = input.default.as_deref().map(sub).unwrap_or_default();
                 let placeholder = input
                     .description
                     .clone()
@@ -4726,16 +4798,16 @@ impl Workbench {
             }
             "pickString" => {
                 if input.options.is_empty() {
-                    self.debug_fail_pending_launch(
-                        format!("Launch input '{}' has no options", input.id),
+                    self.debug_fail_input(
+                        target,
+                        format!("{label} '{}' has no options", input.id),
                         cx,
                     );
                     return;
                 }
                 self.open_palette(PaletteMode::DebugInputPick);
                 if let Some(default) = input.default.as_deref() {
-                    let default_value =
-                        substitute_launch_vars(default, root.as_deref(), active_file.as_deref());
+                    let default_value = sub(default);
                     let matching_option = input.options.iter().position(|option| {
                         option.value == default_value || option.label == default_value
                     });
@@ -4761,25 +4833,19 @@ impl Workbench {
                     .map(str::trim)
                     .filter(|command| !command.is_empty())
                 else {
-                    self.debug_fail_pending_launch(
-                        format!("Launch input '{}' is missing a command", input.id),
+                    self.debug_fail_input(
+                        target,
+                        format!("{label} '{}' is missing a command", input.id),
                         cx,
                     );
                     return;
                 };
-                let command =
-                    substitute_launch_vars(command, root.as_deref(), active_file.as_deref());
-                let resolved_inputs = self
-                    .debug
-                    .pending_launch
-                    .as_ref()
-                    .map(|pending| pending.resolved.clone())
-                    .unwrap_or_default();
+                let command = sub(command);
                 let args_value = resolve_launch_value(
                     &input.args,
                     root.as_deref(),
                     active_file.as_deref(),
-                    &resolved_inputs,
+                    resolved_inputs,
                 );
                 let args = match args_value {
                     Value::Array(items) => items,
@@ -4788,14 +4854,30 @@ impl Workbench {
                 };
                 match self.request_extension_command_value(&command, args) {
                     Some(request_id) => {
-                        self.debug.pending_launch_command = Some((request_id, input.id.clone()));
-                        self.status_message =
-                            Some(format!("Running launch input command: {command}"));
+                        match target {
+                            DebugInputTarget::Launch => {
+                                self.debug.pending_launch_command =
+                                    Some((request_id, input.id.clone()));
+                            }
+                            DebugInputTarget::PreLaunch => {
+                                self.debug.pending_task_input_command =
+                                    Some((request_id, input.id.clone()));
+                            }
+                        }
+                        self.status_message = Some(match target {
+                            DebugInputTarget::Launch => {
+                                format!("Running launch input command: {command}")
+                            }
+                            DebugInputTarget::PreLaunch => {
+                                format!("Running task input command: {command}")
+                            }
+                        });
                     }
                     None => {
-                        self.debug_fail_pending_launch(
+                        self.debug_fail_input(
+                            target,
                             format!(
-                                "Launch input '{}' requires extension command '{}', but the extension host is not ready",
+                                "{label} '{}' requires extension command '{}', but the extension host is not ready",
                                 input.id, command
                             ),
                             cx,
@@ -4805,8 +4887,9 @@ impl Workbench {
                 }
             }
             other => {
-                self.debug_fail_pending_launch(
-                    format!("Launch input '{}' has unsupported type '{other}'", input.id),
+                self.debug_fail_input(
+                    target,
+                    format!("{label} '{}' has unsupported type '{other}'", input.id),
                     cx,
                 );
                 return;
@@ -4815,8 +4898,28 @@ impl Workbench {
         cx.notify();
     }
 
+    fn debug_fail_input(
+        &mut self,
+        target: DebugInputTarget,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            DebugInputTarget::Launch => self.debug_fail_pending_launch(message, cx),
+            DebugInputTarget::PreLaunch => self.debug_prelaunch_task_failed(message, cx),
+        }
+    }
+
     pub(crate) fn debug_cancel_pending_launch(&mut self) {
         self.debug.pending_launch_command = None;
+        let task_input_pending = self.debug.pending_task_input_command.is_some()
+            || self
+                .debug
+                .pending_prelaunch
+                .as_ref()
+                .is_some_and(|pending| !pending.task_input_queue.is_empty());
+        self.debug.pending_task_input_command = None;
+        let mut cancelled = false;
         if let Some(pending) = self.debug.pending_launch.take() {
             if let Some(reverse) = pending.reverse {
                 reverse.client.respond(
@@ -4828,15 +4931,33 @@ impl Workbench {
                 );
             }
             self.status_message = Some("Launch input cancelled".into());
+            cancelled = true;
         }
-        if let Some(request_id) = self.debug.pending_ext_start_request.take() {
-            self.sync_exthost_debug();
-            self.send_debug_ack(
-                request_id,
-                false,
-                Some("startDebugging cancelled".into()),
-                None,
-            );
+        if task_input_pending {
+            if let Some(pending) = self.debug.pending_prelaunch.take() {
+                if let Some(reverse) = pending.reverse {
+                    reverse.client.respond(
+                        reverse.request_seq,
+                        &reverse.command,
+                        false,
+                        None,
+                        Some("preLaunchTask cancelled"),
+                    );
+                }
+                self.status_message = Some("Task input cancelled".into());
+                cancelled = true;
+            }
+        }
+        if cancelled || self.debug.pending_ext_start_request.is_some() {
+            if let Some(request_id) = self.debug.pending_ext_start_request.take() {
+                self.sync_exthost_debug();
+                self.send_debug_ack(
+                    request_id,
+                    false,
+                    Some("startDebugging cancelled".into()),
+                    None,
+                );
+            }
         }
     }
 
@@ -4856,6 +4977,16 @@ impl Workbench {
         self.debug_show_launch_error(message, cx);
     }
 
+    fn debug_command_result_string(result: Option<Value>) -> String {
+        match result {
+            Some(Value::String(text)) => text,
+            Some(Value::Number(number)) => number.to_string(),
+            Some(Value::Bool(flag)) => flag.to_string(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        }
+    }
+
     pub(crate) fn debug_command_input_result(
         &mut self,
         request_id: i64,
@@ -4864,33 +4995,54 @@ impl Workbench {
         result: Option<Value>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((pending_id, input_id)) = self.debug.pending_launch_command.clone() else {
+        if let Some((pending_id, input_id)) = self.debug.pending_launch_command.clone() {
+            if pending_id != request_id {
+                return false;
+            }
+            self.debug.pending_launch_command = None;
+            if !ok {
+                let msg = error.unwrap_or_else(|| "unknown error".into());
+                self.debug_fail_pending_launch(
+                    format!("Launch input '{input_id}' command failed: {msg}"),
+                    cx,
+                );
+                return true;
+            }
+            let value = Self::debug_command_result_string(result);
+            let matches_front = self
+                .debug
+                .pending_launch
+                .as_ref()
+                .and_then(|pending| pending.queue.first())
+                .is_some_and(|input| input.id == input_id);
+            if !matches_front {
+                self.debug_cancel_pending_launch();
+                return true;
+            }
+            self.debug_submit_launch_input(&value, cx);
+            return true;
+        }
+        let Some((pending_id, input_id)) = self.debug.pending_task_input_command.clone() else {
             return false;
         };
         if pending_id != request_id {
             return false;
         }
-        self.debug.pending_launch_command = None;
+        self.debug.pending_task_input_command = None;
         if !ok {
             let msg = error.unwrap_or_else(|| "unknown error".into());
-            self.debug_fail_pending_launch(
-                format!("Launch input '{input_id}' command failed: {msg}"),
+            self.debug_prelaunch_task_failed(
+                format!("Task input '{input_id}' command failed: {msg}"),
                 cx,
             );
             return true;
         }
-        let value = match result {
-            Some(Value::String(text)) => text,
-            Some(Value::Number(number)) => number.to_string(),
-            Some(Value::Bool(flag)) => flag.to_string(),
-            Some(Value::Null) | None => String::new(),
-            Some(other) => other.to_string(),
-        };
+        let value = Self::debug_command_result_string(result);
         let matches_front = self
             .debug
-            .pending_launch
+            .pending_prelaunch
             .as_ref()
-            .and_then(|pending| pending.queue.first())
+            .and_then(|pending| pending.task_input_queue.first())
             .is_some_and(|input| input.id == input_id);
         if !matches_front {
             self.debug_cancel_pending_launch();
@@ -4901,30 +5053,94 @@ impl Workbench {
     }
 
     pub(crate) fn debug_submit_launch_input(&mut self, value: &str, cx: &mut Context<Self>) {
-        let Some(pending) = self.debug.pending_launch.as_mut() else {
+        if self
+            .debug
+            .pending_launch
+            .as_ref()
+            .is_some_and(|pending| !pending.queue.is_empty())
+        {
+            let Some(pending) = self.debug.pending_launch.as_mut() else {
+                return;
+            };
+            let Some(input) = pending.queue.first().cloned() else {
+                return;
+            };
+            pending.resolved.insert(input.id, value.to_string());
+            pending.queue.remove(0);
+            self.debug_prompt_next_launch_input(cx);
             return;
-        };
-        let Some(input) = pending.queue.first().cloned() else {
-            return;
-        };
-        pending.resolved.insert(input.id, value.to_string());
-        pending.queue.remove(0);
-        self.debug_prompt_next_launch_input(cx);
+        }
+        if self
+            .debug
+            .pending_prelaunch
+            .as_ref()
+            .is_some_and(|pending| !pending.task_input_queue.is_empty())
+        {
+            let Some(pending) = self.debug.pending_prelaunch.as_mut() else {
+                return;
+            };
+            let Some(input) = pending.task_input_queue.first().cloned() else {
+                return;
+            };
+            pending.task_inputs.insert(input.id, value.to_string());
+            pending.task_input_queue.remove(0);
+            self.debug_prompt_next_prelaunch_input(cx);
+        }
     }
 
     pub(crate) fn debug_submit_launch_pick(&mut self, option_index: usize, cx: &mut Context<Self>) {
-        let Some(pending) = self.debug.pending_launch.as_mut() else {
+        if self
+            .debug
+            .pending_launch
+            .as_ref()
+            .is_some_and(|pending| !pending.queue.is_empty())
+        {
+            let Some(pending) = self.debug.pending_launch.as_mut() else {
+                return;
+            };
+            let Some(input) = pending.queue.first().cloned() else {
+                return;
+            };
+            let Some(option) = input.options.get(option_index).cloned() else {
+                return;
+            };
+            pending.resolved.insert(input.id, option.value);
+            pending.queue.remove(0);
+            self.debug_prompt_next_launch_input(cx);
             return;
-        };
-        let Some(input) = pending.queue.first().cloned() else {
-            return;
-        };
-        let Some(option) = input.options.get(option_index).cloned() else {
-            return;
-        };
-        pending.resolved.insert(input.id, option.value);
-        pending.queue.remove(0);
-        self.debug_prompt_next_launch_input(cx);
+        }
+        if self
+            .debug
+            .pending_prelaunch
+            .as_ref()
+            .is_some_and(|pending| !pending.task_input_queue.is_empty())
+        {
+            let Some(pending) = self.debug.pending_prelaunch.as_mut() else {
+                return;
+            };
+            let Some(input) = pending.task_input_queue.first().cloned() else {
+                return;
+            };
+            let Some(option) = input.options.get(option_index).cloned() else {
+                return;
+            };
+            pending.task_inputs.insert(input.id, option.value);
+            pending.task_input_queue.remove(0);
+            self.debug_prompt_next_prelaunch_input(cx);
+        }
+    }
+
+    pub(crate) fn debug_active_input(&self) -> Option<&LaunchInput> {
+        self.debug
+            .pending_launch
+            .as_ref()
+            .and_then(|pending| pending.queue.first())
+            .or_else(|| {
+                self.debug
+                    .pending_prelaunch
+                    .as_ref()
+                    .and_then(|pending| pending.task_input_queue.first())
+            })
     }
 
     fn debug_execute_launch(
@@ -4979,6 +5195,8 @@ impl Workbench {
             self.debug.pending_prelaunch = Some(PendingPreLaunch {
                 config,
                 resolved_inputs,
+                task_inputs: BTreeMap::new(),
+                task_input_queue: Vec::new(),
                 no_debug,
                 task_name: task_name.clone(),
                 waiting_exit: false,
@@ -4996,8 +5214,20 @@ impl Workbench {
     fn debug_prelaunch_start_task(&mut self, task_name: &str, cx: &mut Context<Self>) {
         let root = self.workspace.root.clone();
         if let Some(root) = root.as_deref() {
-            match resolve_task_plan_tree(root, task_name) {
+            let workspace = match load_task_workspace(root) {
+                Ok(workspace) => workspace,
+                Err(error) => {
+                    self.debug_prelaunch_task_failed(
+                        format!("preLaunchTask '{task_name}' is invalid: {error}"),
+                        cx,
+                    );
+                    return;
+                }
+            };
+            match resolve_task_plan_tree_from_tasks(&workspace.tasks, task_name) {
                 Ok(Some(plan)) => {
+                    let mut tasks = Vec::new();
+                    plan.flatten(&mut tasks);
                     let state = TaskPlanState::from_plan(plan);
                     if state.is_done() {
                         self.status_message =
@@ -5005,12 +5235,47 @@ impl Workbench {
                         self.debug_prelaunch_task_succeeded(cx);
                         return;
                     }
+                    let mut input_ids = Vec::new();
+                    let mut seen = BTreeSet::new();
+                    for task in &tasks {
+                        for id in task_input_refs(task) {
+                            if seen.insert(id.clone()) {
+                                input_ids.push(id);
+                            }
+                        }
+                    }
+                    let mut queue = Vec::new();
+                    for id in input_ids {
+                        match workspace.inputs.iter().find(|input| input.id == id).cloned() {
+                            Some(input) => queue.push(input),
+                            None => {
+                                self.debug_prelaunch_task_failed(
+                                    format!(
+                                        "preLaunchTask '{task_name}' requires input '{id}', but it is not defined in tasks.json"
+                                    ),
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
+                    }
                     if let Some(pending) = self.debug.pending_prelaunch.as_mut() {
                         pending.plan = Some(state);
+                        pending.task_inputs.clear();
+                        pending.task_input_queue = queue;
                         pending.active_task_name = task_name.to_string();
                         pending.waiting_exit = false;
                     }
-                    self.debug_prelaunch_drive(cx);
+                    if self
+                        .debug
+                        .pending_prelaunch
+                        .as_ref()
+                        .is_some_and(|pending| !pending.task_input_queue.is_empty())
+                    {
+                        self.debug_prompt_next_prelaunch_input(cx);
+                    } else {
+                        self.debug_prelaunch_drive(cx);
+                    }
                     return;
                 }
                 Ok(None) => {}
@@ -5047,7 +5312,8 @@ impl Workbench {
             self.debug.pending_prelaunch = Some(pending);
             return;
         };
-        let inputs = pending.resolved_inputs.clone();
+        let mut inputs = pending.resolved_inputs.clone();
+        inputs.extend(pending.task_inputs.clone());
         let mut failure: Option<String> = None;
         let mut running: Vec<String> = Vec::new();
         'drive: loop {
@@ -5197,6 +5463,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.debug.pending_prelaunch = None;
+        self.debug.pending_task_input_command = None;
         self.debug.pending_prelaunch_task_request = None;
         if let Some(reverse) = reverse {
             self.debug_fail_reverse_launch(reverse, message, cx);
@@ -5207,6 +5474,7 @@ impl Workbench {
 
     pub(crate) fn debug_prelaunch_task_succeeded(&mut self, cx: &mut Context<Self>) {
         self.debug.pending_prelaunch_task_request = None;
+        self.debug.pending_task_input_command = None;
         let Some(pending) = self.debug.pending_prelaunch.take() else {
             return;
         };

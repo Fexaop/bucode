@@ -934,12 +934,7 @@ impl Workbench {
                 }
             }
             PaletteMode::DebugInputPick => {
-                if let Some(input) = self
-                    .debug
-                    .pending_launch
-                    .as_ref()
-                    .and_then(|pending| pending.queue.first())
-                {
+                if let Some(input) = self.debug_active_input() {
                     for (idx, option) in input.options.iter().enumerate() {
                         let label = option.label.clone();
                         let detail = option.description.clone().unwrap_or_default();
@@ -2140,10 +2135,7 @@ impl Workbench {
                 .unwrap_or_else(|| "Select a hierarchy item".to_string()),
             PaletteMode::DebugConfigs => "Select a debug configuration".to_string(),
             PaletteMode::DebugInputPick => self
-                .debug
-                .pending_launch
-                .as_ref()
-                .and_then(|pending| pending.queue.first())
+                .debug_active_input()
                 .and_then(|input| input.description.clone())
                 .unwrap_or_else(|| "Select an option".to_string()),
             PaletteMode::ReopenWith => {
