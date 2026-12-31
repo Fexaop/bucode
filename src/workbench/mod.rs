@@ -187,6 +187,24 @@ pub struct MinimapCache {
     pub bars: Rc<Vec<MinimapBar>>,
 }
 
+/// Which editor scrollbar is being dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollAxis {
+    Vertical,
+    Horizontal,
+}
+
+/// Active scrollbar thumb drag. `grab` is the pointer offset inside the thumb
+/// at press time so dragging preserves the grab point instead of snapping the
+/// thumb under the cursor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarDrag {
+    pub idx: usize,
+    pub group: usize,
+    pub axis: ScrollAxis,
+    pub grab: f32,
+}
+
 /// Cached `find_all` result for one open document. Find stays open while
 /// typing/scrolling, so without this every frame re-scanned the whole file.
 #[derive(Clone, Debug)]
@@ -2719,6 +2737,8 @@ pub struct Workbench {
     pub find: FindState,
     pub terminal_search: TerminalSearchState,
     pub dragging: bool,
+    /// Active scrollbar thumb drag, if any.
+    pub scrollbar_drag: Option<ScrollbarDrag>,
 
     pub search_query: String,
     pub search_results: Vec<SearchHit>,
@@ -3104,6 +3124,7 @@ impl Workbench {
             find: FindState::default(),
             terminal_search: TerminalSearchState::default(),
             dragging: false,
+            scrollbar_drag: None,
             search_query: String::new(),
             search_results: Vec::new(),
             search_searched: false,

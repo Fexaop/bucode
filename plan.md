@@ -78,8 +78,7 @@ Core parity means:
     such as selection ranges/call hierarchy/document links are incomplete.
   - Semantic token modifiers unstyled; signature help trigger metadata ignored;
     inlay hints ignore commands/edits and wrap width; code lenses do not refresh.
-  - Editor groups lack tab drag/reorder/overflow scrolling and scrollbar thumb
-    dragging.
+  - Editor groups lack tab drag/reorder/overflow scrolling.
   - Native close does not prompt for dirty buffers.
   - Task platform overrides and extension-provider dependency composition are
     missing; built-in problem matcher catalogs are not implemented.
@@ -340,6 +339,9 @@ Implement/complete the VS Code command set:
 - Indent guides, active indent guide, bracket guides, bracket pair colorization,
   rulers, whitespace rendering, scroll past end, centered cursor, smooth caret.
 - Minimap: render, click/drag, viewport shading, decorations, size/hide settings.
+- Scrollbars (implemented): vertical/horizontal thumb dragging with grab
+  preservation, track-click centering, and auto-hidden horizontal scrollbar when
+  wrapped or not overflowing.
 - Breadcrumbs, outline integration, color decorators/picker, inlay hints
   commands/edits/wrap participation, code lenses refresh/commands.
 - Diagnostics presentation: squiggles, hover details/actions, Problems integration,
