@@ -276,6 +276,9 @@ impl Workbench {
         let root_name = self.workspace.root_name.clone();
         let root_path = self.workspace.root.clone().unwrap_or_default();
         let rows = self.workspace.rows_shared();
+        let decorations = self.explorer_decorations();
+        let show_decoration_colors = self.settings.explorer_decorations_colors;
+        let show_decoration_badges = self.settings.explorer_decorations_badges;
         let mut body = div().class("sidebar-body").id("explorer-scroll");
 
         // Open Editors (like VS Code's Explorer top section).
@@ -428,6 +431,7 @@ impl Workbench {
                         .as_deref()
                         .is_some_and(|target| target == path.as_path())
             });
+            let decoration = decorations.get(&path);
             let mut class = String::from("tree-row");
             if is_selected {
                 class.push_str(" selected");
@@ -438,8 +442,16 @@ impl Workbench {
             if drag_over {
                 class.push_str(" drag-over");
             }
+            if show_decoration_colors {
+                if let Some(dec) = decoration {
+                    class.push_str(" decorated ");
+                    class.push_str(dec.color.css_class());
+                }
+            }
             let pad = 8.0 + row.depth as f32 * 12.0;
-            let id = format!("tree-{}", self.rel_path(&path));
+            let rel_path = self.rel_path(&path);
+            let id = format!("tree-{}", rel_path);
+            let decoration_id = format!("tree-decoration-{}", rel_path);
             let lang = Language::from_path(&path);
             let ctx_path = path.clone();
             let drag_path = path.clone();
@@ -497,6 +509,21 @@ impl Workbench {
                     .child(div().class("chevron"))
                     .child(icon)
                     .child(div().class("tree-label").child(row.name.clone()));
+            }
+            if let Some(dec) = decoration {
+                row_el = row_el.title(dec.tooltip.clone());
+                if show_decoration_badges {
+                    if let Some(badge) = &dec.badge {
+                        let mut badge_el = div()
+                            .id(decoration_id)
+                            .class("tree-decoration")
+                            .title(dec.tooltip.clone());
+                        if show_decoration_colors {
+                            badge_el = badge_el.class(dec.color.css_class());
+                        }
+                        row_el = row_el.child(badge_el.child(badge.clone()));
+                    }
+                }
             }
             body = body.child(row_el);
         }

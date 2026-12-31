@@ -824,6 +824,54 @@ impl Workbench {
             content = content.child(cat);
         }
 
+        // ---- Explorer -----------------------------------------------------
+        let mut rows: Vec<Div> = Vec::new();
+        if row_matches(
+            "Explorer: Decorations: Colors",
+            "Controls whether file decorations should use colors.",
+            "explorer.decorations.colors",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                language.as_deref(),
+                "settings-row-explorer-decorations-colors",
+                "Explorer: Decorations: Colors",
+                "Controls whether file decorations should use colors.",
+                "explorer.decorations.colors",
+                modified_for("explorer.decorations.colors"),
+                s.explorer_decorations_colors,
+                false,
+                cx,
+            ));
+        }
+        if row_matches(
+            "Explorer: Decorations: Badges",
+            "Controls whether file decorations should use badges.",
+            "explorer.decorations.badges",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                language.as_deref(),
+                "settings-row-explorer-decorations-badges",
+                "Explorer: Decorations: Badges",
+                "Controls whether file decorations should use badges.",
+                "explorer.decorations.badges",
+                modified_for("explorer.decorations.badges"),
+                s.explorer_decorations_badges,
+                false,
+                cx,
+            ));
+        }
+        if !rows.is_empty() {
+            let mut cat = div().class("settings-category").child(
+                div().class("settings-category-title").child("Explorer"),
+            );
+            for row in rows {
+                cat = cat.child(row);
+            }
+            content = content.child(cat);
+        }
+
         // ---- Terminal -----------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
         if row_matches("Terminal Shell", "The shell used by the integrated terminal.", "bucode.terminalShell") {
@@ -1010,6 +1058,8 @@ impl Workbench {
                     }
                     "files.trimFinalNewlines" => this.settings.trim_final_newlines,
                     "files.insertFinalNewline" => this.settings.insert_final_newline,
+                    "explorer.decorations.colors" => this.settings.explorer_decorations_colors,
+                    "explorer.decorations.badges" => this.settings.explorer_decorations_badges,
                     _ => value,
                 };
                 let current = click_language

@@ -28215,3 +28215,114 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn explorer_decorations_reflect_git_diagnostics_and_settings() {
+    use bucode::model::git::GitStatus;
+    use bucode::services::lsp::{Diagnostic, LspPosition, LspRange};
+
+    fn diag(severity: u8) -> Diagnostic {
+        Diagnostic {
+            range: LspRange {
+                start: LspPosition {
+                    line: 0,
+                    character: 0,
+                },
+                end: LspPosition {
+                    line: 0,
+                    character: 1,
+                },
+            },
+            severity: Some(severity),
+            code: None,
+            source: None,
+            message: "problem".to_string(),
+            tags: None,
+        }
+    }
+
+    let dir = temp_dir("explorer-decorations");
+    let root = dir.canonicalize().unwrap();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(root.join("b.rs"), "fn b() {}\n").unwrap();
+    let cfg = temp_config("explorer-decorations");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            wb.workspace.toggle_dir(&src);
+            wb.diagnostics.insert(src.join("a.rs"), vec![diag(1), diag(2)]);
+            wb.task_diagnostics
+                .insert(root.join("b.rs"), vec![diag(2)]);
+            wb.mark_diagnostics_changed();
+            cx.notify();
+        });
+        cx.draw(w);
+        for id in [
+            "tree-decoration-src",
+            "tree-decoration-src/a.rs",
+            "tree-decoration-b.rs",
+        ] {
+            assert!(cx.element_bounds(w, id).is_some(), "missing badge {id}");
+        }
+
+        // Settings UI rows toggle badges and colors and persist them.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("preferences.open_settings_ui", window, cx);
+            wb.settings_query = "explorer".to_string();
+            cx.notify();
+        });
+        cx.draw(w);
+        for id in [
+            "settings-row-explorer-decorations-colors",
+            "settings-row-explorer-decorations-badges",
+        ] {
+            assert!(cx.element_bounds(w, id).is_some(), "missing {id}");
+        }
+        let click_row = |cx: &mut App, id: &str| {
+            let bounds = cx.element_bounds(w, id).unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(w, bounds.origin.x + 80.0, bounds.origin.y + 16.0);
+            cx.draw(w);
+        };
+        click_row(cx, "settings-row-explorer-decorations-badges");
+        assert!(!wb(&h, cx).settings.explorer_decorations_badges);
+        click_row(cx, "settings-row-explorer-decorations-colors");
+        assert!(!wb(&h, cx).settings.explorer_decorations_colors);
+        let user_text = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(
+            user_text.contains("\"explorer.decorations.badges\": false"),
+            "{user_text}"
+        );
+        assert!(
+            user_text.contains("\"explorer.decorations.colors\": false"),
+            "{user_text}"
+        );
+
+        // Back in the Explorer, badges disappear when disabled and come back
+        // when re-enabled; clearing diagnostics/git clears decorations.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.view.explorer", window, cx);
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "tree-decoration-b.rs").is_none());
+        h.update(cx, |wb, _, cx| {
+            wb.settings.explorer_decorations_badges = true;
+            wb.settings.explorer_decorations_colors = true;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "tree-decoration-b.rs").is_some());
+
+        h.update(cx, |wb, _, cx| {
+            wb.set_git_status(GitStatus::default());
+            wb.diagnostics.clear();
+            wb.task_diagnostics.clear();
+            wb.mark_diagnostics_changed();
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "tree-decoration-b.rs").is_none());
+    });
+}

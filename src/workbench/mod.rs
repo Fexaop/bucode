@@ -10,6 +10,7 @@ mod cursor_undo;
 mod debug;
 mod diff;
 mod editor;
+mod explorer_decorations;
 mod extensions;
 mod git;
 mod icons;
@@ -76,6 +77,7 @@ use crate::model::workspace::{
 };
 use crate::services::DebouncedWriter;
 use crate::services::lsp::{CompletionItem, Diagnostic, LspClient, SignatureHelpData};
+use explorer_decorations::ExplorerDecorations;
 use crate::services::marketplace::MarketplaceExtension;
 use crate::services::pty::TerminalSession;
 use crate::services::exthost::{
@@ -2649,6 +2651,37 @@ impl Default for Geom {
     }
 }
 
+struct DiagnosticCountsCache {
+    counts: std::cell::Cell<Option<(usize, usize)>>,
+    revision: std::cell::Cell<u64>,
+}
+
+impl DiagnosticCountsCache {
+    fn new() -> Self {
+        Self {
+            counts: std::cell::Cell::new(None),
+            revision: std::cell::Cell::new(0),
+        }
+    }
+
+    fn get(&self) -> Option<(usize, usize)> {
+        self.counts.get()
+    }
+
+    fn set(&self, value: Option<(usize, usize)>) {
+        // Diagnostics changed callers invalidate with `None`; bump the
+        // revision so derived views (Explorer decorations) rebuild lazily.
+        if value.is_none() {
+            self.revision.set(self.revision.get().wrapping_add(1));
+        }
+        self.counts.set(value);
+    }
+
+    fn revision(&self) -> u64 {
+        self.revision.get()
+    }
+}
+
 pub struct Workbench {
     pub workspace: Workspace,
     pub docs: Vec<OpenDoc>,
@@ -2854,7 +2887,7 @@ pub struct Workbench {
     /// diagnostics; invalidated whenever either map changes. Uses interior
     /// mutability so `workspace_diagnostic_counts(&self)` keeps its public
     /// read-only signature while the status bar still hits the cache.
-    diagnostic_counts_cache: std::cell::Cell<Option<(usize, usize)>>,
+    diagnostic_counts_cache: DiagnosticCountsCache,
     pub task_problem_matcher: Option<crate::model::task::TaskProblemMatcherSet>,
     terminal_generation: u64,
 
@@ -2866,6 +2899,10 @@ pub struct Workbench {
     watcher_retry_after: Option<Instant>,
 
     pub git_status: GitStatus,
+    git_status_revision: u64,
+    explorer_decorations_cache: std::cell::RefCell<
+        Option<(u64, u64, Option<PathBuf>, Rc<ExplorerDecorations>)>,
+    >,
     pub git_branches: Vec<String>,
     pub scm_amend: bool,
     pub scm_more_open: bool,
@@ -3020,6 +3057,26 @@ pub struct Workbench {
 }
 
 impl Workbench {
+    /// Replace the cached git status and invalidate Explorer decorations when
+    /// it changed. Use this instead of assigning `git_status` directly.
+    pub fn set_git_status(&mut self, status: GitStatus) {
+        if self.git_status != status {
+            self.git_status = status;
+            self.git_status_revision = self.git_status_revision.wrapping_add(1);
+        }
+    }
+
+    /// Mark diagnostics as changed for derived views. LSP, task and extension
+    /// handlers go through the diagnostic cache invalidation already; this is
+    /// the public hook for core callers and tests that mutate the maps.
+    pub fn mark_diagnostics_changed(&mut self) {
+        self.diagnostic_counts_cache.set(None);
+    }
+
+    fn diagnostics_cache_revision(&self) -> u64 {
+        self.diagnostic_counts_cache.revision()
+    }
+
     pub fn new(initial: Option<&Path>) -> Self {
         Self::new_with_config(initial, None)
     }
@@ -3146,7 +3203,7 @@ impl Workbench {
             lsp_open_docs: HashMap::new(),
             lsp_workspace_edit_generation: 0,
             diagnostics: HashMap::new(),
-            diagnostic_counts_cache: std::cell::Cell::new(None),
+            diagnostic_counts_cache: DiagnosticCountsCache::new(),
             completion: None,
             inline_completion: None,
             inline_generation: 0,
@@ -3223,6 +3280,8 @@ impl Workbench {
             watcher_retry_root: None,
             watcher_retry_after: None,
             git_status: GitStatus::default(),
+            git_status_revision: 0,
+            explorer_decorations_cache: std::cell::RefCell::new(None),
             git_branches: Vec::new(),
             scm_amend: false,
             scm_more_open: false,
@@ -5208,7 +5267,7 @@ impl Workbench {
         self.focus = FocusArea::Editor;
         self.find = FindState::default();
         self.git_root = None;
-        self.git_status = GitStatus::default();
+        self.set_git_status(GitStatus::default());
         self.git_branches.clear();
         self.scm_amend = false;
         self.scm_more_open = false;
@@ -7880,7 +7939,7 @@ impl Workbench {
                             Some(format!("Opened folder {}", self.workspace.root_name));
                         self.find = FindState::default();
                         self.git_root = None;
-                        self.git_status = GitStatus::default();
+                        self.set_git_status(GitStatus::default());
                         self.git_branches.clear();
                         self.scm_amend = false;
                         self.scm_more_open = false;
