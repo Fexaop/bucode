@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use blenderui::prelude::*;
-use bucode::model::document::Position;
+use bucode::model::document::{Encoding, Eol, Position};
 use bucode::model::git::GitOperation;
 use bucode::model::settings::Theme;
+use bucode::model::syntax::Language;
 use bucode::workbench::{
     BREADCRUMB_H, EditorLayout, InputPurpose, LINE_H, Overlay, PaletteMode,
     SidebarView, SplitOrientation, TAB_H, TEXT_PAD, TITLE_H, Workbench,
@@ -24486,6 +24487,184 @@ fn status_bar_extension_items_do_not_shrink_into_unreadable_labels() {
         );
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn status_bar_file_pickers_change_encoding_eol_and_language() {
+    let dir = temp_dir("statusbar-pickers");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "hello\nworld\n").unwrap();
+    let cfg = temp_config("statusbar-pickers");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let click_id = |cx: &mut App, w: WindowId, id: &str| {
+            let b = cx.element_bounds(w, id).unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(w, b.origin.x + b.size.width / 2.0, b.origin.y + b.size.height / 2.0);
+            cx.draw(w);
+        };
+
+        for id in ["status-cursor", "status-indent", "status-encoding", "status-eol", "status-language"] {
+            let b = cx.element_bounds(w, id).unwrap_or_else(|| panic!("missing {id}"));
+            assert!(b.origin.x + b.size.width <= 1281.0, "{id} overflowed: {b:?}");
+        }
+        {
+            let wb = wb(&h, cx);
+            let open = wb.active_doc().unwrap();
+            assert_eq!(open.doc.encoding, Encoding::Utf8);
+            assert_eq!(open.doc.eol, Eol::Lf);
+            assert_eq!(open.doc.language, Language::Plain);
+        }
+
+        // Clicking the EOL item opens the picker; selecting CRLF updates the
+        // status bar and marks the document dirty until saved.
+        click_id(cx, w, "status-eol");
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Palette(state) => {
+                    assert_eq!(state.mode, PaletteMode::Eol);
+                    assert_eq!(state.items.len(), 2);
+                }
+                _ => panic!("expected EOL palette"),
+            }
+        }
+        click_id(cx, w, "palette-item-1");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let open = wb.active_doc().unwrap();
+            assert_eq!(open.doc.eol, Eol::Crlf);
+            assert!(open.doc.dirty);
+            assert_eq!(wb.status_message.as_deref(), Some("End of Line: CRLF"));
+        }
+
+        click_id(cx, w, "status-encoding");
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Palette(state) => {
+                    assert_eq!(state.mode, PaletteMode::Encoding);
+                    assert_eq!(state.items.len(), 4);
+                }
+                _ => panic!("expected encoding palette"),
+            }
+        }
+        click_id(cx, w, "palette-item-1");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.encoding,
+            Encoding::Utf8Bom
+        );
+
+        // Language picker: pick Rust by label and verify the override survives
+        // Save As semantics (explicit flag set).
+        click_id(cx, w, "status-language");
+        let rust_idx = {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Palette(state) => {
+                    assert_eq!(state.mode, PaletteMode::Language);
+                    state
+                        .items
+                        .iter()
+                        .position(|item| item.label == "Rust")
+                        .expect("Rust in language picker")
+                }
+                _ => panic!("expected language palette"),
+            }
+        };
+        click_id(cx, w, &format!("palette-item-{rust_idx}"));
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let open = wb.active_doc().unwrap();
+            assert_eq!(open.doc.language, Language::Rust);
+            assert!(open.doc.has_explicit_language());
+            assert_eq!(wb.status_message.as_deref(), Some("Language Mode: Rust"));
+        }
+
+        // Saving writes BOM + CRLF and clears dirty; a fresh open re-detects
+        // both, while the explicit language is restored from session metadata.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.save", window, cx);
+            wb.save_session_now();
+        })
+        .unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
+        assert_eq!(&bytes[3..], b"hello\r\nworld\r\n");
+        assert!(!wb(&h, cx).active_doc().unwrap().doc.dirty);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn session_restore_applies_document_format_and_language_metadata() {
+    let dir = temp_dir("session-format");
+    let root = dir.canonicalize().unwrap();
+    let active = root.join("a.txt");
+    let other = root.join("b.txt");
+    std::fs::write(&active, "alpha\n").unwrap();
+    std::fs::write(&other, "beta\n").unwrap();
+    let cfg = temp_config("session-format");
+    Application::headless().run(|cx| {
+        {
+            let h = open_with_config(cx, Some(&root), &cfg);
+            h.update(cx, |wb, _, _| {
+                wb.load_file(&active);
+                wb.load_file(&other);
+                let idx = wb
+                    .docs
+                    .iter()
+                    .position(|open| open.doc.name() == "b.txt")
+                    .unwrap();
+                wb.docs[idx].doc.set_eol(Eol::Crlf);
+                wb.docs[idx].doc.set_encoding(Encoding::Utf16Le);
+                wb.docs[idx].doc.set_language_override(Language::Rust);
+                let active_idx = wb
+                    .docs
+                    .iter()
+                    .position(|open| open.doc.name() == "a.txt")
+                    .unwrap();
+                wb.activate_doc(active_idx);
+                wb.save_session_now();
+            })
+            .unwrap();
+        }
+        let h2 = open_with_config(cx, Some(&root), &cfg);
+        let w = h2.id;
+        assert!(
+            pump_until(cx, w, &h2, std::time::Duration::from_secs(5), |wb| {
+                wb.docs.iter().all(|open| open.restore_token.is_none())
+            }),
+            "deferred restore did not hydrate"
+        );
+        let restored = wb(&h2, cx);
+        let other_doc = restored
+            .docs
+            .iter()
+            .find(|open| open.doc.name() == "b.txt")
+            .expect("b.txt restored");
+        assert_eq!(other_doc.doc.eol, Eol::Crlf);
+        assert_eq!(other_doc.doc.encoding, Encoding::Utf16Le);
+        assert_eq!(other_doc.doc.language, Language::Rust);
+        assert!(other_doc.doc.has_explicit_language());
+        // Unsaved format changes restore dirty from the hot-exit backup.
+        assert!(other_doc.doc.dirty);
+        let active_doc = restored
+            .docs
+            .iter()
+            .find(|open| open.doc.name() == "a.txt")
+            .expect("a.txt restored");
+        assert_eq!(active_doc.doc.eol, Eol::Lf);
+        assert_eq!(active_doc.doc.encoding, Encoding::Utf8);
+        assert!(!active_doc.doc.dirty);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
 }
 
 #[test]

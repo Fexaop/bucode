@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use blenderui::prelude::*;
 
 use super::icons;
-use super::{ExtStatusItem, FocusArea, Workbench};
+use super::{ExtStatusItem, Workbench};
 
 const STATUS_MESSAGE_MAX_CHARS: usize = 120;
 const STATUS_TOOLTIP_MAX_CHARS: usize = 1024;
@@ -584,25 +584,57 @@ impl Workbench {
                 div()
                     .id("status-cursor")
                     .class("status-item status-core")
+                    .title("Go to Line/Column")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.focus = FocusArea::Editor;
+                        this.open_input(
+                            super::InputPurpose::GoToLine,
+                            "Go to Line/Column",
+                            "",
+                        );
                         cx.notify();
                     }))
                     .child(format!("Ln {}, Col {}", cursor.line + 1, cursor.col + 1)),
             );
+            let indent = indent_label(&open.doc);
             right = right.child(
                 div()
+                    .id("status-indent")
                     .class("status-item status-core")
-                    .child(indent_label(&open.doc)),
+                    .title(format!("Indentation: {indent}"))
+                    .child(indent),
             );
-            right = right.child(div().class("status-item status-core").child("UTF-8"));
-            right = right.child(div().class("status-item status-core").child("LF"));
+            right = right.child(
+                div()
+                    .id("status-encoding")
+                    .class("status-item status-core")
+                    .title(format!("Select Encoding: {}", open.doc.encoding.label()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_palette(super::PaletteMode::Encoding);
+                        cx.notify();
+                    }))
+                    .child(open.doc.encoding.label()),
+            );
+            right = right.child(
+                div()
+                    .id("status-eol")
+                    .class("status-item status-core")
+                    .title(format!(
+                        "Select End of Line Sequence: {}",
+                        open.doc.eol.label()
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_palette(super::PaletteMode::Eol);
+                        cx.notify();
+                    }))
+                    .child(open.doc.eol.label()),
+            );
             right = right.child(
                 div()
                     .id("status-language")
                     .class("status-item status-core")
+                    .title("Select Language Mode")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_palette(super::PaletteMode::Command);
+                        this.open_palette(super::PaletteMode::Language);
                         cx.notify();
                     }))
                     .child(open.doc.language.name()),

@@ -229,14 +229,150 @@ pub enum Motion {
     PageDown(usize),
 }
 
+/// Line ending written back to disk. Buffers are normalized to `\n` in memory,
+/// matching VS Code's model, and converted on save.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Eol {
+    #[default]
+    Lf,
+    Crlf,
+}
+
+impl Eol {
+    pub const ALL: [Eol; 2] = [Eol::Lf, Eol::Crlf];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Eol::Lf => "LF",
+            Eol::Crlf => "CRLF",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Eol::Lf => "Line Feed",
+            Eol::Crlf => "Carriage Return Line Feed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "lf" | "\\n" | "\n" => Some(Eol::Lf),
+            "crlf" | "\\r\\n" | "\r\n" => Some(Eol::Crlf),
+            _ => None,
+        }
+    }
+}
+
+/// On-disk text encoding. Detection is BOM-based; BOM-less files are UTF-8.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Encoding {
+    #[default]
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl Encoding {
+    pub const ALL: [Encoding; 4] = [
+        Encoding::Utf8,
+        Encoding::Utf8Bom,
+        Encoding::Utf16Le,
+        Encoding::Utf16Be,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "UTF-8",
+            Encoding::Utf8Bom => "UTF-8 with BOM",
+            Encoding::Utf16Le => "UTF-16 LE",
+            Encoding::Utf16Be => "UTF-16 BE",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "utf-8" | "utf8" => Some(Encoding::Utf8),
+            "utf-8 with bom" | "utf-8-bom" | "utf8-bom" | "utf8bom" | "utf-8 bom" => {
+                Some(Encoding::Utf8Bom)
+            }
+            "utf-16 le" | "utf-16-le" | "utf16 le" | "utf16-le" | "utf16le" => {
+                Some(Encoding::Utf16Le)
+            }
+            "utf-16 be" | "utf-16-be" | "utf16 be" | "utf16-be" | "utf16be" => {
+                Some(Encoding::Utf16Be)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Detect the line ending style from the first line break in `text`.
+fn detect_eol(text: &str) -> Eol {
+    for byte in text.bytes() {
+        match byte {
+            b'\r' => return Eol::Crlf,
+            b'\n' => return Eol::Lf,
+            _ => {}
+        }
+    }
+    Eol::Lf
+}
+
+/// Decode on-disk bytes into normalized UTF-8 text plus the detected encoding.
+/// The valid UTF-8 path reuses the read buffer (no extra copy for large files).
+fn decode_bytes(bytes: Vec<u8>) -> (String, Encoding) {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let text = String::from_utf8_lossy(&bytes[3..]).into_owned();
+        return (text, Encoding::Utf8Bom);
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let text = decode_utf16(&bytes[2..], true);
+        return (text, Encoding::Utf16Le);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let text = decode_utf16(&bytes[2..], false);
+        return (text, Encoding::Utf16Be);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => (text, Encoding::Utf8),
+        Err(err) => (
+            String::from_utf8_lossy(err.as_bytes()).into_owned(),
+            Encoding::Utf8,
+        ),
+    }
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
+    let units = bytes.chunks_exact(2).map(|pair| {
+        if little_endian {
+            u16::from_le_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_be_bytes([pair[0], pair[1]])
+        }
+    });
+    std::char::decode_utf16(units)
+        .map(|unit| unit.unwrap_or('\u{FFFD}'))
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct TextDocument {
     pub path: Option<PathBuf>,
     pub language: Language,
+    /// Whether the language was chosen explicitly (kept across Save As).
+    language_explicit: bool,
     pub selection: Selection,
     pub dirty: bool,
     pub version: u64,
     pub disk_mtime: Option<SystemTime>,
+    /// Line ending used when saving the document (in-memory text is always LF).
+    pub eol: Eol,
+    /// Encoding used when saving the document.
+    pub encoding: Encoding,
+    saved_eol: Eol,
+    saved_encoding: Encoding,
     rope: Rope,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
@@ -953,10 +1089,15 @@ impl TextDocument {
         TextDocument {
             path,
             language,
+            language_explicit: false,
             selection: Selection::new(Position::default()),
             dirty: false,
             version: 0,
             disk_mtime: None,
+            eol: Eol::Lf,
+            encoding: Encoding::Utf8,
+            saved_eol: Eol::Lf,
+            saved_encoding: Encoding::Utf8,
             rope,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -973,11 +1114,13 @@ impl TextDocument {
 
     pub fn open(path: &Path) -> std::io::Result<Self> {
         let bytes = std::fs::read(path)?;
-        let text = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-        };
+        let (text, encoding) = decode_bytes(bytes);
+        let eol = detect_eol(&text);
         let mut doc = Self::from_text(Some(path.to_path_buf()), &text);
+        doc.encoding = encoding;
+        doc.eol = eol;
+        doc.saved_encoding = encoding;
+        doc.saved_eol = eol;
         doc.disk_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
         Ok(doc)
     }
@@ -1004,12 +1147,14 @@ impl TextDocument {
             return Ok(false);
         }
         let bytes = std::fs::read(&path)?;
-        let text = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-        };
-        let text = normalize_newlines_cow(&text);
+        let (decoded, encoding) = decode_bytes(bytes);
+        let eol = detect_eol(&decoded);
+        let text = normalize_newlines_cow(&decoded);
         self.rope = Rope::from_str(&text);
+        self.eol = eol;
+        self.encoding = encoding;
+        self.saved_eol = eol;
+        self.saved_encoding = encoding;
         self.undo.clear();
         self.redo.clear();
         self.changes.clear();
@@ -1540,6 +1685,42 @@ impl TextDocument {
         self.language = lang;
         self.syntax.set_language(lang, self.rope.line_count());
         self.linked_edit = None;
+    }
+
+    /// Change the language mode from the language picker (or session restore)
+    /// so a later Save As keeps the chosen mode instead of re-detecting it.
+    pub fn set_language_override(&mut self, lang: Language) {
+        self.language_explicit = true;
+        self.set_language(lang);
+    }
+
+    pub fn has_explicit_language(&self) -> bool {
+        self.language_explicit
+    }
+
+    /// Change the save line-ending sequence without touching the buffer text.
+    pub fn set_eol(&mut self, eol: Eol) {
+        if self.eol != eol {
+            self.eol = eol;
+            self.refresh_dirty();
+        }
+    }
+
+    /// Change the save encoding without touching the buffer text.
+    pub fn set_encoding(&mut self, encoding: Encoding) {
+        if self.encoding != encoding {
+            self.encoding = encoding;
+            self.refresh_dirty();
+        }
+    }
+
+    /// Restore persisted format metadata from a session without marking the
+    /// document dirty. The caller sets `dirty` for hot-exit backups.
+    pub fn restore_format(&mut self, eol: Eol, encoding: Encoding) {
+        self.eol = eol;
+        self.encoding = encoding;
+        self.saved_eol = eol;
+        self.saved_encoding = encoding;
     }
 
     // ---- cursor movement --------------------------------------------------
@@ -2233,7 +2414,9 @@ impl TextDocument {
     }
 
     fn refresh_dirty(&mut self) {
-        self.dirty = self.revision != self.saved_revision;
+        self.dirty = self.revision != self.saved_revision
+            || self.eol != self.saved_eol
+            || self.encoding != self.saved_encoding;
     }
 
     fn commit(
@@ -5933,6 +6116,82 @@ impl TextDocument {
 
     // ---- saving -----------------------------------------------------------
 
+    /// Write the buffer in its configured encoding and line-ending style.
+    /// The UTF-8/LF path streams rope chunks straight to disk; CRLF and
+    /// UTF-16 convert per chunk so large files do not need a full-size copy.
+    fn write_contents(&self, writer: &mut impl Write) -> std::io::Result<()> {
+        match self.encoding {
+            Encoding::Utf8 => self.write_utf8_with_eol(writer),
+            Encoding::Utf8Bom => {
+                writer.write_all(&[0xEF, 0xBB, 0xBF])?;
+                self.write_utf8_with_eol(writer)
+            }
+            Encoding::Utf16Le => {
+                writer.write_all(&[0xFF, 0xFE])?;
+                self.write_utf16_with_eol(writer, true)
+            }
+            Encoding::Utf16Be => {
+                writer.write_all(&[0xFE, 0xFF])?;
+                self.write_utf16_with_eol(writer, false)
+            }
+        }
+    }
+
+    fn write_utf8_with_eol(&self, writer: &mut impl Write) -> std::io::Result<()> {
+        if self.eol == Eol::Lf {
+            return self.rope.write_to(writer);
+        }
+        for chunk in self.rope.chunks() {
+            let mut rest = chunk;
+            while let Some(pos) = rest.find('\n') {
+                writer.write_all(rest[..pos].as_bytes())?;
+                writer.write_all(b"\r\n")?;
+                rest = &rest[pos + 1..];
+            }
+            writer.write_all(rest.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn write_utf16_with_eol(
+        &self,
+        writer: &mut impl Write,
+        little_endian: bool,
+    ) -> std::io::Result<()> {
+        const FLUSH_BYTES: usize = 2048;
+        let mut buffer: Vec<u8> = Vec::with_capacity(FLUSH_BYTES + 8);
+        let mut units = [0u16; 2];
+        for chunk in self.rope.chunks() {
+            for ch in chunk.chars() {
+                if ch == '\n' && self.eol == Eol::Crlf {
+                    let raw = '\r' as u16;
+                    let bytes = if little_endian {
+                        raw.to_le_bytes()
+                    } else {
+                        raw.to_be_bytes()
+                    };
+                    buffer.extend_from_slice(&bytes);
+                }
+                for unit in ch.encode_utf16(&mut units).iter().copied() {
+                    let bytes = if little_endian {
+                        unit.to_le_bytes()
+                    } else {
+                        unit.to_be_bytes()
+                    };
+                    buffer.extend_from_slice(&bytes);
+                }
+                if buffer.len() >= FLUSH_BYTES {
+                    writer.write_all(&buffer)?;
+                    buffer.clear();
+                }
+            }
+        }
+        if !buffer.is_empty() {
+            writer.write_all(&buffer)?;
+        }
+        Ok(())
+    }
+
     fn write_atomic(&self, path: &Path) -> std::io::Result<()> {
         const MAX_TEMP_ATTEMPTS: u32 = 32;
         if let Some(parent) = path.parent() {
@@ -5987,7 +6246,7 @@ impl TextDocument {
                 file.set_permissions(permissions)?;
             }
             let mut writer = std::io::BufWriter::new(file);
-            self.rope.write_to(&mut writer)?;
+            self.write_contents(&mut writer)?;
             writer.flush()?;
             let handle = writer.into_inner().map_err(|e| e.into_error())?;
             handle.sync_all().ok();
@@ -6010,6 +6269,8 @@ impl TextDocument {
         self.write_atomic(&path)?;
         self.disk_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
         self.saved_revision = self.revision;
+        self.saved_eol = self.eol;
+        self.saved_encoding = self.encoding;
         self.dirty = false;
         // Saving must end the current typing run so an undo after saving
         // returns to the saved state instead of skipping past it.
@@ -6021,12 +6282,16 @@ impl TextDocument {
         let old_path = self.path.clone();
         let old_lang = self.language;
         self.path = Some(path.clone());
-        self.language = Language::from_path(&path);
+        if !self.language_explicit {
+            self.language = Language::from_path(&path);
+        }
         match self.write_atomic(&path) {
             Ok(()) => {
                 self.syntax.set_language(self.language, self.rope.line_count());
                 self.disk_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
                 self.saved_revision = self.revision;
+                self.saved_eol = self.eol;
+                self.saved_encoding = self.encoding;
                 self.dirty = false;
                 self.break_coalesce();
                 Ok(())
@@ -9812,6 +10077,106 @@ mod tests {
         m.type_char('x');
         assert_eq!(m.text(), "foo fxoo");
         assert!(!m.linked_editing_active());
+    }
+
+    #[test]
+    fn detects_and_saves_eol_and_encoding_variants() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-doc-format-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // CRLF + UTF-8 BOM detection on open, round-trip on save.
+        let bom_path = dir.join("bom.txt");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(b"one\r\ntwo\r\n");
+        std::fs::write(&bom_path, &bytes).unwrap();
+        let mut doc = TextDocument::open(&bom_path).unwrap();
+        assert_eq!(doc.encoding, Encoding::Utf8Bom);
+        assert_eq!(doc.eol, Eol::Crlf);
+        assert_eq!(doc.text(), "one\ntwo\n");
+        assert!(!doc.dirty);
+        doc.set_cursor(Position::new(0, 3), false);
+        doc.insert_text("!");
+        doc.save().unwrap();
+        let saved = std::fs::read(&bom_path).unwrap();
+        assert_eq!(&saved[..3], &[0xEF, 0xBB, 0xBF]);
+        assert_eq!(&saved[3..], b"one!\r\ntwo\r\n");
+
+        // UTF-16 LE and BE decode with BOM and write back through the picker.
+        let le_path = dir.join("le.txt");
+        let mut le = vec![0xFF, 0xFE];
+        for ch in "héllo\nwörld\n".encode_utf16() {
+            le.extend_from_slice(&ch.to_le_bytes());
+        }
+        std::fs::write(&le_path, &le).unwrap();
+        let mut doc = TextDocument::open(&le_path).unwrap();
+        assert_eq!(doc.encoding, Encoding::Utf16Le);
+        assert_eq!(doc.eol, Eol::Lf);
+        assert_eq!(doc.text(), "héllo\nwörld\n");
+        doc.set_eol(Eol::Crlf);
+        assert!(doc.dirty, "changing EOL marks the buffer dirty");
+        doc.save().unwrap();
+        assert!(!doc.dirty);
+        let saved = std::fs::read(&le_path).unwrap();
+        assert_eq!(&saved[..2], &[0xFF, 0xFE]);
+        let units: Vec<u16> = saved[2..]
+            .chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        let decoded: String = std::char::decode_utf16(units).map(|u| u.unwrap()).collect();
+        assert_eq!(decoded, "héllo\r\nwörld\r\n");
+
+        let be_path = dir.join("be.txt");
+        let mut be = vec![0xFE, 0xFF];
+        for ch in "abc\ndef".encode_utf16() {
+            be.extend_from_slice(&ch.to_be_bytes());
+        }
+        std::fs::write(&be_path, &be).unwrap();
+        let mut doc = TextDocument::open(&be_path).unwrap();
+        assert_eq!(doc.encoding, Encoding::Utf16Be);
+        doc.set_encoding(Encoding::Utf8);
+        assert!(doc.dirty, "changing encoding marks the buffer dirty");
+        doc.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&be_path).unwrap(), "abc\ndef");
+        assert_eq!(doc.encoding, Encoding::Utf8);
+
+        // Reloading from disk re-detects the new format.
+        let reloaded = TextDocument::open(&be_path).unwrap();
+        assert_eq!(reloaded.encoding, Encoding::Utf8);
+        assert!(!reloaded.dirty);
+        assert_eq!(reloaded.text(), "abc\ndef");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_language_override_survives_save_as() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-doc-lang-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("note.txt");
+        std::fs::write(&source, "fn main() {}\n").unwrap();
+        let mut doc = TextDocument::open(&source).unwrap();
+        assert_eq!(doc.language, Language::Plain);
+        assert!(!doc.has_explicit_language());
+        doc.set_language_override(Language::Rust);
+        assert!(doc.has_explicit_language());
+        let target = dir.join("saved.md");
+        doc.save_as(target).unwrap();
+        assert_eq!(doc.language, Language::Rust);
+        assert!(doc.has_explicit_language());
+
+        // Without an override, Save As still re-detects by extension.
+        let other = dir.join("auto.txt");
+        let mut auto = TextDocument::from_text(None, "x = 1\n");
+        auto.save_as(other).unwrap();
+        assert_eq!(auto.language, Language::Plain);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

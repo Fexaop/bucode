@@ -6,8 +6,10 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use crate::model::commands::COMMANDS;
+use crate::model::document::{Encoding, Eol};
 use crate::model::fuzzy::{FuzzyMatcher, highlight_runs};
 use crate::model::settings::Theme;
+use crate::model::syntax::Language;
 
 use super::icons;
 use super::text_input::{self, CursorMove};
@@ -1006,6 +1008,114 @@ impl Workbench {
                     }
                 }
             }
+            PaletteMode::Encoding => {
+                let current = self.active_doc().map(|open| open.doc.encoding);
+                for encoding in Encoding::ALL {
+                    let label = encoding.label().to_string();
+                    let detail = if current == Some(encoding) {
+                        "Current".to_string()
+                    } else {
+                        String::new()
+                    };
+                    let payload = PalettePayload::Encoding(encoding);
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
+            PaletteMode::Eol => {
+                let current = self.active_doc().map(|open| open.doc.eol);
+                for eol in Eol::ALL {
+                    let label = eol.label().to_string();
+                    let detail = if current == Some(eol) {
+                        "Current".to_string()
+                    } else {
+                        eol.description().to_string()
+                    };
+                    let payload = PalettePayload::Eol(eol);
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
+            PaletteMode::Language => {
+                let current = self.active_doc().map(|open| open.doc.language);
+                for language in Language::all() {
+                    let label = language.name().to_string();
+                    let detail = if current == Some(language) {
+                        "Current".to_string()
+                    } else {
+                        language.id().to_string()
+                    };
+                    let payload = PalettePayload::Language(language);
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
             PaletteMode::QuickOpen => {
                 let root = self.workspace.root.as_deref();
                 if query.is_empty() {
@@ -1268,6 +1378,15 @@ impl Workbench {
                 PalettePayload::ReopenWith { path, view_type } => {
                     self.reopen_with_path = None;
                     self.load_file_with_view_type(&path, Some(&view_type));
+                }
+                PalettePayload::Encoding(encoding) => {
+                    self.change_active_encoding(encoding);
+                }
+                PalettePayload::Eol(eol) => {
+                    self.change_active_eol(eol);
+                }
+                PalettePayload::Language(language) => {
+                    self.change_active_language(language);
                 }
             }
         }
@@ -2155,6 +2274,9 @@ impl Workbench {
                     .unwrap_or_default();
                 format!("Select editor for '{name}'")
             }
+            PaletteMode::Encoding => "Select file encoding".to_string(),
+            PaletteMode::Eol => "Select end of line sequence".to_string(),
+            PaletteMode::Language => "Select language mode".to_string(),
             PaletteMode::QuickPick => self
                 .ext_quick_pick
                 .as_ref()

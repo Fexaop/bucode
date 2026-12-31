@@ -39,6 +39,15 @@ pub struct SessionFile {
     /// Stored start lines of explicitly folded ranges.
     #[serde(default)]
     pub folds: Vec<usize>,
+    /// Language id chosen for the document (including manual overrides).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Line ending style: `"LF"` or `"CRLF"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eol: Option<String>,
+    /// Save encoding label, e.g. `"UTF-8"` or `"UTF-16 LE"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -241,6 +250,9 @@ mod tests {
                 scroll_x: 0.0,
                 scroll_y: 57.0,
                 folds: vec![2, 9],
+                language: Some("rust".into()),
+                eol: Some("CRLF".into()),
+                encoding: Some("UTF-8 with BOM".into()),
             }],
             active: Some(0),
             sidebar: Some("Explorer".into()),
