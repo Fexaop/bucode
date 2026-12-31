@@ -2737,9 +2737,17 @@ impl Workbench {
             let active = active_idx == Some(i);
             let name = self.doc_display_name(i);
             let dirty = self.docs[i].doc.dirty;
+            let pinned = self.docs[i].pinned;
+            let preview = self.docs[i].preview;
             let lang = self.docs[i].doc.language;
             let icon = self.file_icon_for(lang, self.docs[i].doc.path.as_deref(), &name);
-            let class = if active { "tab active" } else { "tab" };
+            let mut class = String::from(if active { "tab active" } else { "tab" });
+            if pinned {
+                class.push_str(" pinned");
+            }
+            if preview {
+                class.push_str(" preview");
+            }
             let mut tab = div()
                 .id(format!("tab-{group}-{i}"))
                 .class(class)
@@ -2767,7 +2775,11 @@ impl Workbench {
                         cx.notify();
                     },
                 ))
-                .child(div().class("tab-top"))
+                .child(div().class("tab-top"));
+            if pinned {
+                tab = tab.child(div().class("tab-pin").child(icons::icon(icons::PINNED)));
+            }
+            tab = tab
                 .child(icon)
                 .child(span().class("tab-name").child(name));
             if dirty {
@@ -2967,9 +2979,17 @@ impl Workbench {
                 && self.active == Some(i);
             let name = self.doc_display_name(i);
             let dirty = self.docs[i].doc.dirty;
+            let pinned = self.docs[i].pinned;
+            let preview = self.docs[i].preview;
             let lang = self.docs[i].doc.language;
             let icon = self.file_icon_for(lang, self.docs[i].doc.path.as_deref(), &name);
-            let class = if active { "tab active" } else { "tab" };
+            let mut class = String::from(if active { "tab active" } else { "tab" });
+            if pinned {
+                class.push_str(" pinned");
+            }
+            if preview {
+                class.push_str(" preview");
+            }
             let mut tab = div()
                 .id(format!("tab-{i}"))
                 .class(class)
@@ -3006,7 +3026,11 @@ impl Workbench {
                         cx.notify();
                     },
                 ))
-                .child(div().class("tab-top"))
+                .child(div().class("tab-top"));
+            if pinned {
+                tab = tab.child(div().class("tab-pin").child(icons::icon(icons::PINNED)));
+            }
+            tab = tab
                 .child(icon)
                 .child(span().class("tab-name").child(name));
             if dirty {

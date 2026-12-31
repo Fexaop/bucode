@@ -254,6 +254,8 @@ pub struct KeyContext {
     pub editor_is_open: bool,
     pub resource_is_untitled: bool,
     pub resource_is_dirty: bool,
+    pub active_editor_is_pinned: bool,
+    pub active_editor_is_preview: bool,
     pub active_editor_group_empty: bool,
     pub readonly: bool,
     pub can_navigate_back: bool,
@@ -930,6 +932,10 @@ impl KeyContext {
             "editorIsOpen" => boolean(self.editor_is_open),
             "resourceIsUntitled" => boolean(self.resource_is_untitled),
             "resourceIsDirty" | "activeEditorIsDirty" => boolean(self.resource_is_dirty),
+            "activeEditorIsPinned" | "resourceIsPinned" => boolean(self.active_editor_is_pinned),
+            "activeEditorIsPreview" | "resourceIsPreview" => {
+                boolean(self.active_editor_is_preview)
+            }
             "activeEditorGroupEmpty" => boolean(self.active_editor_group_empty),
             "editorReadonly" => boolean(self.readonly),
             "canNavigateBack" => boolean(self.can_navigate_back),

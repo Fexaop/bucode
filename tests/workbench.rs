@@ -14833,6 +14833,8 @@ fn move_editor_commands_change_groups_and_collapse_empty_source() {
                 .unwrap_or_else(|| panic!("{name} row"));
             cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
             cx.draw(w);
+            // Explorer single-click previews; keep each tab for the move test.
+            h.update(cx, |wb, _, _| wb.keep_active_editor()).unwrap();
         }
         assert_eq!(wb(&h, cx).docs.len(), 3);
         assert_eq!(wb(&h, cx).active, Some(2));
@@ -15136,6 +15138,9 @@ fn tab_drag_reorders_single_group_and_moves_between_groups() {
                 .unwrap_or_else(|| panic!("{name} row"));
             cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
             cx.draw(w);
+            // Explorer single-click previews; keep each tab so drag operates
+            // on three permanent tabs.
+            h.update(cx, |wb, _, _| wb.keep_active_editor()).unwrap();
         }
         let doc_names = |cx: &App| -> Vec<String> {
             wb(&h, cx)
@@ -15222,6 +15227,110 @@ fn tab_drag_reorders_single_group_and_moves_between_groups() {
             assert_eq!(wb.active, Some(0));
             assert_eq!(split.active_group, 0);
         }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn pinned_and_preview_tabs_replace_promote_reorder_and_restore() {
+    let dir = temp_dir("pinned-preview");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    let c = dir.join("c.txt");
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+    std::fs::write(&c, "c\n").unwrap();
+    let cfg = temp_config("pinned-preview");
+    Application::headless().run(|cx| {
+        {
+            let h = open_with_config(cx, Some(&dir), &cfg);
+            let w = h.id;
+            h.update(cx, |wb, _, _| wb.load_file(&a)).unwrap();
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).docs.len(), 1);
+            assert!(!wb(&h, cx).docs[0].preview);
+
+            // Preview opens reuse one slot and replace each other.
+            h.update(cx, |wb, _, _| {
+                wb.load_file_preview(&b);
+            })
+            .unwrap();
+            cx.draw(w);
+            {
+                let wb = wb(&h, cx);
+                assert_eq!(wb.docs.len(), 2);
+                assert!(wb.docs[1].preview);
+                assert!(!wb.docs[1].pinned);
+                assert_eq!(wb.active, Some(1));
+                let ctx = wb.key_context();
+                assert!(ctx.active_editor_is_preview);
+                assert!(!ctx.active_editor_is_pinned);
+            }
+            h.update(cx, |wb, _, _| {
+                wb.load_file_preview(&c);
+            })
+            .unwrap();
+            cx.draw(w);
+            {
+                let wb = wb(&h, cx);
+                assert_eq!(wb.docs.len(), 2);
+                assert_eq!(wb.docs[1].doc.name(), "c.txt");
+                assert!(wb.docs[1].preview);
+                assert_eq!(wb.active, Some(1));
+            }
+
+            // Typing promotes a preview tab to permanent.
+            type_str(cx, w, "x");
+            cx.draw(w);
+            assert_eq!(text_of(&h, cx, 1), "xc\n");
+            assert!(!wb(&h, cx).docs[1].preview);
+
+            // Open b as preview, then pin it through the VS Code alias.
+            h.update(cx, |wb, _, _| {
+                wb.load_file_preview(&b);
+            })
+            .unwrap();
+            cx.draw(w);
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("workbench.action.pinEditor", window, cx);
+            })
+            .unwrap();
+            cx.draw(w);
+            {
+                let wb = wb(&h, cx);
+                assert!(wb.docs[0].pinned, "pinned tab moves first");
+                assert_eq!(wb.docs[0].doc.name(), "b.txt");
+                assert_eq!(wb.active, Some(0));
+                assert!(!wb.docs[0].preview);
+                let ctx = wb.key_context();
+                assert!(ctx.active_editor_is_pinned);
+                assert!(!ctx.active_editor_is_preview);
+            }
+
+            // The next preview open does not replace the pinned tab.
+            h.update(cx, |wb, _, _| {
+                wb.load_file_preview(&c);
+            })
+            .unwrap();
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).docs.len(), 3);
+
+            // Session save/restore keeps pinned state ahead of other tabs.
+            h.update(cx, |wb, _, _| {
+                wb.activate_doc(0);
+                wb.save_session_now();
+            })
+            .unwrap();
+        }
+        let h2 = open_with_config(cx, Some(&dir), &cfg);
+        let restored = wb(&h2, cx);
+        assert_eq!(restored.docs.len(), 3);
+        assert!(restored.docs[0].pinned, "pinned tab restored first");
+        assert_eq!(restored.docs[0].doc.name(), "b.txt");
+        assert_eq!(restored.active, Some(0));
+        assert!(!restored.docs[1].pinned);
+        assert!(!restored.docs[2].pinned);
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
@@ -24949,6 +25058,8 @@ fn explorer_multi_select_actions_follow_vscode_flows() {
         let (bx, by) = tree_point(cx, "tree-b.txt");
         cx.simulate_click(w, bx, by);
         cx.draw(w);
+        // Keep b.txt so later plain clicks on a.txt do not replace its preview.
+        h.update(cx, |wb, _, _| wb.keep_active_editor()).unwrap();
         {
             let wb = wb(&h, cx);
             assert_eq!(wb.workspace.selected.as_deref(), Some(b.as_path()));

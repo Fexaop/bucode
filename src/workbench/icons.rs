@@ -36,6 +36,7 @@ pub const CHROME_MINIMIZE: &str = "\u{eaba}";
 pub const CIRCLE_OUTLINE: &str = "\u{eabc}";
 pub const CLEAR_ALL: &str = "\u{eabf}";
 pub const CLOSE: &str = "\u{ea76}";
+pub const PINNED: &str = "\u{eba0}";
 pub const DEBUG_ALT: &str = "\u{eb91}";
 pub const DEBUG_CONTINUE: &str = "\u{eacf}";
 pub const DEBUG_PAUSE: &str = "\u{ead1}";

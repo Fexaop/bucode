@@ -1168,7 +1168,7 @@ impl Workbench {
                     return;
                 }
                 PalettePayload::File(path) => {
-                    self.load_file(&path);
+                    self.load_file_preview(&path);
                 }
                 PalettePayload::TerminalProfile(name) => {
                     self.start_terminal_with_profile(name.as_deref(), cx);
@@ -1231,7 +1231,7 @@ impl Workbench {
                     line,
                     utf16_col,
                 } => {
-                    self.load_file(&path);
+                    self.load_file_preview(&path);
                     let target_key = Self::diag_key(&path);
                     let target_idx = self.active.filter(|&idx| {
                         self.docs

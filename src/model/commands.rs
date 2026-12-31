@@ -163,6 +163,30 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "file.keep_editor",
+        title: "Keep Editor",
+        group: CommandGroup::File,
+        keybinding: Some("Ctrl+K Enter"),
+    },
+    Command {
+        id: "file.pin_editor",
+        title: "Pin Editor",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
+        id: "file.unpin_editor",
+        title: "Unpin Editor",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
+        id: "file.unpin_all_editors",
+        title: "Unpin All Editors",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
         id: "file.reopen_closed_editor",
         title: "Reopen Closed Editor",
         group: CommandGroup::File,
@@ -1553,6 +1577,10 @@ pub fn canonical_command_id(id: &str) -> &str {
         "workbench.action.closeSavedEditors" => "file.close_saved",
         "workbench.action.closeEditorsInOtherGroups" => "file.close_others",
         "workbench.action.closeEditorsToTheRight" => "file.close_to_right",
+        "workbench.action.keepEditor" => "file.keep_editor",
+        "workbench.action.pinEditor" => "file.pin_editor",
+        "workbench.action.unpinEditor" => "file.unpin_editor",
+        "workbench.action.unpinAllEditors" => "file.unpin_all_editors",
         "workbench.action.reopenClosedEditor" => "file.reopen_closed_editor",
         "workbench.action.reopenWithEditor" => "file.reopen_with",
 
