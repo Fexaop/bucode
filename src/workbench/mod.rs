@@ -10,6 +10,7 @@ mod cursor_undo;
 mod debug;
 mod diff;
 mod editor;
+mod explorer_undo;
 mod extensions;
 mod git;
 mod icons;
@@ -2004,6 +2005,8 @@ pub struct ExplorerClipboard {
 #[derive(Debug, Default)]
 struct ExplorerTransfer {
     destinations: Vec<PathBuf>,
+    /// Source-destination pairs for successful moves/copies, in order.
+    pairs: Vec<(PathBuf, PathBuf)>,
     moved_sources: Vec<PathBuf>,
     dropped_sources: Vec<PathBuf>,
     error: Option<String>,
@@ -2167,6 +2170,8 @@ pub enum ConfirmAction {
     DeletePaths { paths: Vec<PathBuf> },
     RevertFile(usize),
     DuplicateActiveFile { source: PathBuf, destination: PathBuf },
+    /// Confirm undoing the top Explorer file operation.
+    ExplorerUndo,
 }
 
 #[derive(Debug)]
@@ -2712,6 +2717,8 @@ pub struct Workbench {
     pub explorer_selection_anchor: Option<PathBuf>,
     /// Cut/copied Explorer entries waiting for Paste (or cancel-cut).
     pub explorer_clipboard: Option<ExplorerClipboard>,
+    /// Bounded Explorer file-operation undo/redo stacks and temp trash.
+    explorer_undo: explorer_undo::ExplorerUndoHistory,
     /// Pointer drag of Explorer rows for move/copy drops on folder rows.
     pub explorer_drag: Option<ExplorerDrag>,
     explorer_row_rects: Vec<ExplorerRowRect>,
@@ -3098,6 +3105,7 @@ impl Workbench {
             explorer_selection: Vec::new(),
             explorer_selection_anchor: None,
             explorer_clipboard: None,
+            explorer_undo: explorer_undo::ExplorerUndoHistory::default(),
             explorer_drag: None,
             explorer_row_rects: Vec::new(),
             explorer_drag_suppress_click: false,
@@ -5223,6 +5231,7 @@ impl Workbench {
         self.reset_exthost_for_workspace();
         self.closed_editors.clear();
         self.navigation.clear();
+        self.clear_explorer_undo();
         self.pending_save_all = false;
         self.reload_config();
         self.debug_stop(cx);
@@ -6190,6 +6199,7 @@ impl Workbench {
                     self.load_file(&path);
                     self.status_message = Some(format!("Created {rel}"));
                 }
+                self.record_explorer_create(path);
                 self.schedule_session_save();
             }
             Err(e) => {
@@ -6228,6 +6238,7 @@ impl Workbench {
                     self.workspace.reveal(&new_path);
                     self.status_message =
                         Some(format!("Renamed {old_name} to {}", self.rel_path(&new_path)));
+                    self.record_explorer_rename(path, new_path);
                     self.schedule_session_save();
                     self.refresh_git(cx);
                 }
@@ -6242,6 +6253,7 @@ impl Workbench {
 
     fn delete_explorer_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let mut deleted: Vec<PathBuf> = Vec::new();
+        let mut trashed: Vec<(PathBuf, String)> = Vec::new();
         let mut deleted_dirs = 0usize;
         let mut deleted_files = 0usize;
         let mut error: Option<String> = None;
@@ -6250,10 +6262,11 @@ impl Workbench {
             let is_dir = std::fs::symlink_metadata(path)
                 .map(|meta| meta.file_type().is_dir())
                 .unwrap_or_else(|_| path.is_dir());
-            match self.workspace.delete_entry(path) {
-                Ok(()) => {
+            match self.move_explorer_entry_to_trash(path) {
+                Ok(slot) => {
                     self.close_open_docs_under_path(path);
                     self.forget_closed_editors_under(path);
+                    trashed.push((path.clone(), slot));
                     deleted.push(path.clone());
                     if is_dir {
                         deleted_dirs += 1;
@@ -6275,6 +6288,7 @@ impl Workbench {
             }
             return;
         }
+        self.record_explorer_delete(&trashed);
         let was_deleted = |path: &PathBuf| {
             deleted
                 .iter()
@@ -6541,6 +6555,7 @@ impl Workbench {
                         self.apply_explorer_move(source, &new_path);
                         transfer.moved_sources.push(source.clone());
                     }
+                    transfer.pairs.push((source.clone(), new_path.clone()));
                     transfer.destinations.push(new_path);
                 }
                 Err(err) => {
@@ -6572,9 +6587,13 @@ impl Workbench {
             "paste",
         );
         let pasted = transfer.destinations;
+        let pairs = transfer.pairs;
         let moved_sources = transfer.moved_sources;
         let dropped_sources = transfer.dropped_sources;
         let error = transfer.error;
+        if !pairs.is_empty() {
+            self.record_explorer_transfer(&pairs, !clipboard.cut);
+        }
         if clipboard.cut && (!moved_sources.is_empty() || !dropped_sources.is_empty()) {
             let covered = |path: &PathBuf| {
                 moved_sources.contains(path)
@@ -6794,7 +6813,11 @@ impl Workbench {
         let transfer =
             self.transfer_explorer_entries(&drag.sources, &target_dir, copy, if copy { "copy" } else { "move" });
         let destinations = transfer.destinations;
+        let pairs = transfer.pairs;
         let error = transfer.error;
+        if !pairs.is_empty() {
+            self.record_explorer_transfer(&pairs, copy);
+        }
         if !destinations.is_empty() {
             self.workspace.reload();
             if target_dir.exists() {
@@ -7000,10 +7023,12 @@ impl Workbench {
             "explorer.paste" => self.paste_explorer_clipboard(cx),
             "explorer.cancel_cut" => self.cancel_explorer_cut(),
             "edit.undo" => {
-                if let Some(open) = self.active_doc_mut() {
-                    open.doc.undo();
+                if !self.try_explorer_undo(cx) {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.doc.undo();
+                    }
+                    self.ensure_cursor_visible();
                 }
-                self.ensure_cursor_visible();
             }
             "edit.delete_line" => {
                 self.multi_delete_lines();
@@ -7197,10 +7222,12 @@ impl Workbench {
             "edit.transform_to_camel_case" => self.transform_case(CaseTransform::Camel, cx),
             "edit.transform_to_pascal_case" => self.transform_case(CaseTransform::Pascal, cx),
             "edit.redo" => {
-                if let Some(open) = self.active_doc_mut() {
-                    open.doc.redo();
+                if !self.try_explorer_redo(cx) {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.doc.redo();
+                    }
+                    self.ensure_cursor_visible();
                 }
-                self.ensure_cursor_visible();
             }
             "edit.cut" => {
                 let text = self.editor_cut_text();
@@ -7895,6 +7922,7 @@ impl Workbench {
                         self.reset_exthost_for_workspace();
                         self.closed_editors.clear();
                         self.navigation.clear();
+                        self.clear_explorer_undo();
                         self.pending_save_all = false;
                         self.reload_config();
                         self.debug_stop(cx);
@@ -11473,6 +11501,7 @@ impl Drop for Workbench {
             host.shutdown();
         }
         self.lsp_shutdown_all();
+        self.explorer_undo.clear();
         if let Some(view) = &self.terminal {
             if let Some(session) = &view.session {
                 session.kill();

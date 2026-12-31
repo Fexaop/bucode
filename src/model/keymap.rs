@@ -1142,6 +1142,11 @@ fn default_bindings() -> Vec<Keybinding> {
         ("ctrl+x", "explorer.cut", Some("explorerFocus")),
         ("ctrl+c", "explorer.copy", Some("explorerFocus")),
         ("ctrl+v", "explorer.paste", Some("explorerFocus")),
+        // Undo/redo share Ctrl+Z/Y and Ctrl+Shift+Z with the editor and route
+        // to the Explorer file-operation stack while the Explorer has focus.
+        ("ctrl+z", "edit.undo", Some("explorerFocus")),
+        ("ctrl+y", "edit.redo", Some("explorerFocus")),
+        ("ctrl+shift+z", "edit.redo", Some("explorerFocus")),
         // Diff and merge navigation share F7/Shift+F7, scoped by focus.
         ("f7", "diff.next_hunk", Some("diffEditorFocus")),
         ("shift+f7", "diff.prev_hunk", Some("diffEditorFocus")),
@@ -1149,8 +1154,12 @@ fn default_bindings() -> Vec<Keybinding> {
         ("shift+f7", "merge.prev_conflict", Some("mergeEditorFocus")),
     ] {
         if let Some(keys) = parse_sequence(key) {
-            // Do not duplicate a command+keys pair already present.
-            if out.iter().any(|b| b.keys == keys && b.command == command) {
+            // Do not duplicate a command+keys+context binding already present.
+            if out.iter().any(|b| {
+                b.keys == keys
+                    && b.command == command
+                    && b.when.as_deref() == when
+            }) {
                 continue;
             }
             // Later defaults override earlier ones for the same key sequence.
@@ -1781,6 +1790,39 @@ mod tests {
             let chord = Chord::parse(key).unwrap();
             assert_eq!(km.lookup(&[chord], &plain), Lookup::None, "{key} plain");
         }
+    }
+
+    #[test]
+    fn explorer_undo_redo_share_editor_shortcuts_when_explorer_focused() {
+        let km = Keymap::with_defaults();
+        let explorer = KeyContext {
+            explorer_focus: true,
+            ..Default::default()
+        };
+        for (key, command) in [
+            ("ctrl+z", "edit.undo"),
+            ("ctrl+y", "edit.redo"),
+            ("ctrl+shift+z", "edit.redo"),
+        ] {
+            let chord = Chord::parse(key).unwrap();
+            assert_eq!(
+                km.lookup(&[chord], &explorer),
+                Lookup::Exact(command.into()),
+                "{key} in explorer"
+            );
+        }
+        // Editor focus still gets editor commands (the engine dispatches the
+        // same command id and the workbench routes it by focus).
+        let editor = ctx_editor();
+        let undo = Chord::parse("ctrl+z").unwrap();
+        assert_eq!(
+            km.lookup(&[undo], &editor),
+            Lookup::Exact("edit.undo".into())
+        );
+        // Explorer-scoped bindings do not fire without Explorer focus.
+        let plain = KeyContext::default();
+        let redo = Chord::parse("ctrl+y").unwrap();
+        assert_eq!(km.lookup(&[redo], &plain), Lookup::None);
     }
 
     #[test]

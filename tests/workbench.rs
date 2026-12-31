@@ -28215,3 +28215,375 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn explorer_undo_create_rename_delete_with_prompts_and_redo() {
+    let dir = temp_dir("explorer-undo");
+    let root = dir.canonicalize().unwrap();
+    let src = root.join("src");
+    let main = src.join("main.rs");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(&main, "fn main() {}\n").unwrap();
+    let cfg = temp_config("explorer-undo");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+
+        // Create a file from the Explorer; it opens in the editor.
+        h.update(cx, |wb, window, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(root.clone());
+            wb.execute_command("explorer.new_file", window, cx);
+        });
+        cx.draw(w);
+        type_str(cx, w, "created.txt");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let created = root.join("created.txt");
+        assert!(created.is_file());
+        assert_eq!(wb(&h, cx).docs.len(), 1);
+        assert_eq!(wb(&h, cx).docs[0].doc.path.as_deref(), Some(created.as_path()));
+
+        // Create always prompts before undo; Escape cancels without changing files.
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        match &wb(&h, cx).overlay {
+            Overlay::Confirm(state) => {
+                assert_eq!(state.message, "Would you like to undo 'Create created.txt'?");
+                assert!(matches!(
+                    state.action,
+                    bucode::workbench::ConfirmAction::ExplorerUndo
+                ));
+            }
+            other => panic!("expected ExplorerUndo confirm, got {other:?}"),
+        }
+        assert!(cx.element_bounds(w, "confirm-undo").is_some());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(created.exists());
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+
+        // Confirming undo removes the file and closes its editor; redo restores it.
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(!created.exists());
+        assert!(wb(&h, cx).docs.is_empty());
+        assert!(wb(&h, cx)
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Undid Create created.txt")));
+        cx.simulate_key_with(w, "", "y", true, false);
+        cx.draw(w);
+        assert!(created.is_file());
+        assert!(wb(&h, cx).docs.is_empty());
+        assert!(wb(&h, cx)
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Redid Create created.txt")));
+
+        // Rename rebases the open editor; default level undoes without prompting.
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&created);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(created.clone());
+            wb.execute_command("explorer.rename", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            if let Overlay::Input(state) = &mut wb.overlay {
+                state.value = "renamed.txt".to_string();
+            }
+        });
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let renamed = root.join("renamed.txt");
+        assert!(renamed.is_file() && !created.exists());
+        assert_eq!(wb(&h, cx).docs[0].doc.path.as_deref(), Some(renamed.as_path()));
+
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+        assert!(created.is_file() && !renamed.exists());
+        assert_eq!(wb(&h, cx).docs[0].doc.path.as_deref(), Some(created.as_path()));
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "y", true, false);
+        cx.draw(w);
+        assert!(renamed.is_file() && !created.exists());
+        assert_eq!(wb(&h, cx).docs[0].doc.path.as_deref(), Some(renamed.as_path()));
+
+        // Delete a directory tree containing the open file; undo restores content,
+        // redo deletes again, neither prompting.
+        h.update(cx, |wb, window, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(src.clone());
+            wb.execute_command("explorer.delete", window, cx);
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(!src.exists());
+        assert!(wb(&h, cx).docs.iter().all(|d| d.doc.path.as_deref() != Some(main.as_path())));
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), "fn main() {}\n");
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "z", true, true);
+        cx.draw(w);
+        assert!(!src.exists());
+        assert!(wb(&h, cx).docs.iter().all(|d| {
+            d.doc
+                .path
+                .as_deref()
+                .is_none_or(|path| !path.starts_with(&src))
+        }));
+    });
+}
+
+#[test]
+fn explorer_undo_copy_move_confirm_levels_and_disabled_fallback() {
+    let dir = temp_dir("explorer-undo-levels");
+    let root = dir.canonicalize().unwrap();
+    let src = root.join("src");
+    let a = src.join("a.txt");
+    let dest = root.join("dest");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(&a, "a\n").unwrap();
+    let cfg = temp_config("explorer-undo-levels");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+
+        // Copy into dest at default level: undo prompts, redo removes/restores.
+        h.update(cx, |wb, window, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(a.clone());
+            wb.execute_command("explorer.copy", window, cx);
+            wb.workspace.selected = Some(dest.clone());
+            wb.execute_command("explorer.paste", window, cx);
+        });
+        cx.draw(w);
+        let copied = dest.join("a.txt");
+        assert_eq!(std::fs::read_to_string(&copied).unwrap(), "a\n");
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        match &wb(&h, cx).overlay {
+            Overlay::Confirm(state) => {
+                assert_eq!(state.message, "Would you like to undo 'Paste a.txt'?");
+            }
+            other => panic!("expected copy undo prompt, got {other:?}"),
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(!copied.exists() && a.exists());
+        cx.simulate_key_with(w, "", "y", true, false);
+        cx.draw(w);
+        assert!(copied.is_file());
+
+        // Confirm-before-undo is computed when the operation is recorded, so
+        // switch to light before creating the next copy.
+        let ws_dir = root.join(".vscode");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(
+            ws_dir.join("settings.json"),
+            "{\"explorer.confirmUndo\": \"light\"}",
+        )
+        .unwrap();
+        h.update(cx, |wb, _, cx| {
+            wb.reload_config();
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            cx.notify();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(dest.clone());
+            wb.execute_command("explorer.paste", window, cx);
+        });
+        cx.draw(w);
+        let copied_light = dest.join("a copy.txt");
+        assert_eq!(std::fs::read_to_string(&copied_light).unwrap(), "a\n");
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+        assert!(!copied_light.exists() && copied.exists() && a.exists());
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "y", true, false);
+        cx.draw(w);
+        assert!(copied_light.is_file());
+
+        // Cut a file from src and paste into a separate folder (move); undo
+        // under light is immediate and restores the source path.
+        let moveto = root.join("moveto");
+        std::fs::create_dir_all(&moveto).unwrap();
+        h.update(cx, |wb, window, cx| {
+            wb.workspace.reload();
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(a.clone());
+            wb.execute_command("explorer.cut", window, cx);
+            wb.workspace.selected = Some(moveto.clone());
+            wb.execute_command("explorer.paste", window, cx);
+        });
+        cx.draw(w);
+        let moved = moveto.join("a.txt");
+        assert!(moved.is_file() && !a.exists());
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+        assert!(a.is_file() && !moved.exists());
+
+        // Verbose level prompts for rename/move undo too.
+        std::fs::write(
+            ws_dir.join("settings.json"),
+            "{\"explorer.confirmUndo\": \"verbose\"}",
+        )
+        .unwrap();
+        h.update(cx, |wb, _, cx| {
+            wb.reload_config();
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            cx.notify();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(dest.clone());
+            wb.execute_command("explorer.rename", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            if let Overlay::Input(state) = &mut wb.overlay {
+                state.value = "dest2".to_string();
+            }
+        });
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let dest2 = root.join("dest2");
+        assert!(dest2.is_dir() && !dest.exists());
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Confirm(state) if state.message == "Would you like to undo 'Rename dest to dest2'?"
+        ));
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(dest2.is_dir());
+
+        // Disabling explorer.enableUndo makes Ctrl+Z fall back to editor undo.
+        std::fs::write(
+            ws_dir.join("settings.json"),
+            "{\"explorer.enableUndo\": false}",
+        )
+        .unwrap();
+        h.update(cx, |wb, _, cx| {
+            wb.reload_config();
+            wb.load_file(&a);
+            cx.notify();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            let open = wb.active_doc_mut().unwrap();
+            open.doc
+                .apply_edit(Position::new(0, 0), Position::new(0, 0), "edited ");
+        });
+        cx.draw(w);
+        assert!(text_of(&h, cx, 0).starts_with("edited "));
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert!(!text_of(&h, cx, 0).starts_with("edited "));
+    });
+}
+
+#[test]
+fn explorer_undo_history_clears_on_close_folder() {
+    let dir = temp_dir("explorer-undo-close");
+    let root = dir.canonicalize().unwrap();
+    let cfg = temp_config("explorer-undo-close");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(root.clone());
+            wb.execute_command("explorer.new_file", window, cx);
+        });
+        cx.draw(w);
+        type_str(cx, w, "x.txt");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let created = root.join("x.txt");
+        assert!(created.is_file());
+        // Close the folder; docs are clean so it closes immediately and clears
+        // the Explorer undo history.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.closeFolder", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).workspace.root.is_none());
+        // Reopen the folder and ensure the earlier create is gone from history.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.open_folder", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            if let Overlay::Input(state) = &mut wb.overlay {
+                state.value = root.display().to_string();
+            }
+        });
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(wb(&h, cx).workspace.root.is_some());
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+        assert!(created.is_file());
+    });
+}

@@ -12,6 +12,47 @@ use serde_json::{Map, Value};
 
 use crate::model::workspace::IncrementalNaming;
 
+/// `explorer.confirmUndo`: when the Explorer asks before undoing a file
+/// operation. Mirrors VS Code's `UndoConfirmLevel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UndoConfirmLevel {
+    /// Prompt before all undo operations.
+    Verbose,
+    /// Prompt before destructive undo operations.
+    #[default]
+    Default,
+    /// Never prompt before undo operations when focused.
+    Light,
+}
+
+impl UndoConfirmLevel {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "verbose" => Some(Self::Verbose),
+            "default" => Some(Self::Default),
+            "light" => Some(Self::Light),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Verbose => "verbose",
+            Self::Default => "default",
+            Self::Light => "light",
+        }
+    }
+
+    /// Cycle order used by the Settings editor row.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Verbose => Self::Default,
+            Self::Default => Self::Light,
+            Self::Light => Self::Verbose,
+        }
+    }
+}
+
 const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_AUTO_SAVE_DELAY_MS: u64 = 3_600_000;
 
@@ -222,6 +263,10 @@ pub struct Settings {
     /// `explorer.incrementalNaming`: collision strategy for pasted Explorer
     /// entries (`simple`, `smart`, or `disabled`).
     pub explorer_incremental_naming: IncrementalNaming,
+    /// `explorer.enableUndo`: allow Explorer file-operation undo/redo.
+    pub explorer_enable_undo: bool,
+    /// `explorer.confirmUndo`: when to prompt before Explorer undo.
+    pub explorer_confirm_undo: UndoConfirmLevel,
     /// Shell used by the integrated terminal (`bucode.terminalShell`).
     pub terminal_shell: Option<String>,
     /// Terminal profiles configured for the current platform
@@ -264,6 +309,8 @@ impl Default for Settings {
             files_exclude: Vec::new(),
             search_exclude: Vec::new(),
             explorer_incremental_naming: IncrementalNaming::Simple,
+            explorer_enable_undo: true,
+            explorer_confirm_undo: UndoConfirmLevel::Default,
             terminal_shell: None,
             terminal_profiles: BTreeMap::new(),
             terminal_default_profile: None,
@@ -682,6 +729,19 @@ impl Settings {
                 ),
             }
         }
+        if let Some(val) = Self::lookup(v, &["explorer.enableUndo"]) {
+            if let Some(enabled) = val.as_bool() {
+                self.explorer_enable_undo = enabled;
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["explorer.confirmUndo"]) {
+            match val.as_str().and_then(UndoConfirmLevel::parse) {
+                Some(level) => self.explorer_confirm_undo = level,
+                None => warnings.push(
+                    "explorer.confirmUndo: expected \"verbose\", \"default\", or \"light\"".into(),
+                ),
+            }
+        }
         if let Some(val) = Self::lookup(v, &["bucode.terminalShell", "terminal.integrated.shell"]) {
             if let Some(t) = val.as_str() {
                 if !t.trim().is_empty() {
@@ -837,6 +897,8 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
         &["bucode.searchExclude", "search.exclude"],
     ),
     ("explorer.incrementalNaming", &["explorer.incrementalNaming"]),
+    ("explorer.enableUndo", &["explorer.enableUndo"]),
+    ("explorer.confirmUndo", &["explorer.confirmUndo"]),
     (
         "bucode.terminalShell",
         &["bucode.terminalShell", "terminal.integrated.shell"],
@@ -2031,6 +2093,40 @@ mod tests {
             warnings
                 .iter()
                 .any(|w| w.contains("explorer.incrementalNaming")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn explorer_undo_settings_parse_valid_and_warn_invalid() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "explorer.enableUndo": false,
+                "explorer.confirmUndo": "verbose",
+            }),
+            &mut warnings,
+        );
+        assert!(!s.explorer_enable_undo);
+        assert_eq!(s.explorer_confirm_undo, UndoConfirmLevel::Verbose);
+        assert!(warnings.is_empty());
+
+        let s = Settings::from_value(
+            &serde_json::json!({ "explorer.confirmUndo": "light" }),
+            &mut warnings,
+        );
+        assert_eq!(s.explorer_confirm_undo, UndoConfirmLevel::Light);
+        assert!(s.explorer_enable_undo);
+
+        let s = Settings::from_value(
+            &serde_json::json!({ "explorer.confirmUndo": "bogus" }),
+            &mut warnings,
+        );
+        assert_eq!(s.explorer_confirm_undo, UndoConfirmLevel::Default);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("explorer.confirmUndo")),
             "{warnings:?}"
         );
     }

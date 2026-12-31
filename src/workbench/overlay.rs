@@ -1957,6 +1957,11 @@ impl Workbench {
                     );
                 }
             }
+            ConfirmAction::ExplorerUndo => {
+                if save {
+                    self.apply_explorer_undo(cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -2341,6 +2346,17 @@ impl Workbench {
                             this.confirm_choice(true, window, cx)
                         }))
                         .child("Replace"),
+                );
+            }
+            ConfirmAction::ExplorerUndo => {
+                buttons = buttons.child(
+                    div()
+                        .id("confirm-undo")
+                        .class("btn")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_choice(true, window, cx)
+                        }))
+                        .child("Undo"),
                 );
             }
         }
