@@ -497,9 +497,15 @@ def handle(msg):
             log("config-reply:" + json.dumps(msg.get("result")))
         if mid in (910, 911, 912, 913):
             log("refresh-reply:" + str(mid) + ":" + json.dumps(msg.get("result")))
+        if mid == 920:
+            log("apply-edit-reply:" + json.dumps(msg.get("result"), sort_keys=True))
+        if mid == 921:
+            log("apply-edit-stale-reply:" + json.dumps(msg.get("result"), sort_keys=True))
         return
 
     if method == "initialize":
+        ws_caps = (params.get("capabilities") or {}).get("workspace") or {}
+        log("workspace-caps:" + json.dumps(ws_caps, sort_keys=True))
         send(
             {
                 "jsonrpc": "2.0",
@@ -535,6 +541,13 @@ def handle(msg):
                             "full": {"delta": True},
                         },
                         "executeCommandProvider": {"commands": ["mock.run"]},
+                        "workspace": {
+                            "fileOperations": {
+                                "didCreate": {"filters": [{"scheme": "file"}]},
+                                "didRename": {"filters": [{"scheme": "file"}]},
+                                "didDelete": {"filters": [{"scheme": "file"}]},
+                            }
+                        },
                     },
                     "serverInfo": {"name": "mock-lsp", "version": "1.0"},
                 },
@@ -550,8 +563,53 @@ def handle(msg):
 
     if method == "textDocument/didOpen":
         td = params["textDocument"]
-        DOCS[td["uri"]] = {"text": td.get("text", ""), "version": td.get("version", 0)}
-        publish(td["uri"])
+        text = td.get("text", "")
+        uri = td["uri"]
+        DOCS[uri] = {"text": text, "version": td.get("version", 0)}
+        publish(uri)
+        if "SERVER_APPLY_EDIT_STALE" in text:
+            edits = replace_edits(text, "SERVER_APPLY_EDIT_STALE", "STALE")
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 921,
+                    "method": "workspace/applyEdit",
+                    "params": {
+                        "label": "stale mock edit",
+                        "edit": {
+                            "documentChanges": [
+                                {
+                                    "textDocument": {"uri": uri, "version": 999999},
+                                    "edits": edits,
+                                }
+                            ]
+                        },
+                    },
+                }
+            )
+            log("apply-edit-stale-sent")
+        elif "SERVER_APPLY_EDIT" in text:
+            edits = replace_edits(text, "SERVER_APPLY_EDIT", "APPLIED")
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 920,
+                    "method": "workspace/applyEdit",
+                    "params": {
+                        "label": "mock edit",
+                        "edit": {"changes": {uri: edits}},
+                    },
+                }
+            )
+            log("apply-edit-sent")
+        return
+
+    if method in (
+        "workspace/didCreateFiles",
+        "workspace/didRenameFiles",
+        "workspace/didDeleteFiles",
+    ):
+        log("file-op:" + method + ":" + json.dumps(params.get("files", []), sort_keys=True))
         return
 
     if method == "textDocument/didChange":

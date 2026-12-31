@@ -121,6 +121,17 @@ fn semantic_tokens_capability(raw: Option<&Value>) -> SemanticTokensCapability {
 /// Capability gating is deliberately permissive: a missing or `null` key
 /// leaves the corresponding feature enabled, and only an explicit `false`
 /// (or an explicit `null`/`false` inside `textDocumentSync`) disables it.
+/// Server-advertised workspace file operation notifications.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileOperationCapabilities {
+    pub did_create: bool,
+    pub did_rename: bool,
+    pub did_delete: bool,
+    pub will_create: bool,
+    pub will_rename: bool,
+    pub will_delete: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerCapabilities {
     pub sync_kind: TextDocumentSyncKind,
@@ -154,6 +165,7 @@ pub struct ServerCapabilities {
     pub inlay_hint_resolve: bool,
     pub code_lens: bool,
     pub code_lens_resolve: bool,
+    pub file_operations: FileOperationCapabilities,
 }
 
 impl Default for ServerCapabilities {
@@ -190,6 +202,7 @@ impl Default for ServerCapabilities {
             inlay_hint_resolve: false,
             code_lens: true,
             code_lens_resolve: false,
+            file_operations: FileOperationCapabilities::default(),
         }
     }
 }
@@ -207,6 +220,34 @@ fn provider_object_flag(raw: Option<&Value>, key: &str) -> bool {
         .and_then(|obj| obj.get(key))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+/// Parse `capabilities.workspace.fileOperations`. Each operation is present
+/// with a filter array (or `true`) when the server wants notifications; a
+/// missing, `null`, `false`, or empty-filter entry disables it.
+fn parse_file_operations(map: Option<&serde_json::Map<String, Value>>) -> FileOperationCapabilities {
+    let Some(ops) = map
+        .and_then(|m| m.get("workspace"))
+        .and_then(Value::as_object)
+        .and_then(|w| w.get("fileOperations"))
+        .and_then(Value::as_object)
+    else {
+        return FileOperationCapabilities::default();
+    };
+    let enabled = |key: &str| match ops.get(key) {
+        Some(Value::Bool(true)) => true,
+        Some(Value::Array(filters)) => !filters.is_empty(),
+        Some(Value::Object(_)) => true,
+        _ => false,
+    };
+    FileOperationCapabilities {
+        did_create: enabled("didCreate"),
+        did_rename: enabled("didRename"),
+        did_delete: enabled("didDelete"),
+        will_create: enabled("willCreate"),
+        will_rename: enabled("willRename"),
+        will_delete: enabled("willDelete"),
+    }
 }
 
 fn disabled_provider() -> ProviderCapability {
@@ -476,6 +517,7 @@ impl ServerCapabilities {
     fn from_lsp(typed: &lsp_types::ServerCapabilities, raw: Option<&Value>) -> Self {
         let mut out = Self::default();
         let map = raw.and_then(Value::as_object);
+        out.file_operations = parse_file_operations(map);
         if let Some(map) = map {
             if let Some(sync) = map.get("textDocumentSync") {
                 apply_sync_raw(&mut out, sync);
@@ -642,6 +684,7 @@ impl ServerCapabilities {
 
     fn from_raw_fallback(map: &serde_json::Map<String, Value>) -> Self {
         let mut out = Self::default();
+        out.file_operations = parse_file_operations(Some(map));
         if let Some(sync) = map.get("textDocumentSync") {
             apply_sync_raw(&mut out, sync);
         }
@@ -933,6 +976,12 @@ pub enum LspEvent {
     },
     Refresh {
         kind: LspRefreshKind,
+    },
+    /// Server-initiated `workspace/applyEdit`. The workbench applies the edit
+    /// asynchronously and answers the request through `LspClient::respond`.
+    ApplyWorkspaceEdit {
+        id: RequestId,
+        edit: WorkspaceEdit,
     },
     Exited { code: Option<i32> },
 }
@@ -3683,6 +3732,13 @@ impl LspClient {
         id
     }
 
+    /// Answer a server-initiated request.
+    pub fn respond(&self, id: RequestId, result: impl Serialize) {
+        let result = serde_json::to_value(result).unwrap_or(Value::Null);
+        self.shared
+            .send_raw(Message::Response(Response::new_ok(id, result)));
+    }
+
     pub fn notify(&self, method: &str, params: impl Serialize) {
         let params = serde_json::to_value(params).unwrap_or(Value::Null);
         self.shared
@@ -3716,12 +3772,32 @@ fn initialize_params(spec: &ServerSpec) -> lsp_types::InitializeParams {
         workspace: Some(lsp_types::WorkspaceClientCapabilities {
             configuration: Some(true),
             workspace_folders: Some(true),
-            apply_edit: Some(false),
+            apply_edit: Some(true),
+            workspace_edit: Some(lsp_types::WorkspaceEditClientCapabilities {
+                document_changes: Some(true),
+                resource_operations: Some(vec![
+                    lsp_types::ResourceOperationKind::Create,
+                    lsp_types::ResourceOperationKind::Rename,
+                    lsp_types::ResourceOperationKind::Delete,
+                ]),
+                failure_handling: Some(lsp_types::FailureHandlingKind::Abort),
+                normalizes_line_endings: Some(false),
+                ..Default::default()
+            }),
             did_change_configuration: Some(
                 lsp_types::DidChangeConfigurationClientCapabilities {
                     dynamic_registration: Some(false),
                 },
             ),
+            file_operations: Some(lsp_types::WorkspaceFileOperationsClientCapabilities {
+                dynamic_registration: Some(false),
+                did_create: Some(true),
+                will_create: Some(false),
+                did_rename: Some(true),
+                will_rename: Some(false),
+                did_delete: Some(true),
+                will_delete: Some(false),
+            }),
             ..Default::default()
         }),
         text_document: Some(lsp_types::TextDocumentClientCapabilities {
@@ -3853,6 +3929,26 @@ fn initialize_params(spec: &ServerSpec) -> lsp_types::InitializeParams {
 fn handle_incoming(shared: &Arc<Shared>, msg: &Message, callback: &LspCallback) {
     match msg {
         Message::Request(req) => {
+            if req.method == "workspace/applyEdit" {
+                let Some(edit_value) = req.params.get("edit") else {
+                    let response = lsp_types::ApplyWorkspaceEditResponse {
+                        applied: false,
+                        failure_reason: Some("missing edit".into()),
+                        failed_change: None,
+                    };
+                    shared.send_raw(Message::Response(Response::new_ok(
+                        req.id.clone(),
+                        serde_json::to_value(response).unwrap_or_else(|_| json!({ "applied": false })),
+                    )));
+                    return;
+                };
+                let edit = parse_workspace_edit(edit_value);
+                callback(LspEvent::ApplyWorkspaceEdit {
+                    id: req.id.clone(),
+                    edit,
+                });
+                return;
+            }
             // Server -> client request: answer with the least surprising default.
             let refresh = match req.method.as_str() {
                 "workspace/semanticTokens/refresh" => Some(LspRefreshKind::SemanticTokens),
@@ -3879,15 +3975,6 @@ fn handle_incoming(shared: &Arc<Shared>, msg: &Message, callback: &LspCallback) 
                     })
                     .min(MAX_CONFIGURATION_ITEMS);
                     Value::Array(vec![Value::Null; n])
-                }
-                "workspace/applyEdit" => {
-                    let response = lsp_types::ApplyWorkspaceEditResponse {
-                        applied: false,
-                        failure_reason: None,
-                        failed_change: None,
-                    };
-                    serde_json::to_value(response)
-                        .unwrap_or_else(|_| json!({ "applied": false }))
                 }
                 "workspace/workspaceFolders" => shared
                     .workspace_folders
@@ -4046,6 +4133,27 @@ mod tests {
         assert_eq!(path_from_lsp_uri(&parsed), Some(PathBuf::from("/tmp/é.rs")));
         let remote: lsp_types::Uri = "file://server/share/x.rs".parse().unwrap();
         assert_eq!(path_from_lsp_uri(&remote), None);
+    }
+
+    #[test]
+    fn parses_workspace_file_operation_capabilities() {
+        let caps = ServerCapabilities::parse(Some(&json!({
+            "workspace": {
+                "fileOperations": {
+                    "didCreate": { "filters": [{ "scheme": "file" }] },
+                    "didRename": [{ "scheme": "file" }],
+                    "didDelete": false,
+                    "willRename": [{ "scheme": "file" }],
+                    "willCreate": [],
+                }
+            }
+        })));
+        assert!(caps.file_operations.did_create);
+        assert!(caps.file_operations.did_rename);
+        assert!(!caps.file_operations.did_delete);
+        assert!(caps.file_operations.will_rename);
+        assert!(!caps.file_operations.will_create);
+        assert!(!caps.file_operations.will_delete);
     }
 
     #[test]
