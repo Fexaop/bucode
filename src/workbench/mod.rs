@@ -3039,13 +3039,17 @@ impl Workbench {
                     .unwrap_or_else(|_| path.to_path_buf())
             }
         });
-        let explicit_file = resolved_initial.as_deref().is_some_and(|p| p.is_file());
+        let explicit_workspace = resolved_initial
+            .as_deref()
+            .is_some_and(crate::model::workspace::is_workspace_file);
+        let explicit_file =
+            !explicit_workspace && resolved_initial.as_deref().is_some_and(|p| p.is_file());
         let candidate = resolved_initial
             .as_deref()
             .and_then(|path| {
                 if path.is_dir() {
                     Some(path.to_path_buf())
-                } else if path.is_file() {
+                } else if explicit_workspace || path.is_file() {
                     path.parent().map(|p| p.to_path_buf())
                 } else {
                     None
@@ -3337,10 +3341,12 @@ impl Workbench {
             probe_attempts: 0,
             gutter_w: 52.0,
         };
-        if let Some(root) = candidate.clone() {
+        if let Some(target) = resolved_initial.clone().filter(|path| {
+            crate::model::workspace::is_workspace_file(path) || candidate.as_deref() == Some(path.as_path())
+        }).or_else(|| candidate.clone()) {
             let _ = wb
                 .workspace
-                .open_with_excludes(root, &wb.settings.files_exclude);
+                .open_path_with_excludes(target, &wb.settings.files_exclude);
         }
         // If the folder failed to open (or resolved differently) load settings
         // once more against the actual root and replace the earlier warnings
@@ -3357,7 +3363,7 @@ impl Workbench {
         wb.extension_state =
             ExtensionState::load(&config_dir, wb.workspace.root.as_deref());
         wb.apply_theme_state();
-        let session_state = load_session(&config_dir, wb.workspace.root.as_deref());
+        let session_state = load_session(&config_dir, wb.workspace.session_identity());
         if !explicit_file && wb.workspace.root.is_some() {
             wb.restore_session(session_state.as_ref());
         }
@@ -3712,9 +3718,10 @@ impl Workbench {
     /// Open CLI positional paths in order, keeping the last one active.
     pub fn open_startup_paths(&mut self, paths: &[PathBuf]) {
         for path in paths {
-            if path.is_dir() {
-                if self.workspace.root.as_deref() != Some(path.as_path()) {
-                    if let Err(err) = self.workspace.open(path.clone()) {
+            if path.is_dir() || crate::model::workspace::is_workspace_file(path) {
+                let identity = path.canonicalize().unwrap_or_else(|_| path.clone());
+                if self.workspace.session_identity() != Some(identity.as_path()) {
+                    if let Err(err) = self.workspace.open_path(path.clone()) {
                         self.status_message = Some(format!("Cannot open {}: {err}", path.display()));
                     } else {
                         self.schedule_session_save();
@@ -5670,10 +5677,15 @@ impl Workbench {
             return;
         }
         let rows = self.workspace.rows_shared();
-        let root = self.workspace.root.clone();
+        let folder_roots: Vec<PathBuf> = self
+            .workspace
+            .folders
+            .iter()
+            .map(|folder| folder.path.clone())
+            .collect();
         let visible = |path: &PathBuf| {
             path.exists()
-                && (Some(path.as_path()) == root.as_deref()
+                && (folder_roots.iter().any(|root| root == path)
                     || rows.iter().any(|row| &row.path == path))
         };
         self.explorer_selection.retain(visible);
@@ -5711,11 +5723,11 @@ impl Workbench {
     fn explorer_new_parent(&self) -> Option<PathBuf> {
         let root = self.workspace.root.clone()?;
         if let Some(selected) = self.workspace.selected.as_deref() {
-            if selected.is_dir() {
+            if selected.is_dir() && self.workspace.folder_for(selected).is_some() {
                 return Some(selected.to_path_buf());
             }
             if let Some(parent) = selected.parent() {
-                if parent.starts_with(&root) {
+                if self.workspace.folder_for(parent).is_some() {
                     return Some(parent.to_path_buf());
                 }
             }
@@ -5745,15 +5757,15 @@ impl Workbench {
     }
 
     fn prompt_explorer_rename(&mut self) {
-        let Some(root) = self.workspace.root.clone() else {
+        if self.workspace.folders.is_empty() {
             self.status_message = Some("Open a folder first".into());
             return;
-        };
+        }
         let Some(path) = self
             .workspace
             .selected
             .clone()
-            .filter(|path| path != &root && path.exists())
+            .filter(|path| !self.workspace.is_folder_root(path) && path.exists())
         else {
             self.status_message = Some("Select a file or folder to rename".into());
             return;
@@ -5788,7 +5800,10 @@ impl Workbench {
             self.status_message = Some("The active editor must contain a file resource.".into());
             return;
         }
-        let root = self.workspace.root.clone();
+        let root = self
+            .workspace
+            .folder_for(&source)
+            .map(|idx| self.workspace.folders[idx].path.clone());
         let (base, relative) = match root.as_ref() {
             Some(root) if source.starts_with(root) => {
                 let rel = source
@@ -5940,9 +5955,8 @@ impl Workbench {
                 return;
             }
         };
-        let in_workspace = self.workspace.root.as_ref().is_some_and(|root| {
-            source.starts_with(root) && destination.starts_with(root)
-        });
+        let in_workspace = self.workspace.folder_for(source).is_some()
+            && self.workspace.folder_for(destination).is_some();
         let result = if in_workspace {
             self.workspace
                 .copy_entry_with_overwrite(source, destination, overwrite)
@@ -6029,9 +6043,8 @@ impl Workbench {
                 return;
             }
         };
-        let in_workspace = self.workspace.root.as_ref().is_some_and(|root| {
-            source.starts_with(root) && destination.starts_with(root)
-        });
+        let in_workspace = self.workspace.folder_for(source).is_some()
+            && self.workspace.folder_for(destination).is_some();
         let result = if in_workspace {
             self.workspace.move_entry(source, destination)
         } else {
@@ -6065,11 +6078,10 @@ impl Workbench {
     }
 
     fn explorer_delete_targets(&self) -> Vec<PathBuf> {
-        let root = self.workspace.root.as_deref();
         let selected: Vec<PathBuf> = self
             .explorer_selected_paths()
             .into_iter()
-            .filter(|path| Some(path.as_path()) != root && path.exists())
+            .filter(|path| !self.workspace.is_folder_root(path) && path.exists())
             .collect();
         // A selected folder already covers selected descendants; filter in
         // both orders so the confirmation count matches the actual operations.
@@ -6090,12 +6102,16 @@ impl Workbench {
     }
 
     fn prompt_explorer_delete(&mut self) {
-        let Some(root) = self.workspace.root.clone() else {
+        if self.workspace.folders.is_empty() {
             self.status_message = Some("Open a folder first".into());
             return;
-        };
+        }
         let selected = self.explorer_selected_paths();
-        if !selected.is_empty() && selected.iter().all(|path| path == &root) {
+        if !selected.is_empty()
+            && selected
+                .iter()
+                .all(|path| self.workspace.is_folder_root(path))
+        {
             self.status_message = Some("Cannot delete the workspace root".into());
             return;
         }
@@ -6417,9 +6433,9 @@ impl Workbench {
     /// Resolve the Explorer resource used by cut/copy/paste. Only entries
     /// inside the open workspace folder are accepted.
     fn explorer_clipboard_targets(&self) -> Vec<PathBuf> {
-        let Some(root) = self.workspace.root.as_deref() else {
+        if self.workspace.folders.is_empty() {
             return Vec::new();
-        };
+        }
         let candidates = if self.focus == FocusArea::Explorer {
             self.explorer_selected_paths()
         } else {
@@ -6428,7 +6444,10 @@ impl Workbench {
         let mut targets = Vec::with_capacity(candidates.len());
         for path in candidates {
             let path = path.canonicalize().unwrap_or(path);
-            if path.starts_with(root) && path.exists() && !targets.contains(&path) {
+            if self.workspace.folder_for(&path).is_some()
+                && path.exists()
+                && !targets.contains(&path)
+            {
                 targets.push(path);
             }
         }
@@ -6437,18 +6456,21 @@ impl Workbench {
 
     /// Cut or copy the selected Explorer entries into the workbench clipboard.
     fn copy_explorer_selection(&mut self, cut: bool) {
-        let Some(root) = self.workspace.root.clone() else {
+        if self.workspace.folders.is_empty() {
             self.status_message = Some("Open a folder first".into());
             return;
-        };
+        }
         let targets: Vec<PathBuf> = self
             .explorer_clipboard_targets()
             .into_iter()
-            .filter(|path| path != &root)
+            .filter(|path| !self.workspace.is_folder_root(path))
             .collect();
         if targets.is_empty() {
             let selected = self.explorer_selected_paths();
-            if selected.iter().any(|path| path == &root) {
+            if selected
+                .iter()
+                .any(|path| self.workspace.is_folder_root(path))
+            {
                 self.status_message = Some("Cannot copy the workspace root".into());
             } else {
                 self.status_message = Some("Select a file or folder first".into());
@@ -6638,12 +6660,12 @@ impl Workbench {
     /// keep their existing select/open behavior.
     pub(crate) fn begin_explorer_drag(&mut self, path: &Path, x: f32, y: f32) {
         self.explorer_drag_suppress_click = false;
-        let Some(root) = self.workspace.root.clone() else {
+        if self.workspace.folders.is_empty() {
             self.explorer_drag = None;
             return;
-        };
-        if path == root
-            || !path.starts_with(&root)
+        }
+        if self.workspace.is_folder_root(path)
+            || self.workspace.folder_for(path).is_none()
             || !path.exists()
             || !self.explorer_is_selected(path)
         {
@@ -6653,7 +6675,11 @@ impl Workbench {
         let sources: Vec<PathBuf> = self
             .explorer_selected_paths()
             .into_iter()
-            .filter(|source| source != &root && source.starts_with(&root) && source.exists())
+            .filter(|source| {
+                !self.workspace.is_folder_root(source)
+                    && self.workspace.folder_for(source).is_some()
+                    && source.exists()
+            })
             .collect();
         if sources.is_empty() {
             self.explorer_drag = None;
@@ -6754,21 +6780,35 @@ impl Workbench {
     /// arbitrary element bounds because the frame is lent out during dispatch.
     pub(super) fn capture_explorer_layout(&mut self, window: &Window) {
         self.explorer_row_rects.clear();
-        let Some(root) = self.workspace.root.clone() else {
+        if self.workspace.folders.is_empty() {
             return;
-        };
-        if let Some(bounds) = window.bounds_of("explorer-root-header") {
-            self.explorer_row_rects.push(ExplorerRowRect {
-                path: root,
-                rect: TabRect::from_bounds(bounds),
-            });
+        }
+        let single_folder = self.workspace.folders.len() == 1;
+        let folders = self.workspace.folders.clone();
+        for (folder_idx, folder) in folders.iter().enumerate() {
+            let header_id = if single_folder {
+                "explorer-root-header".to_string()
+            } else {
+                format!("explorer-folder-{folder_idx}")
+            };
+            if let Some(bounds) = window.bounds_of(&header_id) {
+                self.explorer_row_rects.push(ExplorerRowRect {
+                    path: folder.path.clone(),
+                    rect: TabRect::from_bounds(bounds),
+                });
+            }
         }
         let rows = self.workspace.rows_shared();
         for row in rows.iter() {
             if !row.is_dir {
                 continue;
             }
-            let id = format!("tree-{}", self.rel_path(&row.path));
+            let rel = self.rel_path(&row.path);
+            let id = if single_folder {
+                format!("tree-{rel}")
+            } else {
+                format!("tree-{}-{rel}", row.folder)
+            };
             if let Some(bounds) = window.bounds_of(&id) {
                 self.explorer_row_rects.push(ExplorerRowRect {
                     path: row.path.clone(),
@@ -6929,6 +6969,22 @@ impl Workbench {
                     .or_else(|| std::env::var("HOME").ok())
                     .unwrap_or_default();
                 self.open_input(InputPurpose::OpenFolder, "Open Folder", &value);
+            }
+            "file.open_workspace" => {
+                let value = self
+                    .workspace
+                    .workspace_file
+                    .as_ref()
+                    .map(|file| file.display().to_string())
+                    .or_else(|| {
+                        self.workspace
+                            .root
+                            .as_ref()
+                            .map(|r| r.display().to_string())
+                    })
+                    .or_else(|| std::env::var("HOME").ok())
+                    .unwrap_or_default();
+                self.open_input(InputPurpose::OpenFolder, "Open Workspace", &value);
             }
             "file.save" => self.save_active(),
             "file.save_as" => self.save_as_prompt(),
@@ -7866,7 +7922,7 @@ impl Workbench {
                     self.save_session_now();
                 }
                 self.lsp_shutdown_all();
-                match self.workspace.open(path.clone()) {
+                match self.workspace.open_path(path.clone()) {
                     Ok(()) => {
                         self.close_all_now_with_backups(true);
                         // `close_all_now` schedules a save; the root already
@@ -7898,7 +7954,10 @@ impl Workbench {
                         self.pending_save_all = false;
                         self.reload_config();
                         self.debug_stop(cx);
-                        let state = load_session(&self.config_dir, self.workspace.root.as_deref());
+                        let state = load_session(
+                            &self.config_dir,
+                            self.workspace.session_identity(),
+                        );
                         self.restore_session(state.as_ref());
                         self.restore_debug_breakpoints_from(state.as_ref());
                         self.refresh_launch_configs();
@@ -9189,9 +9248,10 @@ impl Workbench {
     // ---- view helpers -----------------------------------------------------
 
     pub fn rel_path(&self, path: &Path) -> String {
-        path.strip_prefix(self.workspace.root.as_deref().unwrap_or(Path::new("/")))
+        self.workspace
+            .relative_to_folder(path)
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| path.display().to_string())
+            .unwrap_or_else(|| path.display().to_string())
     }
 
     /// Copy the focused Explorer selection (or active file) path to the
@@ -9202,9 +9262,7 @@ impl Workbench {
         };
         let text = if relative {
             self.workspace
-                .root
-                .as_ref()
-                .and_then(|root| path.strip_prefix(root).ok())
+                .relative_to_folder(&path)
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| path.display().to_string())
         } else {
@@ -9441,7 +9499,7 @@ impl Workbench {
         let mut extra = self.ext_context_keys.clone();
         extra.insert(
             "workspaceFolderCount".to_string(),
-            serde_json::json!(if self.workspace.root.is_some() { 1 } else { 0 }),
+            serde_json::json!(self.workspace.folders.len()),
         );
         extra.insert("isWeb".to_string(), serde_json::json!(false));
         extra.insert("isWorkspaceTrusted".to_string(), serde_json::json!(true));
@@ -9534,7 +9592,9 @@ impl Workbench {
         } else {
             None
         };
-        let workbench_state = if self.workspace.root.is_some() {
+        let workbench_state = if self.workspace.workspace_file.is_some() {
+            "workspace"
+        } else if !self.workspace.folders.is_empty() {
             "folder"
         } else {
             "empty"
@@ -10093,7 +10153,7 @@ impl Workbench {
         let name = crate::model::session::session_backup_name(path);
         crate::model::session::session_backup_path(
             &self.config_dir,
-            self.workspace.root.as_deref(),
+            self.workspace.session_identity(),
             &name,
         )
     }
@@ -10119,7 +10179,10 @@ impl Workbench {
     /// callers leave serialization to the background writer; synchronous
     /// callers (shutdown, tests) write atomically before the session JSON.
     fn capture_hot_exit_backups(&mut self, synchronous: bool) {
-        let root = self.workspace.root.clone();
+        let root = self
+            .workspace
+            .session_identity()
+            .map(Path::to_path_buf);
         let config = self.config_dir.clone();
         let mut writes: Vec<(PathBuf, String)> = Vec::new();
         for open in &mut self.docs {
@@ -10152,6 +10215,10 @@ impl Workbench {
     }
 
     fn flush_hot_exit_backups(&mut self) {
+        let identity = self
+            .workspace
+            .session_identity()
+            .map(Path::to_path_buf);
         let root = self.workspace.root.clone();
         let config = self.config_dir.clone();
         let needs = self.docs.iter().any(|open| {
@@ -10165,7 +10232,7 @@ impl Workbench {
         }
         self.capture_hot_exit_backups(false);
         let state = self.build_session_state(root.as_deref());
-        let path = session_path(&config, root.as_deref());
+        let path = session_path(&config, identity.as_deref());
         self.session_saver
             .schedule_deferred(path, move || encode_session(&state));
         self.session_dirty = false;
@@ -10355,8 +10422,11 @@ impl Workbench {
     /// persisted in the workspace session file. Session-specific verification,
     /// adapter ids and hit counts are intentionally reset.
     pub(crate) fn restore_debug_breakpoints(&mut self) {
-        let root = self.workspace.root.clone();
-        let state = load_session(&self.config_dir, root.as_deref());
+        let identity = self
+            .workspace
+            .session_identity()
+            .map(Path::to_path_buf);
+        let state = load_session(&self.config_dir, identity.as_deref());
         self.restore_debug_breakpoints_from(state.as_ref());
     }
 
@@ -10455,6 +10525,10 @@ impl Workbench {
             backup: Option<PathBuf>,
         }
         let workspace_root = self.workspace.root.clone();
+        let workspace_identity = self
+            .workspace
+            .session_identity()
+            .map(Path::to_path_buf);
         let root_dir = workspace_root.clone().unwrap_or_default();
         let config_dir = self.config_dir.clone();
         let mut entries: Vec<RestoreEntry<'_>> = Vec::new();
@@ -10471,7 +10545,7 @@ impl Workbench {
                         .and_then(|name| {
                             crate::model::session::session_backup_path(
                                 &config_dir,
-                                workspace_root.as_deref(),
+                                workspace_identity.as_deref(),
                                 name,
                             )
                         })
@@ -10631,9 +10705,13 @@ impl Workbench {
         self.session_dirty = false;
         self.capture_hot_exit_backups(true);
         let root = self.workspace.root.clone();
+        let identity = self
+            .workspace
+            .session_identity()
+            .map(Path::to_path_buf);
         let state = self.build_session_state(root.as_deref());
         if let Some(json) = encode_session(&state) {
-            let path = session_path(&self.config_dir, root.as_deref());
+            let path = session_path(&self.config_dir, identity.as_deref());
             let _ = self.session_saver.flush(&path, &json);
         }
     }
@@ -10980,8 +11058,12 @@ impl Workbench {
         }
         self.session_dirty = false;
         let root = self.workspace.root.clone();
+        let identity = self
+            .workspace
+            .session_identity()
+            .map(Path::to_path_buf);
         let state = self.build_session_state(root.as_deref());
-        let path = session_path(&self.config_dir, root.as_deref());
+        let path = session_path(&self.config_dir, identity.as_deref());
         // Encode JSON on the writer thread after the debounce window; the UI
         // thread only snapshots the session state.
         self.session_saver
@@ -11716,6 +11798,92 @@ mod tests {
     }
 
     #[test]
+    fn open_folder_input_accepts_code_workspace_file_and_uses_workspace_identity() {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "bucode-wb-openws-{}-{id}",
+            std::process::id()
+        ));
+        let alpha = base.join("alpha");
+        let beta = base.join("beta");
+        let cfg = base.join("cfg");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(alpha.join("a.txt"), "A").unwrap();
+        std::fs::write(beta.join("b.txt"), "B").unwrap();
+        let ws_file = base.join("demo.code-workspace");
+        std::fs::write(
+            &ws_file,
+            r#"{ "folders": [{ "path": "alpha" }, { "path": "beta" }] }"#,
+        )
+        .unwrap();
+        let canonical_alpha = alpha.canonicalize().unwrap();
+        let canonical_beta = beta.canonicalize().unwrap();
+        let canonical_ws = ws_file.canonicalize().unwrap();
+        let state = SessionState {
+            files: vec![session_file(canonical_beta.join("b.txt").to_string_lossy().as_ref())],
+            active: Some(0),
+            ..Default::default()
+        };
+        let ws_session_path = session_path(&cfg, Some(&canonical_ws));
+        std::fs::create_dir_all(ws_session_path.parent().unwrap()).unwrap();
+        std::fs::write(&ws_session_path, encode_session(&state).unwrap()).unwrap();
+
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(600.0)),
+                })),
+                ..Default::default()
+            };
+            let cfg = cfg.clone();
+            let alpha = canonical_alpha.clone();
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(move |_| Workbench::new_with_config(Some(&alpha), Some(cfg)))
+                })
+                .unwrap();
+            h.update(cx, |wb, window, cx| {
+                assert_eq!(wb.workspace.session_identity(), Some(canonical_alpha.as_path()));
+                wb.load_file(&canonical_alpha.join("a.txt"));
+                wb.open_input(
+                    InputPurpose::OpenFolder,
+                    "Open Folder",
+                    &ws_file.to_string_lossy(),
+                );
+                wb.submit_input(window, cx);
+                assert_eq!(wb.workspace.folders.len(), 2);
+                assert_eq!(wb.workspace.session_identity(), Some(canonical_ws.as_path()));
+                assert_eq!(wb.docs.len(), 1);
+                assert_eq!(
+                    wb.docs[0].doc.path.as_deref(),
+                    Some(canonical_beta.join("b.txt").as_path())
+                );
+                assert_eq!(wb.docs[0].doc.text(), "B");
+                // `file.open_workspace` opens the input pre-filled with the
+                // workspace file and the alias maps to it.
+                wb.execute_command("file.open_workspace", window, cx);
+                assert_eq!(
+                    canonical_command_id("workbench.action.openWorkspace"),
+                    "file.open_workspace"
+                );
+                assert_eq!(
+                    canonical_command_id("workbench.action.files.openFolderViaWorkspace"),
+                    "file.open_workspace"
+                );
+            });
+        });
+
+        let old = load_session(&cfg, Some(&canonical_alpha)).expect("old session saved");
+        assert_eq!(old.files.len(), 1);
+        assert_eq!(old.files[0].path.as_deref(), Some("a.txt"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn restore_session_maps_active_across_missing_tabs() {
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir().join(format!(
@@ -11984,10 +12152,25 @@ mod tests {
         assert!(ctx.eval(&format!("workspacePlatform == {platform}")));
         assert!(ctx.eval("workspacePlatform != webworker"));
 
-        wb.workspace.open(root).unwrap();
+        wb.workspace.open(root.clone()).unwrap();
         let ctx = wb.key_context();
         assert!(ctx.eval("workbenchState == folder"));
         assert!(ctx.eval("workspaceFolderCount == 1"));
+
+        // A `.code-workspace` file reports workspace state and folder count.
+        let second = base.join("ws2");
+        std::fs::create_dir_all(&second).unwrap();
+        let ws_file = base.join("demo.code-workspace");
+        std::fs::write(
+            &ws_file,
+            r#"{ "folders": [{ "path": "ws" }, { "path": "ws2" }] }"#,
+        )
+        .unwrap();
+        wb.workspace.open_workspace_file(ws_file.clone()).unwrap();
+        let ctx = wb.key_context();
+        assert!(ctx.eval("workbenchState == workspace"));
+        assert!(ctx.eval("workspaceFolderCount == 2"));
+        wb.workspace.open(root).unwrap();
 
         wb.load_file(&file);
         assert!(wb.active.is_some());

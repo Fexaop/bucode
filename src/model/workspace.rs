@@ -42,16 +42,38 @@ pub struct TreeNode {
 pub struct TreeRow {
     pub path: PathBuf,
     pub name: String,
+    /// Folder index within `Workspace::folders`.
+    pub folder: usize,
     pub depth: usize,
     pub is_dir: bool,
     pub expanded: bool,
 }
 
+/// One root folder in a (possibly multi-root) workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceFolder {
+    pub path: PathBuf,
+    pub name: String,
+}
+
+/// Whether `path` is a VS Code multi-root workspace file.
+pub fn is_workspace_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("code-workspace"))
+}
+
 #[derive(Debug, Default)]
 pub struct Workspace {
+    /// Primary (first) folder root; kept for single-root consumers.
     pub root: Option<PathBuf>,
+    /// Workspace display name (workspace file stem for `.code-workspace`,
+    /// otherwise the primary folder name).
     pub root_name: String,
-    pub tree: Option<TreeNode>,
+    /// Canonical `.code-workspace` file when opened from a workspace file.
+    pub workspace_file: Option<PathBuf>,
+    pub folders: Vec<WorkspaceFolder>,
+    /// One lazily-loaded tree per folder, aligned with `folders`.
+    pub trees: Vec<TreeNode>,
     pub expanded: HashSet<PathBuf>,
     pub selected: Option<PathBuf>,
     pub file_index: Vec<PathBuf>,
@@ -90,6 +112,37 @@ impl Workspace {
         self.open_inner(root, Some(excludes))
     }
 
+    /// Open a directory, or a `.code-workspace` multi-root workspace file.
+    pub fn open_path(&mut self, path: PathBuf) -> std::io::Result<()> {
+        if is_workspace_file(&path) {
+            self.open_workspace_file(path)
+        } else {
+            self.open(path)
+        }
+    }
+
+    /// Open a directory or workspace file with `excludes` in one pass.
+    pub fn open_path_with_excludes(
+        &mut self,
+        path: PathBuf,
+        excludes: &[String],
+    ) -> std::io::Result<()> {
+        if is_workspace_file(&path) {
+            let (file, folders) = read_workspace_file_folders(&path)?;
+            self.workspace_file = Some(file);
+            self.open_folders_inner(folders, Some(excludes))
+        } else {
+            self.open_with_excludes(path, excludes)
+        }
+    }
+
+    /// Open a `.code-workspace` JSONC file and its valid folders.
+    pub fn open_workspace_file(&mut self, file: PathBuf) -> std::io::Result<()> {
+        let (file, folders) = read_workspace_file_folders(&file)?;
+        self.workspace_file = Some(file);
+        self.open_folders_inner(folders, None)
+    }
+
     fn open_inner(
         &mut self,
         root: PathBuf,
@@ -102,31 +155,70 @@ impl Workspace {
                 format!("not a directory: {}", root.display()),
             ));
         }
+        self.workspace_file = None;
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root.display().to_string());
+        self.open_folders_inner(
+            vec![WorkspaceFolder {
+                path: root,
+                name,
+            }],
+            excludes,
+        )
+    }
+
+    fn open_folders_inner(
+        &mut self,
+        folders: Vec<WorkspaceFolder>,
+        excludes: Option<&[String]>,
+    ) -> std::io::Result<()> {
+        let Some(primary) = folders.first() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "workspace has no valid folders",
+            ));
+        };
         if let Some(excludes) = excludes {
             self.excludes.clear();
             self.excludes.extend_from_slice(excludes);
         }
-        self.root = Some(root.clone());
-        self.root_name = root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| root.display().to_string());
+        self.exclude_matcher = ExcludeMatcher::from_patterns(&self.excludes);
+        self.root = Some(primary.path.clone());
+        self.root_name = match &self.workspace_file {
+            Some(file) => workspace_display_name(file),
+            None => primary.name.clone(),
+        };
         self.expanded.clear();
-        self.expanded.insert(root.clone());
+        let mut trees = Vec::with_capacity(folders.len());
+        let mut file_index = Vec::new();
+        let mut seen = HashSet::new();
+        for folder in &folders {
+            self.expanded.insert(folder.path.clone());
+            let children = list_dir_in(&folder.path, &folder.path, &self.exclude_matcher);
+            trees.push(TreeNode {
+                name: folder.name.clone(),
+                path: folder.path.clone(),
+                is_dir: true,
+                children: Some(children),
+            });
+            let remaining = 50_000usize.saturating_sub(file_index.len());
+            if remaining > 0 {
+                for path in collect_files_in(&folder.path, remaining, &self.exclude_matcher) {
+                    if seen.insert(path.clone()) {
+                        file_index.push(path);
+                    }
+                }
+            }
+        }
+        self.folders = folders;
+        self.trees = trees;
         self.selected = None;
         self.rows_cache.get_mut().take();
-        self.exclude_matcher = ExcludeMatcher::from_patterns(&self.excludes);
-        let children = list_dir_in(&root, &root, &self.exclude_matcher);
-        self.tree = Some(TreeNode {
-            name: self.root_name.clone(),
-            path: root.clone(),
-            is_dir: true,
-            children: Some(children),
-        });
-        let file_index = collect_files_in(&root, 50_000, &self.exclude_matcher);
         self.file_index = file_index;
         self.file_index_generation = self.file_index_generation.wrapping_add(1);
-        self.git_branch = read_git_branch(&root);
+        self.git_branch = read_git_branch(&self.folders[0].path);
         Ok(())
     }
 
@@ -135,13 +227,43 @@ impl Workspace {
     pub fn close(&mut self) {
         self.root = None;
         self.root_name.clear();
-        self.tree = None;
+        self.workspace_file = None;
+        self.folders.clear();
+        self.trees.clear();
         self.expanded.clear();
         self.selected = None;
         self.file_index.clear();
         self.file_index_generation = self.file_index_generation.wrapping_add(1);
         self.git_branch = None;
         self.rows_cache.get_mut().take();
+    }
+
+    /// Whether this workspace was opened from a `.code-workspace` file.
+    pub fn is_multi_root(&self) -> bool {
+        self.folders.len() > 1
+    }
+
+    /// Path that identifies this workspace for sessions and backups.
+    pub fn session_identity(&self) -> Option<&Path> {
+        self.workspace_file
+            .as_deref()
+            .or(self.root.as_deref())
+    }
+
+    /// Index of the folder that contains `path` (longest matching root).
+    pub fn folder_for(&self, path: &Path) -> Option<usize> {
+        self.folders
+            .iter()
+            .enumerate()
+            .filter(|(_, folder)| path.starts_with(&folder.path))
+            .max_by_key(|(_, folder)| folder.path.as_os_str().len())
+            .map(|(idx, _)| idx)
+    }
+
+    /// Path relative to its owning folder, if it is inside the workspace.
+    pub fn relative_to_folder<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        let idx = self.folder_for(path)?;
+        path.strip_prefix(&self.folders[idx].path).ok()
     }
 
     /// Replace the exclude globs; returns true when they changed.
@@ -158,7 +280,7 @@ impl Workspace {
     /// Expand or collapse a directory row, loading its children on demand.
     pub fn toggle_dir(&mut self, path: &Path) {
         let is_dir = path.is_dir();
-        if !is_dir {
+        if !is_dir || self.folder_for(path).is_none() {
             return;
         }
         if self.expanded.contains(path) {
@@ -172,7 +294,7 @@ impl Workspace {
     }
 
     pub fn expand(&mut self, path: &Path) {
-        if path.is_dir() {
+        if path.is_dir() && self.folder_for(path).is_some() {
             self.ensure_children(path);
             self.expanded.insert(path.to_path_buf());
             self.rows_cache.get_mut().take();
@@ -180,33 +302,43 @@ impl Workspace {
     }
 
     fn ensure_children(&mut self, path: &Path) {
-        let root = self.root.clone();
-        if let Some(node) = find_node_mut(self.tree.as_mut(), path) {
-            if node.children.is_none() {
-                let root = root.as_deref().unwrap_or(path);
-                node.children = Some(list_dir_in(root, path, &self.exclude_matcher));
-            }
-        } else if let Some(root) = root {
-            // Path outside the loaded tree (e.g. revealed from search)
-            if path.starts_with(&root) {
-                let mut chain = Vec::new();
-                let mut cur = path.to_path_buf();
-                while cur != root {
-                    chain.push(cur.clone());
-                    if !cur.pop() {
-                        break;
-                    }
-                }
-                chain.reverse();
-                for dir in chain {
-                    if let Some(node) = find_node_mut(self.tree.as_mut(), &dir) {
-                        if node.children.is_none() {
-                            node.children = Some(list_dir_in(&root, &dir, &self.exclude_matcher));
-                        }
-                    }
-                    self.expanded.insert(dir);
+        let Some(folder_idx) = self.folder_for(path) else {
+            return;
+        };
+        let root = self.folders[folder_idx].path.clone();
+        let mut found = false;
+        if let Some(tree) = self.trees.get_mut(folder_idx) {
+            if let Some(node) = find_node_mut(Some(tree), path) {
+                found = true;
+                if node.children.is_none() {
+                    node.children = Some(list_dir_in(&root, path, &self.exclude_matcher));
                 }
             }
+        }
+        if found {
+            return;
+        }
+        // Path outside the loaded tree (e.g. revealed from search): walk the
+        // ancestor chain inside this folder and list each missing directory.
+        let mut chain = Vec::new();
+        let mut cur = path.to_path_buf();
+        while cur != root && cur.starts_with(&root) {
+            chain.push(cur.clone());
+            if !cur.pop() {
+                break;
+            }
+        }
+        chain.reverse();
+        for dir in chain {
+            let Some(tree) = self.trees.get_mut(folder_idx) else {
+                return;
+            };
+            if let Some(node) = find_node_mut(Some(tree), &dir) {
+                if node.children.is_none() {
+                    node.children = Some(list_dir_in(&root, &dir, &self.exclude_matcher));
+                }
+            }
+            self.expanded.insert(dir);
         }
     }
 
@@ -214,20 +346,21 @@ impl Workspace {
     pub fn reveal(&mut self, path: &Path) {
         if let Some(parent) = path.parent() {
             self.expand(parent);
-            // expand() walks the chain for paths inside the root
+            // expand() walks the chain for paths inside the workspace
         }
         self.selected = Some(path.to_path_buf());
     }
 
-    /// Flattened visible rows of the tree, depth-first. Returns a cheap shared
-    /// handle to a cached vector so per-frame renders don't rebuild the tree.
+    /// Flattened visible rows of all folder trees, depth-first. Returns a cheap
+    /// shared handle to a cached vector so per-frame renders don't rebuild the
+    /// tree.
     pub fn rows_shared(&self) -> std::rc::Rc<Vec<TreeRow>> {
         if let Some(cached) = self.rows_cache.borrow().as_ref() {
             return cached.clone();
         }
         let mut out = Vec::new();
-        if let Some(tree) = &self.tree {
-            push_rows(tree, 0, &self.expanded, &mut out);
+        for (folder, tree) in self.trees.iter().enumerate() {
+            push_rows(tree, 0, folder, &self.expanded, &mut out);
         }
         let rows = std::rc::Rc::new(out);
         *self.rows_cache.borrow_mut() = Some(rows.clone());
@@ -240,41 +373,65 @@ impl Workspace {
     }
 
     pub fn reload(&mut self) {
-        if let Some(root) = self.root.clone() {
-            let expanded: Vec<PathBuf> = self.expanded.iter().cloned().collect();
-            let selected = self.selected.clone();
-            let _ = self.open(root);
-            self.expanded.clear();
-            for p in expanded {
-                self.expand(&p);
-            }
-            self.selected = selected;
+        if self.folders.is_empty() {
+            return;
         }
+        let expanded: Vec<PathBuf> = self.expanded.iter().cloned().collect();
+        let selected = self.selected.clone();
+        let reopened = if let Some(file) = self.workspace_file.clone() {
+            read_workspace_file_folders(&file).and_then(|(file, folders)| {
+                self.workspace_file = Some(file);
+                self.open_folders_inner(folders, None)
+            })
+        } else if let Some(root) = self.root.clone() {
+            self.open_inner(root, None)
+        } else {
+            Ok(())
+        };
+        if reopened.is_err() {
+            return;
+        }
+        self.expanded.clear();
+        for p in expanded {
+            self.expand(&p);
+        }
+        self.selected = selected;
     }
 
-    /// Collapse every expanded folder except the workspace root.
+    /// Collapse every expanded folder except the workspace folder roots.
     pub fn collapse_all(&mut self) {
         self.expanded.clear();
-        if let Some(root) = &self.root {
-            self.expanded.insert(root.clone());
+        for folder in &self.folders {
+            self.expanded.insert(folder.path.clone());
         }
         self.rows_cache.get_mut().take();
     }
 
-    fn workspace_root(&self) -> std::io::Result<&Path> {
-        self.root.as_deref().ok_or_else(|| {
-            std::io::Error::new(
+    fn require_workspace(&self) -> std::io::Result<()> {
+        if self.folders.is_empty() {
+            return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "no workspace folder is open",
-            )
-        })
+            ));
+        }
+        Ok(())
+    }
+
+    fn in_workspace(&self, path: &Path) -> bool {
+        self.folders
+            .iter()
+            .any(|folder| path.starts_with(&folder.path))
+    }
+
+    pub fn is_folder_root(&self, path: &Path) -> bool {
+        self.folders.iter().any(|folder| folder.path == path)
     }
 
     /// Resolve a directory inside the workspace for a new child entry.
     fn resolve_parent(&self, parent: &Path) -> std::io::Result<PathBuf> {
-        let root = self.workspace_root()?;
+        self.require_workspace()?;
         let parent = parent.canonicalize()?;
-        if !parent.starts_with(root) {
+        if !self.in_workspace(&parent) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "path is outside the workspace",
@@ -293,7 +450,7 @@ impl Workspace {
     /// Resolve an existing entry inside the workspace without following a
     /// symlink at the final component.
     fn resolve_existing(&self, path: &Path) -> std::io::Result<PathBuf> {
-        let root = self.workspace_root()?;
+        self.require_workspace()?;
         let name = path.file_name().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -308,7 +465,7 @@ impl Workspace {
         })?;
         let parent = self.resolve_parent(parent)?;
         let resolved = parent.join(name);
-        if resolved == root {
+        if self.is_folder_root(&resolved) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "cannot modify the workspace root",
@@ -376,7 +533,7 @@ impl Workspace {
 
     /// Resolve a not-yet-existing destination entry inside the workspace.
     fn resolve_destination(&self, destination: &Path) -> std::io::Result<PathBuf> {
-        let root = self.workspace_root()?;
+        self.require_workspace()?;
         let name = destination
             .file_name()
             .and_then(|name| name.to_str())
@@ -395,7 +552,7 @@ impl Workspace {
         })?;
         let parent = self.resolve_parent(parent)?;
         let resolved = parent.join(name);
-        if resolved == root {
+        if self.is_folder_root(&resolved) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "cannot modify the workspace root",
@@ -881,12 +1038,115 @@ pub fn parse_relative_entry_path(raw: &str) -> Result<Vec<String>, &'static str>
     Ok(parts)
 }
 
-fn push_rows(node: &TreeNode, depth: usize, expanded: &HashSet<PathBuf>, out: &mut Vec<TreeRow>) {
+fn workspace_display_name(file: &Path) -> String {
+    file.file_stem()
+        .or_else(|| file.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file.display().to_string())
+}
+
+/// Read a `.code-workspace` file and resolve its valid folders. Invalid or
+/// missing individual folder entries are skipped; a workspace with no valid
+/// folder is an error.
+fn read_workspace_file_folders(
+    file: &Path,
+) -> std::io::Result<(PathBuf, Vec<WorkspaceFolder>)> {
+    let canonical = file.canonicalize().map_err(|err| {
+        std::io::Error::new(err.kind(), format!("cannot open {}: {err}", file.display()))
+    })?;
+    if !canonical.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not a workspace file: {}", canonical.display()),
+        ));
+    }
+    let text = super::read_text_file_limited(&canonical, super::MAX_WORKSPACE_TEXT_BYTES)
+        .map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!("cannot read {}: {err}", canonical.display()),
+            )
+        })?;
+    let value = super::settings::parse_jsonc(&text).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid workspace file {}: {err}", canonical.display()),
+        )
+    })?;
+    let raw_folders = value
+        .get("folders")
+        .and_then(|folders| folders.as_array())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "workspace file {} has no folders array",
+                    canonical.display()
+                ),
+            )
+        })?;
+    let base = canonical.parent().unwrap_or_else(|| Path::new(""));
+    let mut folders = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in raw_folders {
+        let Some(raw_path) = entry
+            .get("path")
+            .and_then(|path| path.as_str())
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            continue;
+        };
+        let candidate = PathBuf::from(raw_path);
+        let candidate = if candidate.is_absolute() {
+            candidate
+        } else {
+            base.join(candidate)
+        };
+        let Ok(path) = candidate.canonicalize() else {
+            continue;
+        };
+        if !path.is_dir() || !seen.insert(path.clone()) {
+            continue;
+        }
+        let name = entry
+            .get("name")
+            .and_then(|name| name.as_str())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string())
+            });
+        folders.push(WorkspaceFolder { path, name });
+    }
+    if folders.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "workspace file {} has no valid folders",
+                canonical.display()
+            ),
+        ));
+    }
+    Ok((canonical, folders))
+}
+
+fn push_rows(
+    node: &TreeNode,
+    depth: usize,
+    folder: usize,
+    expanded: &HashSet<PathBuf>,
+    out: &mut Vec<TreeRow>,
+) {
     if depth > 0 {
         let is_expanded = expanded.contains(&node.path);
         out.push(TreeRow {
             path: node.path.clone(),
             name: node.name.clone(),
+            folder,
             depth: depth - 1,
             is_dir: node.is_dir,
             expanded: is_expanded,
@@ -895,7 +1155,7 @@ fn push_rows(node: &TreeNode, depth: usize, expanded: &HashSet<PathBuf>, out: &m
     if node.is_dir && expanded.contains(&node.path) {
         if let Some(children) = &node.children {
             for c in children {
-                push_rows(c, depth + 1, expanded, out);
+                push_rows(c, depth + 1, folder, expanded, out);
             }
         }
     }
@@ -3032,6 +3292,165 @@ mod tests {
                 "accepted {bad:?}"
             );
         }
+    }
+
+    fn workspace_file_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "bucode-ws-multi-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let a = base.join("alpha");
+        let b = base.join("beta");
+        std::fs::create_dir_all(a.join("src")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(a.join("a.txt"), "a\n").unwrap();
+        std::fs::write(b.join("b.txt"), "b\n").unwrap();
+        let file = base.join("demo.code-workspace");
+        (base, file, a.canonicalize().unwrap())
+    }
+
+    #[test]
+    fn open_workspace_file_parses_jsonc_folders_and_names() {
+        let (base, file, alpha) = workspace_file_fixture("parse");
+        let beta = base.join("beta").canonicalize().unwrap();
+        let absolute_other = base.join("gamma");
+        std::fs::create_dir_all(&absolute_other).unwrap();
+        let gamma = absolute_other.canonicalize().unwrap();
+        // JSONC comments + trailing commas, relative and absolute folders,
+        // custom name, duplicate folder, missing folder and empty entry.
+        let text = format!(
+            r#"{{
+                // leading comment
+                "folders": [
+                    {{ "path": "alpha", "name": "Client" }},
+                    {{ "path": "beta" }},
+                    {{ "path": "{}" }},
+                    {{ "path": "missing" }},
+                    {{ "path": "alpha" }},
+                    {{ "path": "" }},
+                    {{ "name": "no path" }},
+                ],
+                "settings": {{ "files.exclude": {{ "*.log": true }} }},
+            }}"#,
+            absolute_other.display()
+        );
+        std::fs::write(&file, text).unwrap();
+        let mut ws = Workspace::new();
+        ws.open_path(file.clone()).unwrap();
+        assert!(ws.is_multi_root());
+        assert_eq!(ws.workspace_file.as_deref(), Some(file.canonicalize().unwrap().as_path()));
+        assert_eq!(ws.root.as_deref(), Some(alpha.as_path()));
+        assert_eq!(ws.root_name, "demo");
+        assert_eq!(ws.session_identity(), ws.workspace_file.as_deref());
+        assert_eq!(
+            ws.folders,
+            vec![
+                WorkspaceFolder {
+                    path: alpha.clone(),
+                    name: "Client".into(),
+                },
+                WorkspaceFolder {
+                    path: beta.clone(),
+                    name: "beta".into(),
+                },
+                WorkspaceFolder {
+                    path: gamma.clone(),
+                    name: "gamma".into(),
+                },
+            ]
+        );
+        assert_eq!(ws.trees.len(), 3);
+        assert_eq!(ws.relative_to_folder(&alpha.join("src/a.rs")), Some(Path::new("src/a.rs")));
+        assert_eq!(ws.folder_for(&beta.join("b.txt")), Some(1));
+        assert_eq!(ws.folder_for(&base.join("outside.txt")), None);
+        assert!(ws.file_index.iter().any(|p| p.ends_with("a.txt")));
+        assert!(ws.file_index.iter().any(|p| p.ends_with("b.txt")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_workspace_file_rejects_invalid_or_empty_workspaces() {
+        let (base, file, _alpha) = workspace_file_fixture("invalid");
+        let mut ws = Workspace::new();
+        for (name, text) in [
+            ("json.code-workspace", "{ invalid"),
+            ("nofolders.code-workspace", r#"{}"#),
+            ("empty.code-workspace", r#"{ "folders": [] }"#),
+            ("missing.code-workspace", r#"{ "folders": [{ "path": "nope" }] }"#),
+        ] {
+            let path = base.join(name);
+            std::fs::write(&path, text).unwrap();
+            assert!(ws.open_workspace_file(path).is_err(), "accepted {name}");
+            assert!(ws.root.is_none(), "failed open left state for {name}");
+        }
+        assert!(ws.open_workspace_file(base.join("does-not-exist.code-workspace")).is_err());
+        assert!(is_workspace_file(&file));
+        assert!(is_workspace_file(Path::new("DEMO.CODE-WORKSPACE")));
+        assert!(!is_workspace_file(Path::new("settings.json")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_root_tree_expansion_and_file_ops() {
+        let (base, file, alpha) = workspace_file_fixture("tree");
+        let beta = base.join("beta").canonicalize().unwrap();
+        let text = r#"{ "folders": [{ "path": "alpha", "name": "Alpha" }, { "path": "beta", "name": "Beta" }] }"#;
+        std::fs::write(&file, text).unwrap();
+        let mut ws = Workspace::new();
+        ws.open_path(file.clone()).unwrap();
+
+        let rows = ws.rows();
+        assert!(rows.iter().any(|row| row.folder == 0 && row.name == "src"));
+        assert!(rows.iter().any(|row| row.folder == 0 && row.name == "a.txt"));
+        assert!(rows.iter().any(|row| row.folder == 1 && row.name == "b.txt"));
+        assert!(rows.iter().all(|row| row.depth == 0));
+
+        // Expanding and revealing works for secondary folders too.
+        ws.expand(&beta.join("assets"));
+        std::fs::create_dir_all(beta.join("assets/icons")).unwrap();
+        std::fs::write(beta.join("assets/icons/logo.svg"), "<svg/>").unwrap();
+        ws.reload();
+        ws.toggle_dir(&beta.join("assets"));
+        assert!(ws.rows().iter().any(|row| row.name == "icons" && row.folder == 1));
+        ws.reveal(&beta.join("b.txt"));
+        assert_eq!(ws.selected.as_deref(), Some(beta.join("b.txt").as_path()));
+
+        // File operations are allowed inside every folder and confined to it.
+        let created = ws.create_file(&beta, "new.txt").unwrap();
+        assert_eq!(created, beta.join("new.txt"));
+        let renamed = ws.rename_entry(&created, "renamed.txt").unwrap();
+        assert_eq!(renamed, beta.join("renamed.txt"));
+        ws.delete_entry(&renamed).unwrap();
+        assert!(ws.delete_entry(&beta).is_err(), "secondary root must be protected");
+        assert!(ws.rename_entry(&beta, "other").is_err(), "secondary root must be protected");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(ws.create_file(&outside, "escape.txt").is_err());
+        assert!(ws.delete_entry(&outside).is_err());
+        assert!(ws.copy_entry(&alpha.join("a.txt"), &outside.join("x.txt")).is_err());
+        let copied = ws.copy_entry(&alpha.join("a.txt"), &beta.join("copy.txt")).unwrap();
+        assert_eq!(copied, beta.join("copy.txt"));
+
+        // Collapsing keeps only folder roots expanded; reload preserves open
+        // workspace file and reads folder changes.
+        ws.expand(&alpha.join("src"));
+        ws.collapse_all();
+        assert!(ws.rows().iter().all(|row| row.depth == 0));
+        std::fs::write(&file, r#"{ "folders": [{ "path": "alpha" }] }"#).unwrap();
+        ws.reload();
+        assert_eq!(ws.folders.len(), 1);
+        assert!(!ws.is_multi_root());
+        assert_eq!(ws.workspace_file.as_deref(), Some(file.canonicalize().unwrap().as_path()));
+
+        ws.close();
+        assert!(ws.folders.is_empty());
+        assert!(ws.trees.is_empty());
+        assert!(ws.workspace_file.is_none());
+        assert!(ws.session_identity().is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

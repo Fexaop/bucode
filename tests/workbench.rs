@@ -11230,7 +11230,7 @@ fn close_folder_menu_prompt_resets_workspace_and_saves_session() {
             let wb = wb(&h, cx);
             assert!(wb.workspace.root.is_none());
             assert!(wb.workspace.root_name.is_empty());
-            assert!(wb.workspace.tree.is_none());
+            assert!(wb.workspace.trees.is_empty());
             assert!(wb.workspace.file_index.is_empty());
             assert!(wb.docs.is_empty());
             assert_eq!(wb.active, None);
@@ -11330,6 +11330,87 @@ fn close_folder_save_prompt_saves_dirty_buffers_via_chord() {
             assert_eq!(wb.status_message.as_deref(), Some("Closed folder"));
         }
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "xalpha\n");
+    });
+}
+
+#[test]
+fn multi_root_workspace_opens_renders_explorer_and_restores_session() {
+    let base = temp_dir("multi-root");
+    let alpha = base.join("alpha");
+    let beta = base.join("beta");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&beta).unwrap();
+    std::fs::write(alpha.join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(beta.join("b.txt"), "beta\n").unwrap();
+    let ws_file = base.join("demo.code-workspace");
+    std::fs::write(
+        &ws_file,
+        r#"{
+            // JSONC comments and trailing commas are accepted.
+            "folders": [
+                { "path": "alpha", "name": "Alpha" },
+                { "path": "beta", "name": "Beta" },
+            ],
+            "settings": {},
+        }"#,
+    )
+    .unwrap();
+    let canonical_alpha = alpha.canonicalize().unwrap();
+    let canonical_beta = beta.canonicalize().unwrap();
+    let canonical_ws = ws_file.canonicalize().unwrap();
+    let cfg = temp_config("multi-root");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&ws_file), &cfg);
+        let w = h.id;
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.workspace.folders.len(), 2);
+            assert_eq!(wb.workspace.root.as_deref(), Some(canonical_alpha.as_path()));
+            assert_eq!(wb.workspace.root_name, "demo");
+            assert!(
+                wb.docs.is_empty(),
+                ".code-workspace must not open as an editor tab"
+            );
+            assert!(wb.key_context().eval("workbenchState == workspace"));
+            assert!(wb.key_context().eval("workspaceFolderCount == 2"));
+        }
+        assert!(cx.element_bounds(w, "explorer-folder-0").is_some());
+        assert!(cx.element_bounds(w, "explorer-folder-1").is_some());
+        let row = cx
+            .element_bounds(w, "tree-0-a.txt")
+            .expect("first folder file row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + row.size.height / 2.0);
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.path.as_deref(),
+            Some(canonical_alpha.join("a.txt").as_path())
+        );
+        let row = cx
+            .element_bounds(w, "tree-1-b.txt")
+            .expect("second folder file row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + row.size.height / 2.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 2);
+        assert_eq!(
+            wb(&h, cx).docs[1].doc.path.as_deref(),
+            Some(canonical_beta.join("b.txt").as_path())
+        );
+        h.update(cx, |wb, _, _| wb.save_session_now()).unwrap();
+    });
+
+    // The session is keyed by the `.code-workspace` file, not folder 0.
+    let saved = bucode::model::session::load_session(&cfg, Some(&canonical_ws))
+        .expect("workspace session saved under workspace file identity");
+    assert_eq!(saved.files.len(), 2);
+    assert_eq!(saved.active, Some(1));
+
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&ws_file), &cfg);
+        let wb = wb(&h, cx);
+        assert_eq!(wb.docs.len(), 2);
+        assert_eq!(wb.active, Some(1));
+        assert_eq!(wb.docs[0].doc.text(), "alpha\n");
+        assert_eq!(wb.docs[1].doc.text(), "beta\n");
     });
 }
 
