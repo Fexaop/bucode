@@ -132,6 +132,51 @@ fn plan_edits_overlap(a: &[(Position, Position, String)], b: &[(Position, Positi
     })
 }
 
+/// Merge overlapping single-range deletion plans into their union so multiple
+/// cursors on one line (e.g. Delete All Left/Right) delete the whole covered
+/// span instead of silently skipping the second cursor.
+fn merge_overlapping_deletion_plans(plans: &mut [Option<SelectionEditPlan>]) {
+    fn single_deletion(plan: &Option<SelectionEditPlan>) -> Option<(Position, Position)> {
+        let plan = plan.as_ref()?;
+        if plan.edits.len() != 1 || !plan.edits[0].2.is_empty() {
+            return None;
+        }
+        let (start, end) = (plan.edits[0].0, plan.edits[0].1);
+        (start < end).then_some((start, end))
+    }
+    loop {
+        let mut merged_any = false;
+        'outer: for i in 0..plans.len() {
+            let Some((start_i, end_i)) = single_deletion(&plans[i]) else {
+                continue;
+            };
+            for j in (i + 1)..plans.len() {
+                let Some((start_j, end_j)) = single_deletion(&plans[j]) else {
+                    continue;
+                };
+                if (start_i, end_i) == (start_j, end_j)
+                    || !plan_regions_overlap(start_i, end_i, start_j, end_j)
+                {
+                    continue;
+                }
+                let start = start_i.min(start_j);
+                let end = end_i.max(end_j);
+                for index in [i, j] {
+                    if let Some(plan) = plans[index].as_mut() {
+                        plan.edits = vec![(start, end, String::new())];
+                        plan.selection_after = Selection::new(start);
+                    }
+                }
+                merged_any = true;
+                break 'outer;
+            }
+        }
+        if !merged_any {
+            break;
+        }
+    }
+}
+
 /// A single buffer mutation, in order, for incremental consumers (LSP
 /// `didChange`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,10 +419,16 @@ fn shift_position_after_insert(pos: Position, at: Position, text: &str) -> Posit
     pos
 }
 
-/// Map a recorded position (in the document after a replacement) through an
-/// earlier replacement `[start, end) -> text` that is applied later while
-/// composing multi-cursor plans bottom-up.
-fn shift_position_edit(pos: &mut Position, start: Position, end: Position, text: &str) {
+/// Map a recorded selection position (in the document after later multi-cursor
+/// plan edits) through an earlier replacement `[start, end) -> text` that is
+/// applied later while composing plans bottom-up. Unlike the editor's
+/// cursor-shift helper, a position at `start` stays before the replacement.
+fn shift_recorded_position_through_edit(
+    pos: &mut Position,
+    start: Position,
+    end: Position,
+    text: &str,
+) {
     if *pos < start {
         return;
     }
@@ -4872,18 +4923,36 @@ impl TextDocument {
         Some(selections)
     }
 
+    fn planned_edits_ordered(&self, edits: &[(Position, Position, String)]) -> bool {
+        let Some(first) = edits.first() else {
+            return false;
+        };
+        let mut prev_end = self.clamp_pos(first.1).max(self.clamp_pos(first.0));
+        for (start, end, _) in edits.iter().skip(1) {
+            let start = self.clamp_pos(*start);
+            let end = self.clamp_pos(*end).max(start);
+            if start < prev_end {
+                return false;
+            }
+            prev_end = end;
+        }
+        true
+    }
+
     /// Apply per-selection edit plans computed on the current document as one
     /// atomic undo step. Identical plans share one edit so a shared word or
-    /// line is never transformed twice; partially overlapping plans are skipped
-    /// and their selections are tracked through the applied edits.
+    /// line is never transformed twice; overlapping single-range deletions
+    /// merge into their union, other partially overlapping plans are skipped,
+    /// and skipped selections are tracked through the applied edits.
     fn apply_selection_plans_multi(
         &mut self,
         states: &mut [Selection],
-        plans: Vec<Option<SelectionEditPlan>>,
+        mut plans: Vec<Option<SelectionEditPlan>>,
     ) -> bool {
         if states.is_empty() {
             return false;
         }
+        merge_overlapping_deletion_plans(&mut plans);
         let original: Vec<Selection> = states
             .iter()
             .map(|state| {
@@ -4899,7 +4968,7 @@ impl TextDocument {
         let mut groups: Vec<PlanGroup> = Vec::new();
         for (index, plan) in plans.into_iter().enumerate() {
             let Some(plan) = plan else { continue };
-            if plan.edits.is_empty() {
+            if !self.planned_edits_ordered(&plan.edits) {
                 continue;
             }
             let region_start = plan.edits.iter().map(|edit| edit.0).min().unwrap();
@@ -4930,8 +4999,20 @@ impl TextDocument {
             return false;
         }
         // Apply from the end of the document backward so earlier plan
-        // coordinates remain valid, then shift already-recorded results.
-        groups.sort_by_key(|group| group.region_start);
+        // coordinates remain valid. A point insertion at the same start as a
+        // replacement must come first so reverse application inserts after
+        // the replacement instead of having it deleted by the replacement.
+        groups.sort_by(|a, b| {
+            a.region_start.cmp(&b.region_start).then_with(|| {
+                let a_point = a.region_start == a.region_end;
+                let b_point = b.region_start == b.region_end;
+                match (a_point, b_point) {
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    _ => std::cmp::Ordering::Equal,
+                }
+            })
+        });
         let mut all_spans: Vec<(usize, usize, usize)> = Vec::new();
         for group in &groups {
             for (start, end, text) in &group.edits {
@@ -4947,24 +5028,24 @@ impl TextDocument {
             .iter()
             .map(|state| (self.offset_of(state.anchor), self.offset_of(state.cursor)))
             .collect();
-        let before_selection = self.selection;
-        let marker = self.undo_revision_marker();
         let mut results: Vec<Option<Selection>> = vec![None; states.len()];
         let mut recorded: Vec<usize> = Vec::new();
         for group in groups.iter().rev() {
-            let refs: Vec<(Position, Position, &str)> = group
-                .edits
-                .iter()
-                .map(|(start, end, text)| (*start, *end, text.as_str()))
-                .collect();
-            if !self.apply_edits_atomic(&refs, group.results[0].1) {
-                return false;
-            }
             for &index in &recorded {
                 if let Some(selection) = results[index].as_mut() {
                     for (start, end, text) in group.edits.iter().rev() {
-                        shift_position_edit(&mut selection.anchor, *start, *end, text);
-                        shift_position_edit(&mut selection.cursor, *start, *end, text);
+                        shift_recorded_position_through_edit(
+                            &mut selection.anchor,
+                            *start,
+                            *end,
+                            text,
+                        );
+                        shift_recorded_position_through_edit(
+                            &mut selection.cursor,
+                            *start,
+                            *end,
+                            text,
+                        );
                     }
                 }
             }
@@ -4988,15 +5069,24 @@ impl TextDocument {
                 self.position_of_offset(map_offset_through_edits(cursor_offset, &all_spans));
             *result = Some(Selection::between(anchor, cursor));
         }
-        for (state, result) in states.iter_mut().zip(results) {
-            if let Some(result) = result {
-                *state = result;
-            }
+        let final_results: Vec<Selection> = results.into_iter().map(Option::unwrap).collect();
+        let primary = final_results[0];
+        let combined: Vec<(Position, Position, &str)> = groups
+            .iter()
+            .flat_map(|group| {
+                group
+                    .edits
+                    .iter()
+                    .map(|(start, end, text)| (*start, *end, text.as_str()))
+            })
+            .collect();
+        if !self.apply_edits_atomic(&combined, primary) {
+            return false;
         }
-        if let Some(primary) = states.first().copied() {
-            self.selection = Selection::between(primary.anchor, primary.cursor);
+        for (state, result) in states.iter_mut().zip(final_results) {
+            *state = result;
         }
-        self.merge_undo_since(marker, before_selection);
+        self.selection = Selection::between(primary.anchor, primary.cursor);
         true
     }
 
@@ -7619,6 +7709,99 @@ mod tests {
                 Selection::new(Position::new(1, 1)),
             ]
         );
+
+        // Overlapping same-line deletions merge into their union.
+        let mut same_left = doc("abcdef");
+        let mut states = vec![
+            Selection::new(Position::new(0, 2)),
+            Selection::new(Position::new(0, 4)),
+        ];
+        same_left.set_selection(states[0].anchor, states[0].cursor);
+        assert!(same_left.delete_all_left_multi(&mut states));
+        assert_eq!(same_left.text(), "ef");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(0, 0)),
+                Selection::new(Position::new(0, 0)),
+            ]
+        );
+        assert!(same_left.undo());
+        assert_eq!(same_left.text(), "abcdef");
+
+        let mut same_right = doc("abcdef");
+        let mut states = vec![
+            Selection::new(Position::new(0, 2)),
+            Selection::new(Position::new(0, 4)),
+        ];
+        same_right.set_selection(states[0].anchor, states[0].cursor);
+        assert!(same_right.delete_all_right_multi(&mut states));
+        assert_eq!(same_right.text(), "ab");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(0, 2)),
+                Selection::new(Position::new(0, 2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn selection_plans_multi_orders_boundary_edits_and_rejects_invalid() {
+        let mut d = doc("abc");
+        let mut states = vec![
+            Selection::new(Position::new(0, 0)),
+            Selection::new(Position::new(0, 0)),
+        ];
+        let replacement = SelectionEditPlan {
+            edits: vec![(
+                Position::new(0, 0),
+                Position::new(0, 1),
+                "X".to_string(),
+            )],
+            selection_after: Selection::new(Position::new(0, 1)),
+        };
+        let insertion = SelectionEditPlan {
+            edits: vec![(
+                Position::new(0, 0),
+                Position::new(0, 0),
+                "I".to_string(),
+            )],
+            selection_after: Selection::new(Position::new(0, 1)),
+        };
+        assert!(d.apply_selection_plans_multi(
+            &mut states,
+            vec![Some(replacement), Some(insertion)]
+        ));
+        assert_eq!(d.text(), "IXbc");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(0, 2)),
+                Selection::new(Position::new(0, 1)),
+            ]
+        );
+
+        // Invalid intra-plan overlap is skipped without mutating the buffer.
+        let mut invalid = doc("abcdef");
+        let mut states = vec![Selection::new(Position::new(0, 0))];
+        let bad = SelectionEditPlan {
+            edits: vec![
+                (
+                    Position::new(0, 0),
+                    Position::new(0, 3),
+                    String::new(),
+                ),
+                (
+                    Position::new(0, 2),
+                    Position::new(0, 5),
+                    String::new(),
+                ),
+            ],
+            selection_after: Selection::new(Position::new(0, 0)),
+        };
+        assert!(!invalid.apply_selection_plans_multi(&mut states, vec![Some(bad)]));
+        assert_eq!(invalid.text(), "abcdef");
     }
 
     #[test]
