@@ -14,6 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use blenderui::prelude::*;
+use lsp_server::RequestId;
 use serde_json::json;
 
 use crate::model::document::{
@@ -774,6 +775,9 @@ impl Workbench {
                 self.push_output(message);
             }
             LspEvent::Refresh { kind } => self.on_lsp_refresh(lang, kind),
+            LspEvent::ApplyWorkspaceEdit { id, edit } => {
+                self.handle_server_apply_edit(lang, id, edit, cx);
+            }
             LspEvent::Exited { code } => {
                 let was_spawning = self.lsp_spawning.remove(&lang);
                 let client = self.lsp_clients.remove(&lang);
@@ -867,6 +871,58 @@ impl Workbench {
             "textDocument/didSave",
             json!({ "textDocument": { "uri": uri_from_path(path) } }),
         );
+    }
+
+    fn lsp_notify_file_operation(
+        &self,
+        method: &str,
+        files: Vec<serde_json::Value>,
+        enabled: impl Fn(crate::services::lsp::FileOperationCapabilities) -> bool,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        let params = json!({ "files": files });
+        for client in self.lsp_clients.values() {
+            if enabled(client.capabilities().file_operations) {
+                client.notify(method, params.clone());
+            }
+        }
+    }
+
+    pub(super) fn lsp_notify_files_created(&self, paths: &[PathBuf]) {
+        let files = paths
+            .iter()
+            .map(|path| json!({ "uri": uri_from_path(path) }))
+            .collect();
+        self.lsp_notify_file_operation("workspace/didCreateFiles", files, |caps| {
+            caps.did_create
+        });
+    }
+
+    pub(super) fn lsp_notify_files_deleted(&self, paths: &[PathBuf]) {
+        let files = paths
+            .iter()
+            .map(|path| json!({ "uri": uri_from_path(path) }))
+            .collect();
+        self.lsp_notify_file_operation("workspace/didDeleteFiles", files, |caps| {
+            caps.did_delete
+        });
+    }
+
+    pub(super) fn lsp_notify_files_renamed(&self, renames: &[(PathBuf, PathBuf)]) {
+        let files = renames
+            .iter()
+            .map(|(old, new)| {
+                json!({
+                    "oldUri": uri_from_path(old),
+                    "newUri": uri_from_path(new),
+                })
+            })
+            .collect();
+        self.lsp_notify_file_operation("workspace/didRenameFiles", files, |caps| {
+            caps.did_rename
+        });
     }
 
     pub(super) fn lsp_did_close(&mut self, path: &Path, lang: Language) {
@@ -3598,6 +3654,42 @@ impl Workbench {
         cx.notify();
     }
 
+    fn handle_server_apply_edit(
+        &mut self,
+        lang: Language,
+        id: RequestId,
+        edit: WorkspaceEdit,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            return;
+        };
+        let respond = |client: &LspClient, id: RequestId, applied: bool, reason: Option<String>| {
+            client.respond(
+                id,
+                lsp_types::ApplyWorkspaceEditResponse {
+                    applied,
+                    failure_reason: reason,
+                    failed_change: None,
+                },
+            );
+        };
+        if edit.is_empty() {
+            respond(&client, id, true, None);
+            return;
+        }
+        match self.apply_workspace_edit_async(
+            edit,
+            "Applied workspace edit from language server".to_string(),
+            None,
+            Some((client.clone(), id.clone())),
+            cx,
+        ) {
+            Ok(()) => {}
+            Err(error) => respond(&client, id, false, Some(error)),
+        }
+    }
+
     fn apply_code_action_entry(&mut self, action: crate::services::lsp::CodeAction, cx: &mut Context<Self>) {
         let command = action.command.clone();
         let mut edit_status = None;
@@ -3607,7 +3699,13 @@ impl Workbench {
             let followup = command
                 .clone()
                 .map(|(command, arguments)| WorkspaceEditFollowup { command, arguments });
-            match self.apply_workspace_edit_async(edit.clone(), prefix.clone(), followup, cx) {
+            match self.apply_workspace_edit_async(
+                edit.clone(),
+                prefix.clone(),
+                followup,
+                None,
+                cx,
+            ) {
                 Ok(()) => edit_scheduled = true,
                 Err(error) => edit_status = Some(format!("{prefix} failed: {error}")),
             }
@@ -3675,6 +3773,7 @@ impl Workbench {
         edit: WorkspaceEdit,
         prefix: String,
         followup: Option<WorkspaceEditFollowup>,
+        server_response: Option<(LspClient, RequestId)>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let root_raw = self
@@ -3725,6 +3824,7 @@ impl Workbench {
                             root_raw,
                             generation,
                             followup,
+                            server_response,
                             result,
                             cx,
                         );
@@ -3741,28 +3841,46 @@ impl Workbench {
         root_raw: PathBuf,
         generation: u64,
         followup: Option<WorkspaceEditFollowup>,
+        server_response: Option<(LspClient, RequestId)>,
         result: Result<LspWorkspaceEditOutcome, String>,
         cx: &mut Context<Self>,
     ) {
         if self.lsp_workspace_edit_generation != generation
             || self.workspace.root.as_deref() != Some(root_raw.as_path())
         {
+            if let Some((client, id)) = server_response {
+                client.respond(
+                    id,
+                    lsp_types::ApplyWorkspaceEditResponse {
+                        applied: false,
+                        failure_reason: Some("workspace changed".into()),
+                        failed_change: None,
+                    },
+                );
+            }
             return;
         }
         let mut edit_status = None;
         let mut stats_out = None;
+        let mut server_applied = true;
+        let mut server_failure = None;
         match result {
             Ok(outcome) => {
                 let mut stats = outcome.stats;
                 let mut open_changed = false;
+                let mut created_paths: Vec<PathBuf> = Vec::new();
+                let mut deleted_paths: Vec<PathBuf> = Vec::new();
+                let mut renamed_paths: Vec<(PathBuf, PathBuf)> = Vec::new();
                 for effect in &outcome.effects {
                     match effect {
                         FileOpEffect::Create { path, outcome } => match outcome {
                             CreateOutcome::Created => {
                                 emit_extension_fs_event(&self.exthost, "create", path);
+                                created_paths.push(path.clone());
                             }
                             CreateOutcome::Overwritten => {
                                 emit_extension_fs_event(&self.exthost, "change", path);
+                                created_paths.push(path.clone());
                             }
                             CreateOutcome::Skipped => {}
                         },
@@ -3770,6 +3888,7 @@ impl Workbench {
                             if *existed {
                                 emit_extension_fs_event(&self.exthost, "delete", path);
                                 self.close_open_docs_under_path(path);
+                                deleted_paths.push(path.clone());
                             }
                         }
                         FileOpEffect::Rename {
@@ -3780,12 +3899,23 @@ impl Workbench {
                             if *replaced {
                                 emit_extension_fs_event(&self.exthost, "delete", new_path);
                                 self.close_open_docs_under_path(new_path);
+                                deleted_paths.push(new_path.clone());
                             }
                             emit_extension_fs_event(&self.exthost, "delete", old_path);
                             self.rename_open_docs_under_path(old_path, new_path);
                             emit_extension_fs_event(&self.exthost, "create", new_path);
+                            renamed_paths.push((old_path.clone(), new_path.clone()));
                         }
                     }
+                }
+                if !created_paths.is_empty() {
+                    self.lsp_notify_files_created(&created_paths);
+                }
+                if !deleted_paths.is_empty() {
+                    self.lsp_notify_files_deleted(&deleted_paths);
+                }
+                if !renamed_paths.is_empty() {
+                    self.lsp_notify_files_renamed(&renamed_paths);
                 }
                 for path in &outcome.disk_changes {
                     emit_extension_fs_event(&self.exthost, "change", path);
@@ -3828,8 +3958,26 @@ impl Workbench {
                 stats_out = Some(stats);
             }
             Err(error) => {
+                server_applied = false;
+                server_failure = Some(error.clone());
                 edit_status = Some(format!("{prefix} failed: {error}"));
             }
+        }
+        if let Some(stats) = &stats_out {
+            if !stats.errors.is_empty() {
+                server_applied = false;
+                server_failure = Some(stats.errors.join("; "));
+            }
+        }
+        if let Some((client, id)) = server_response {
+            client.respond(
+                id,
+                lsp_types::ApplyWorkspaceEditResponse {
+                    applied: server_applied,
+                    failure_reason: server_failure,
+                    failed_change: None,
+                },
+            );
         }
         if let Some(followup) = followup {
             let _ = self.dispatch_code_action_command(followup.command, followup.arguments, cx);
@@ -4702,6 +4850,7 @@ impl Workbench {
                 if let Err(error) = self.apply_workspace_edit_async(
                     edit,
                     format!("Renamed symbol to {new_name}"),
+                    None,
                     None,
                     cx,
                 ) {

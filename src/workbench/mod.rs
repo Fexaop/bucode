@@ -2015,6 +2015,8 @@ struct ExplorerTransfer {
     destinations: Vec<PathBuf>,
     moved_sources: Vec<PathBuf>,
     dropped_sources: Vec<PathBuf>,
+    created: Vec<PathBuf>,
+    renamed: Vec<(PathBuf, PathBuf)>,
     error: Option<String>,
 }
 
@@ -5986,6 +5988,7 @@ impl Workbench {
                 self.workspace.reveal(&path);
                 self.select_explorer_single(&path);
                 self.load_file(&path);
+                self.lsp_notify_files_created(&[path.clone()]);
                 self.status_message = Some(format!("Duplicated {source_name} to {display}"));
                 self.focus = FocusArea::Editor;
                 self.schedule_session_save();
@@ -6054,6 +6057,7 @@ impl Workbench {
             Ok(new_path) => {
                 if new_path != source {
                     self.apply_explorer_move(source, &new_path);
+                    self.lsp_notify_files_renamed(&[(source.to_path_buf(), new_path.clone())]);
                 }
                 self.workspace.reload();
                 if let Some(parent) = new_path.parent() {
@@ -6191,6 +6195,7 @@ impl Workbench {
             Ok(path) => {
                 self.workspace.reload();
                 self.workspace.reveal(&path);
+                self.lsp_notify_files_created(&[path.clone()]);
                 if is_dir {
                     self.workspace.expand(&path);
                     self.select_explorer_single(&path);
@@ -6239,6 +6244,7 @@ impl Workbench {
                     self.select_explorer_single(&new_path);
                     self.workspace.reload();
                     self.workspace.reveal(&new_path);
+                    self.lsp_notify_files_renamed(&[(path.clone(), new_path.clone())]);
                     self.status_message =
                         Some(format!("Renamed {old_name} to {}", self.rel_path(&new_path)));
                     self.schedule_session_save();
@@ -6288,6 +6294,7 @@ impl Workbench {
             }
             return;
         }
+        self.lsp_notify_files_deleted(&deleted);
         let was_deleted = |path: &PathBuf| {
             deleted
                 .iter()
@@ -6550,9 +6557,12 @@ impl Workbench {
             };
             match result {
                 Ok(new_path) => {
-                    if !copy {
+                    if copy {
+                        transfer.created.push(new_path.clone());
+                    } else {
                         self.apply_explorer_move(source, &new_path);
                         transfer.moved_sources.push(source.clone());
+                        transfer.renamed.push((source.clone(), new_path.clone()));
                     }
                     transfer.destinations.push(new_path);
                 }
@@ -6587,7 +6597,15 @@ impl Workbench {
         let pasted = transfer.destinations;
         let moved_sources = transfer.moved_sources;
         let dropped_sources = transfer.dropped_sources;
+        let created = transfer.created;
+        let renamed = transfer.renamed;
         let error = transfer.error;
+        if !created.is_empty() {
+            self.lsp_notify_files_created(&created);
+        }
+        if !renamed.is_empty() {
+            self.lsp_notify_files_renamed(&renamed);
+        }
         if clipboard.cut && (!moved_sources.is_empty() || !dropped_sources.is_empty()) {
             let covered = |path: &PathBuf| {
                 moved_sources.contains(path)
@@ -6807,7 +6825,15 @@ impl Workbench {
         let transfer =
             self.transfer_explorer_entries(&drag.sources, &target_dir, copy, if copy { "copy" } else { "move" });
         let destinations = transfer.destinations;
+        let created = transfer.created;
+        let renamed = transfer.renamed;
         let error = transfer.error;
+        if !created.is_empty() {
+            self.lsp_notify_files_created(&created);
+        }
+        if !renamed.is_empty() {
+            self.lsp_notify_files_renamed(&renamed);
+        }
         if !destinations.is_empty() {
             self.workspace.reload();
             if target_dir.exists() {

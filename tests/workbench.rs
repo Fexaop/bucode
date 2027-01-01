@@ -2897,6 +2897,175 @@ fn lsp_completion_parity_resolve_defaults_snippets_commit_and_context() {
 }
 
 #[test]
+fn lsp_server_apply_edit_and_file_operation_notifications() {
+    let dir = temp_dir("lsp-apply-edit");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "SERVER_APPLY_EDIT = 1\n").unwrap();
+    let stale_file = dir.join("stale.py");
+    std::fs::write(&stale_file, "SERVER_APPLY_EDIT_STALE = 1\n").unwrap();
+    let cfg = temp_config("lsp-apply-edit");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let py = bucode::model::syntax::Language::Python;
+        // Saving demands the server; didOpen triggers the server-initiated
+        // workspace/applyEdit request.
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let applied = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "APPLIED = 1\n"
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.starts_with("apply-edit-reply:") && line.contains("\"applied\": true"))
+        });
+        assert!(
+            applied,
+            "server applyEdit did not apply; text={:?} output={:?} status={:?}",
+            wb(&h, cx).docs[0].doc.text(),
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+        let caps = wb(&h, cx)
+            .lsp_output
+            .iter()
+            .find(|line| line.starts_with("workspace-caps:"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(caps.contains("\"applyEdit\": true"), "caps: {caps}");
+        assert!(caps.contains("\"documentChanges\": true"), "caps: {caps}");
+        assert!(caps.contains("\"resourceOperations\""), "caps: {caps}");
+        assert!(caps.contains("\"didCreate\": true"), "caps: {caps}");
+        assert!(caps.contains("\"didRename\": true"), "caps: {caps}");
+        assert!(caps.contains("\"didDelete\": true"), "caps: {caps}");
+
+        // Explorer create/rename/delete emits workspace file operation
+        // notifications to servers that advertised them.
+        h.update(cx, |wb, window, cx| {
+            wb.workspace.selected = Some(dir.clone());
+            wb.execute_command("explorer.new_file", window, cx);
+        });
+        cx.draw(w);
+        type_str(cx, w, "created.py");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let created = dir.join("created.py");
+        assert!(created.is_file());
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.lsp_output.iter().any(|line| {
+                    line.starts_with("file-op:workspace/didCreateFiles:")
+                        && line.contains("created.py")
+                })
+            }),
+            "didCreateFiles missing: {:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(created.clone());
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "F2");
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            if let Overlay::Input(state) = &mut wb.overlay {
+                state.value = "renamed.py".to_string();
+            }
+        });
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let renamed = dir.join("renamed.py");
+        assert!(renamed.is_file());
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.lsp_output.iter().any(|line| {
+                    line.starts_with("file-op:workspace/didRenameFiles:")
+                        && line.contains("created.py")
+                        && line.contains("renamed.py")
+                })
+            }),
+            "didRenameFiles missing: {:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(renamed.clone());
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Delete");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(!renamed.exists());
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.lsp_output.iter().any(|line| {
+                    line.starts_with("file-op:workspace/didDeleteFiles:")
+                        && line.contains("renamed.py")
+                })
+            }),
+            "didDeleteFiles missing: {:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // A stale versioned documentChanges edit is rejected and the server
+        // receives applied=false.
+        h.update(cx, |wb, _, _| wb.load_file(&stale_file)).unwrap();
+        h.update(cx, |wb, _, cx| {
+            let idx = wb.active.unwrap();
+            wb.docs[idx].doc.insert_text("# edit\n");
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let rejected = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output.iter().any(|line| {
+                line.starts_with("apply-edit-stale-reply:")
+                    && line.contains("\"applied\": false")
+            })
+        });
+        assert!(
+            rejected,
+            "stale applyEdit reply missing: {:?}",
+            wb(&h, cx).lsp_output
+        );
+        let stale_text = wb(&h, cx)
+            .docs
+            .iter()
+            .find(|open| open.doc.path.as_deref() == Some(stale_file.as_path()))
+            .map(|open| open.doc.text())
+            .unwrap_or_default();
+        assert!(
+            stale_text.contains("SERVER_APPLY_EDIT_STALE"),
+            "stale edit was applied: {stale_text:?}"
+        );
+        assert!(wb(&h, cx).lsp_clients.contains_key(&py));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn lsp_rename_references_and_code_actions() {
     let dir = temp_dir("lsp-symbols");
     let file = dir.join("sample.py");

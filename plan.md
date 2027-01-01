@@ -371,7 +371,13 @@ visual surface items have headless state tests and benchmark evidence.
 - Document sync (open/change/incremental/close/save) with version correctness and
   workspace folder/config changes.
 - Multi-server routing/aggregation per document/feature.
-- Workspace edits and file operations; rename/prepare rename; resource operations.
+- Workspace edits and file operations (done: server `workspace/applyEdit` with
+  applied/failure response, advertised `workspaceEdit` documentChanges and
+  create/rename/delete resource operations, and capability-gated
+  `didCreateFiles`/`didRenameFiles`/`didDeleteFiles` notifications from explorer
+  and workspace-edit file operations; remaining: `will*` requests, dynamic
+  registration, and server file-operation filters); rename/prepare rename;
+  resource operations.
 - Completion resolve, snippets, item defaults, commit/trigger characters.
 - Hover/signature help resolve/triggers, inlay hint resolve/edits/commands,
   code lens resolve/refresh, code action resolve.
