@@ -415,32 +415,47 @@ impl Workbench {
                 }))
                 .child(icons::icon(icons::REMOTE)),
         );
-        if self.debug.is_active() {
-            let text = match self.debug.status {
-                super::DebugStatus::Starting => "Starting debug session".to_string(),
-                super::DebugStatus::Running => format!(
-                    "Running {}",
-                    self.debug.session_name.as_deref().unwrap_or("debug session")
-                ),
-                super::DebugStatus::Paused => match self.debug.stop_reason.as_deref() {
-                    Some("step") => "Paused on step".to_string(),
-                    Some("exception") => "Paused on exception".to_string(),
-                    Some("pause") => "Paused".to_string(),
-                    Some("entry") => "Paused on entry".to_string(),
-                    _ => "Paused on breakpoint".to_string(),
-                },
-                _ => "Debug".to_string(),
+        let debug_active = self.debug.is_active();
+        let show_debug = match self.settings.debug_show_in_status_bar.as_str() {
+            "never" => false,
+            "always" => true,
+            _ => debug_active,
+        };
+        if show_debug {
+            let text = if debug_active {
+                Some(match self.debug.status {
+                    super::DebugStatus::Starting => "Starting debug session".to_string(),
+                    super::DebugStatus::Running => format!(
+                        "Running {}",
+                        self.debug.session_name.as_deref().unwrap_or("debug session")
+                    ),
+                    super::DebugStatus::Paused => match self.debug.stop_reason.as_deref() {
+                        Some("step") => "Paused on step".to_string(),
+                        Some("exception") => "Paused on exception".to_string(),
+                        Some("pause") => "Paused".to_string(),
+                        Some("entry") => "Paused on entry".to_string(),
+                        _ => "Paused on breakpoint".to_string(),
+                    },
+                    _ => "Debug".to_string(),
+                })
+            } else {
+                None
             };
-            left = left.child(
-                div()
-                    .id("status-debug")
-                    .class("status-item status-core status-debug")
-                    .on_click(cx.listener(|this, _, _, cx| {
+            let mut item = div()
+                .id("status-debug")
+                .class("status-item status-core status-debug")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.debug.is_active() {
                         this.debug_open_console(cx);
-                    }))
-                    .child(icons::icon(icons::DEBUG_START))
-                    .child(text),
-            );
+                    } else {
+                        this.execute_command("debug.open", window, cx);
+                    }
+                }))
+                .child(icons::icon(icons::DEBUG_START));
+            if let Some(text) = text {
+                item = item.child(text);
+            }
+            left = left.child(item);
         }
         let (errors, warnings) = self.workspace_diagnostic_counts();
         left = left.child(

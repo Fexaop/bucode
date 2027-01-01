@@ -921,6 +921,160 @@ impl Workbench {
             content = content.child(cat);
         }
 
+        // ---- Debug --------------------------------------------------------
+        let mut rows: Vec<Div> = Vec::new();
+        if row_matches(
+            "Debug Toolbar Location",
+            "Controls the location of the debug toolbar.",
+            "debug.toolBarLocation",
+        ) {
+            let value = s.debug_toolbar_location.clone();
+            let modified = modified_for("debug.toolBarLocation");
+            let row = div()
+                .id("settings-row-debug-toolbar-location")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = match this.settings.debug_toolbar_location.as_str() {
+                        "floating" => "docked",
+                        "docked" => "hidden",
+                        _ => "floating",
+                    };
+                    this.write_setting_in_scope(
+                        scope,
+                        "debug.toolBarLocation",
+                        json!(next),
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Debug Toolbar Location", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls the location of the debug toolbar."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "debug.toolBarLocation",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(value))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
+        }
+        if row_matches(
+            "Show In Status Bar",
+            "Controls when the debug status is shown in the status bar.",
+            "debug.showInStatusBar",
+        ) {
+            let value = s.debug_show_in_status_bar.clone();
+            let modified = modified_for("debug.showInStatusBar");
+            let row = div()
+                .id("settings-row-debug-status-bar")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = match this.settings.debug_show_in_status_bar.as_str() {
+                        "onFirstSessionStart" => "always",
+                        "always" => "never",
+                        _ => "onFirstSessionStart",
+                    };
+                    this.write_setting_in_scope(scope, "debug.showInStatusBar", json!(next), cx);
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Show In Status Bar", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls when the debug status is shown in the status bar."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "debug.showInStatusBar",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(value))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
+        }
+        if row_matches(
+            "Debug Console Word Wrap",
+            "Controls whether long Debug Console lines wrap.",
+            "debug.console.wordWrap",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                language.as_deref(),
+                "settings-row-debug-console-wrap",
+                "Debug Console Word Wrap",
+                "Controls whether long Debug Console lines wrap.",
+                "debug.console.wordWrap",
+                modified_for("debug.console.wordWrap"),
+                s.debug_console_word_wrap,
+                false,
+                cx,
+            ));
+        }
+        if row_matches(
+            "Debug Console Font Size",
+            "Controls the font size in pixels of the Debug Console.",
+            "debug.console.fontSize",
+        ) {
+            let value = s.debug_console_font_size;
+            let modified = modified_for("debug.console.fontSize");
+            let row = div()
+                .id("settings-row-debug-console-font-size")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    const SIZES: [u16; 10] = [8, 10, 12, 14, 16, 18, 20, 24, 28, 32];
+                    let current = this.settings.debug_console_font_size;
+                    let idx = SIZES.iter().position(|v| *v == current).unwrap_or(3);
+                    let next = SIZES[(idx + 1) % SIZES.len()];
+                    this.write_setting_in_scope(scope, "debug.console.fontSize", json!(next), cx);
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Debug Console Font Size", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls the font size in pixels of the Debug Console."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "debug.console.fontSize",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(format!("{value} px")))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
+        }
+        if !rows.is_empty() {
+            let mut cat = div().class("settings-category").child(
+                div().class("settings-category-title").child("Debug"),
+            );
+            for row in rows {
+                cat = cat.child(row);
+            }
+            content = content.child(cat);
+        }
+
         // ---- Workspace files ---------------------------------------------
         if row_matches("Workspace Settings .bucode settings.json", "Open the workspace settings file in the editor.", "workspace settings") {
             let mut cat = div().class("settings-category").child(
@@ -1010,6 +1164,7 @@ impl Workbench {
                     }
                     "files.trimFinalNewlines" => this.settings.trim_final_newlines,
                     "files.insertFinalNewline" => this.settings.insert_final_newline,
+                    "debug.console.wordWrap" => this.settings.debug_console_word_wrap,
                     _ => value,
                 };
                 let current = click_language

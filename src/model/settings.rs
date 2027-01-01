@@ -236,6 +236,14 @@ pub struct Settings {
     /// `{"lldb": ["lldb-dap"]}`. Empty uses `debugAdapterCommand` in
     /// launch.json, then PATH auto-detection.
     pub debug_adapters: BTreeMap<String, Vec<String>>,
+    /// `debug.toolBarLocation`: "floating" | "docked" | "hidden".
+    pub debug_toolbar_location: String,
+    /// `debug.showInStatusBar`: "never" | "always" | "onFirstSessionStart".
+    pub debug_show_in_status_bar: String,
+    /// `debug.console.wordWrap`: wrap long Debug Console lines.
+    pub debug_console_word_wrap: bool,
+    /// `debug.console.fontSize`: Debug Console font size in pixels.
+    pub debug_console_font_size: u16,
     /// Language-id -> canonical setting key -> raw override value from
     /// `"[rust]": { ... }` and combined `"[javascript][typescript]"` blocks.
     pub language_overrides: BTreeMap<String, BTreeMap<String, Value>>,
@@ -269,6 +277,10 @@ impl Default for Settings {
             terminal_default_profile: None,
             lsp_servers: BTreeMap::new(),
             debug_adapters: BTreeMap::new(),
+            debug_toolbar_location: "floating".to_string(),
+            debug_show_in_status_bar: "onFirstSessionStart".to_string(),
+            debug_console_word_wrap: true,
+            debug_console_font_size: 14,
             language_overrides: BTreeMap::new(),
         }
     }
@@ -740,6 +752,49 @@ impl Settings {
                 }
             }
         }
+        if let Some(val) = Self::lookup(v, &["debug.toolBarLocation"]) {
+            match val.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+                Some(location)
+                    if matches!(location.as_str(), "floating" | "docked" | "hidden") =>
+                {
+                    self.debug_toolbar_location = location;
+                }
+                Some(_) => warnings.push(
+                    "debug.toolBarLocation: expected \"floating\", \"docked\", or \"hidden\""
+                        .into(),
+                ),
+                None => warnings.push("debug.toolBarLocation: expected a string".into()),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["debug.showInStatusBar"]) {
+            match val.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+                Some(mode) if mode == "never" || mode == "always" => {
+                    self.debug_show_in_status_bar = mode;
+                }
+                Some(mode) if mode == "onfirstsessionstart" => {
+                    self.debug_show_in_status_bar = "onFirstSessionStart".to_string();
+                }
+                Some(_) => warnings.push(
+                    "debug.showInStatusBar: expected \"never\", \"always\", or \"onFirstSessionStart\""
+                        .into(),
+                ),
+                None => warnings.push("debug.showInStatusBar: expected a string".into()),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["debug.console.wordWrap"]) {
+            match val.as_bool() {
+                Some(wrap) => self.debug_console_word_wrap = wrap,
+                None => warnings.push("debug.console.wordWrap: expected a boolean".into()),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["debug.console.fontSize"]) {
+            match val.as_u64() {
+                Some(size) => {
+                    self.debug_console_font_size = size.clamp(8, 32) as u16;
+                }
+                None => warnings.push("debug.console.fontSize: expected a number".into()),
+            }
+        }
     }
 
     /// Look up a configured terminal profile by name (exact, then
@@ -870,6 +925,10 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
         "bucode.debugAdapters",
         &["bucode.debugAdapters", "debugAdapters"],
     ),
+    ("debug.toolBarLocation", &["debug.toolBarLocation"]),
+    ("debug.showInStatusBar", &["debug.showInStatusBar"]),
+    ("debug.console.wordWrap", &["debug.console.wordWrap"]),
+    ("debug.console.fontSize", &["debug.console.fontSize"]),
 ];
 
 /// Canonicalize alias settings keys within a single settings layer. When a
@@ -1505,6 +1564,47 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&cfg);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_debug_settings_with_defaults_and_validation() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.debug_toolbar_location, "floating");
+        assert_eq!(defaults.debug_show_in_status_bar, "onFirstSessionStart");
+        assert!(defaults.debug_console_word_wrap);
+        assert_eq!(defaults.debug_console_font_size, 14);
+
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "debug.toolBarLocation": "DOCKED",
+                "debug.showInStatusBar": "always",
+                "debug.console.wordWrap": false,
+                "debug.console.fontSize": 999,
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(s.debug_toolbar_location, "docked");
+        assert_eq!(s.debug_show_in_status_bar, "always");
+        assert!(!s.debug_console_word_wrap);
+        assert_eq!(s.debug_console_font_size, 32);
+
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "debug.toolBarLocation": "sideways",
+                "debug.showInStatusBar": "sometimes",
+                "debug.console.wordWrap": "yes",
+                "debug.console.fontSize": 1,
+            }),
+            &mut warnings,
+        );
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(s.debug_toolbar_location, "floating");
+        assert_eq!(s.debug_show_in_status_bar, "onFirstSessionStart");
+        assert!(s.debug_console_word_wrap);
+        assert_eq!(s.debug_console_font_size, 8);
     }
 
     #[test]
