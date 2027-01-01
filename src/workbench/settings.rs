@@ -50,6 +50,9 @@ pub(super) fn open_settings_query_arg(args: &[Value]) -> Option<String> {
 const LANGUAGE_OVERRIDABLE_KEYS: &[&str] = &[
     "editor.wordWrap",
     "editor.minimap.enabled",
+    "editor.minimap.size",
+    "editor.minimap.showSlider",
+    "editor.minimap.maxColumn",
     "editor.lineNumbers",
     "breadcrumbs.enabled",
     "editor.formatOnSave",
@@ -661,6 +664,202 @@ impl Workbench {
                     cx,
                 ));
             }
+        }
+        if row_matches(
+            "Minimap Size",
+            "Controls the size of the minimap.",
+            "editor.minimap.size",
+        ) {
+            let modified = modified_for("editor.minimap.size");
+            let current = language
+                .as_deref()
+                .and_then(|lang| self.settings.language_value(lang, "editor.minimap.size"))
+                .and_then(Value::as_str)
+                .and_then(crate::model::settings::MinimapSize::parse)
+                .unwrap_or(self.settings.minimap_size);
+            let click_language = language.clone();
+            let row = div()
+                .id("settings-row-minimap-size")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let current = click_language
+                        .as_deref()
+                        .and_then(|lang| this.settings.language_value(lang, "editor.minimap.size"))
+                        .and_then(Value::as_str)
+                        .and_then(crate::model::settings::MinimapSize::parse)
+                        .unwrap_or(this.settings.minimap_size);
+                    let next = match current {
+                        crate::model::settings::MinimapSize::Proportional => {
+                            crate::model::settings::MinimapSize::Fill
+                        }
+                        crate::model::settings::MinimapSize::Fill => {
+                            crate::model::settings::MinimapSize::Fit
+                        }
+                        crate::model::settings::MinimapSize::Fit => {
+                            crate::model::settings::MinimapSize::Proportional
+                        }
+                    };
+                    this.write_setting_target(
+                        scope,
+                        click_language.as_deref(),
+                        "editor.minimap.size",
+                        json!(next.as_str()),
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Minimap Size", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls the size of the minimap."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "editor.minimap.size",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(current.label()))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
+        }
+        if row_matches(
+            "Minimap Show Slider",
+            "Controls whether the minimap slider is shown.",
+            "editor.minimap.showSlider",
+        ) {
+            let modified = modified_for("editor.minimap.showSlider");
+            let current = language
+                .as_deref()
+                .and_then(|lang| {
+                    self.settings
+                        .language_value(lang, "editor.minimap.showSlider")
+                })
+                .and_then(Value::as_str)
+                .and_then(crate::model::settings::MinimapSlider::parse)
+                .unwrap_or(self.settings.minimap_show_slider);
+            let click_language = language.clone();
+            let row = div()
+                .id("settings-row-minimap-show-slider")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let current = click_language
+                        .as_deref()
+                        .and_then(|lang| {
+                            this.settings
+                                .language_value(lang, "editor.minimap.showSlider")
+                        })
+                        .and_then(Value::as_str)
+                        .and_then(crate::model::settings::MinimapSlider::parse)
+                        .unwrap_or(this.settings.minimap_show_slider);
+                    let next = match current {
+                        crate::model::settings::MinimapSlider::Mouseover => {
+                            crate::model::settings::MinimapSlider::Always
+                        }
+                        crate::model::settings::MinimapSlider::Always => {
+                            crate::model::settings::MinimapSlider::Never
+                        }
+                        crate::model::settings::MinimapSlider::Never => {
+                            crate::model::settings::MinimapSlider::Mouseover
+                        }
+                    };
+                    this.write_setting_target(
+                        scope,
+                        click_language.as_deref(),
+                        "editor.minimap.showSlider",
+                        json!(next.as_str()),
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Minimap Show Slider", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls whether the minimap slider is shown."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "editor.minimap.showSlider",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(current.label()))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
+        }
+        if row_matches(
+            "Minimap Max Column",
+            "Sets the maximum number of columns the minimap shows.",
+            "editor.minimap.maxColumn",
+        ) {
+            let modified = modified_for("editor.minimap.maxColumn");
+            let current = language
+                .as_deref()
+                .and_then(|lang| self.settings.language_value(lang, "editor.minimap.maxColumn"))
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(20, 500))
+                .unwrap_or(self.settings.minimap_max_column);
+            let click_language = language.clone();
+            let row = div()
+                .id("settings-row-minimap-max-column")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    const STEPS: [usize; 5] = [60, 80, 120, 160, 240];
+                    let current = click_language
+                        .as_deref()
+                        .and_then(|lang| {
+                            this.settings
+                                .language_value(lang, "editor.minimap.maxColumn")
+                        })
+                        .and_then(Value::as_u64)
+                        .map(|n| (n as usize).clamp(20, 500))
+                        .unwrap_or(this.settings.minimap_max_column);
+                    let idx = STEPS
+                        .iter()
+                        .position(|v| *v == current)
+                        .unwrap_or(2);
+                    let next = STEPS[(idx + 1) % STEPS.len()];
+                    this.write_setting_target(
+                        scope,
+                        click_language.as_deref(),
+                        "editor.minimap.maxColumn",
+                        json!(next),
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Minimap Max Column", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Sets the maximum number of columns the minimap shows."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "editor.minimap.maxColumn",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(current.to_string()))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
         }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(

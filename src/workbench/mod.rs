@@ -67,7 +67,8 @@ use crate::model::session::{
     session_path,
 };
 use crate::model::settings::{
-    Settings, Theme, config_dir, parse_jsonc, user_keybindings_path, user_settings_path,
+    MinimapSize, MinimapSlider, Settings, Theme, config_dir, parse_jsonc,
+    user_keybindings_path, user_settings_path,
 };
 use crate::model::syntax::Language;
 use crate::model::theme::{ColorTheme, IconTheme};
@@ -184,7 +185,20 @@ pub struct MinimapBar {
 pub struct MinimapCache {
     pub version: u64,
     pub rows: usize,
+    /// Bit pattern of the minimap row spacing in pixels.
+    pub row_height_bits: u32,
+    /// Effective maximum source column used when building the bars.
+    pub max_column: usize,
     pub bars: Rc<Vec<MinimapBar>>,
+}
+
+/// Pointer drag in progress on an editor minimap. `grab` is the pointer's
+/// offset inside the viewport slider so dragging preserves the grab point.
+#[derive(Clone, Copy, Debug)]
+pub struct MinimapDrag {
+    pub idx: usize,
+    pub group: usize,
+    pub grab: f32,
 }
 
 /// Cached `find_all` result for one open document. Find stays open while
@@ -2728,6 +2742,10 @@ pub struct Workbench {
     pub find: FindState,
     pub terminal_search: TerminalSearchState,
     pub dragging: bool,
+    /// Active minimap pointer drag, if any.
+    pub minimap_drag: Option<MinimapDrag>,
+    /// Editor group whose minimap currently has pointer hover.
+    pub minimap_hover: Option<usize>,
 
     pub search_query: String,
     pub search_results: Vec<SearchHit>,
@@ -3116,6 +3134,8 @@ impl Workbench {
             find: FindState::default(),
             terminal_search: TerminalSearchState::default(),
             dragging: false,
+            minimap_drag: None,
+            minimap_hover: None,
             search_query: String::new(),
             search_results: Vec::new(),
             search_searched: false,
@@ -8174,6 +8194,39 @@ impl Workbench {
         self.doc_language_id(idx)
             .and_then(|lang| self.settings.language_bool(lang, key))
             .unwrap_or(base)
+    }
+
+    /// Resolve `editor.minimap.size`, honoring language overrides.
+    pub fn doc_minimap_size(&self, idx: usize) -> MinimapSize {
+        self.doc_language_id(idx)
+            .and_then(|lang| self.settings.language_value(lang, "editor.minimap.size"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(MinimapSize::parse)
+            .unwrap_or(self.settings.minimap_size)
+    }
+
+    /// Resolve `editor.minimap.showSlider`, honoring language overrides.
+    pub fn doc_minimap_show_slider(&self, idx: usize) -> MinimapSlider {
+        self.doc_language_id(idx)
+            .and_then(|lang| {
+                self.settings
+                    .language_value(lang, "editor.minimap.showSlider")
+            })
+            .and_then(serde_json::Value::as_str)
+            .and_then(MinimapSlider::parse)
+            .unwrap_or(self.settings.minimap_show_slider)
+    }
+
+    /// Resolve `editor.minimap.maxColumn`, honoring language overrides.
+    pub fn doc_minimap_max_column(&self, idx: usize) -> usize {
+        self.doc_language_id(idx)
+            .and_then(|lang| {
+                self.settings
+                    .language_value(lang, "editor.minimap.maxColumn")
+            })
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| (n as usize).clamp(20, 500))
+            .unwrap_or(self.settings.minimap_max_column)
     }
 
     /// Whether the given document currently wraps, including a transient
