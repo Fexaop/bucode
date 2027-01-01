@@ -1393,6 +1393,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "terminal.split",
+        title: "Split Terminal",
+        group: CommandGroup::Terminal,
+        keybinding: Some("Ctrl+Shift+5"),
+    },
+    Command {
         id: "diff.compare_saved",
         title: "Compare Active File with Saved",
         group: CommandGroup::Diff,
@@ -1622,6 +1628,9 @@ pub fn canonical_command_id(id: &str) -> &str {
         "workbench.action.terminal.newWithProfile" => "terminal.new_with_profile",
         "workbench.action.terminal.selectDefaultShell" => "terminal.select_default_profile",
         "workbench.action.terminal.focusFind" => "terminal.find",
+        "workbench.action.terminal.split" => "terminal.split",
+        "workbench.action.terminal.splitInstance" => "terminal.split",
+        "workbench.action.terminal.splitActiveTerminal" => "terminal.split",
 
         // Diff and merge editors
         "workbench.files.action.compareWithSaved" => "diff.compare_saved",

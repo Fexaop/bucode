@@ -3621,6 +3621,105 @@ fn panel_problems_output_and_terminal_end_to_end() {
 }
 
 #[test]
+fn terminal_split_panes_run_independently_and_route_input() {
+    let dir = temp_dir("terminal-split");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open(cx, None);
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            wb.start_terminal_command(
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "echo LEFT_READY; IFS= read -r line; echo LEFT_GOT:$line".into(),
+                ],
+                Some(dir.clone()),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.screen_text().contains("LEFT_READY"))
+        }));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("terminal.split", window, cx);
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.terminal.is_some());
+            assert!(wb.terminal_split.is_some());
+            assert!(wb.terminal_split_active);
+        }
+        assert!(cx.element_bounds(w, "terminal").is_some());
+        assert!(cx.element_bounds(w, "terminal-split").is_some());
+        type_str(cx, w, "echo RIGHT_READY");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let split_ok = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal_split
+                .as_ref()
+                .is_some_and(|t| t.model.screen_text().contains("RIGHT_READY"))
+        });
+        assert!(
+            split_ok,
+            "split terminal did not echo RIGHT_READY; screen: {:?}",
+            wb(&h, cx)
+                .terminal_split
+                .as_ref()
+                .map(|t| t.model.all_text())
+        );
+        // Click the left pane to focus it, then verify input is routed there
+        // and does not leak into the right pane.
+        let left = cx.element_bounds(w, "terminal").unwrap();
+        cx.simulate_click(w, left.origin.x + 20.0, left.origin.y + 12.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).terminal_split_active);
+        type_str(cx, w, "hello");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let left_ok = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.screen_text().contains("LEFT_GOT:hello"))
+        });
+        assert!(
+            left_ok,
+            "primary terminal did not receive input; screen: {:?}",
+            wb(&h, cx)
+                .terminal
+                .as_ref()
+                .map(|t| t.model.all_text())
+        );
+        assert!(
+            !wb(&h, cx)
+                .terminal_split
+                .as_ref()
+                .is_some_and(|t| t.model.all_text().contains("LEFT_GOT"))
+        );
+        // Split action focuses the existing right pane; killing it closes only
+        // the split and leaves the primary terminal alive.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.terminal.split", window, cx);
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(wb(&h, cx).terminal_split_active);
+        let kill = cx.element_bounds(w, "panel-terminal-kill").unwrap();
+        cx.simulate_click(w, kill.origin.x + 8.0, kill.origin.y + 8.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).terminal.is_some());
+        assert!(wb(&h, cx).terminal_split.is_none());
+        assert!(!wb(&h, cx).terminal_split_active);
+    });
+}
+
+#[test]
 fn output_channels_select_filter_timestamp_level_and_clear() {
     let dir = temp_dir("output-channels");
     let file = dir.join("a.txt");

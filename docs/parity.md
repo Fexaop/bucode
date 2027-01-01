@@ -41,7 +41,7 @@ Every ID in `src/model/commands.rs` (`COMMANDS`) is listed below by group.
 **Extensions** — `extensions.install_vsix`
 **Preferences** — `preferences.open_settings`, `preferences.open_settings_ui`, `preferences.open_workspace_settings`, `preferences.open_keybindings_ui`, `preferences.open_keybindings`, `preferences.color_theme`, `preferences.icon_theme`
 **Source control** — `git.refresh`, `git.fetch`, `git.pull`, `git.push`, `git.stash`, `git.stash_apply`, `git.stash_pop`, `git.stash_drop`, `git.create_branch`, `git.checkout`, `git.merge`, `git.merge_abort`, `git.rebase`, `git.rebase_continue`, `git.rebase_skip`, `git.rebase_abort`
-**Terminal** — `terminal.toggle`, `terminal.new`, `terminal.new_with_profile`, `terminal.select_default_profile`, `terminal.find`
+**Terminal** — `terminal.toggle`, `terminal.new`, `terminal.new_with_profile`, `terminal.select_default_profile`, `terminal.find`, `terminal.split`
 **Diff** — `diff.compare_saved`, `diff.compare_clipboard`, `diff.next_hunk`, `diff.prev_hunk`, `diff.accept_left`, `diff.accept_right`, `diff.swap_sides`, `diff.toggle_inline`, `diff.close`
 **Merge** — `merge.next_conflict`, `merge.prev_conflict`, `merge.accept_current`, `merge.accept_incoming`, `merge.accept_both`, `merge.accept_base`, `merge.accept_all_current`, `merge.accept_all_incoming`, `merge.toggle_base`, `merge.complete`, `merge.save`, `merge.close`
 **Help** — `help.about`
@@ -120,6 +120,7 @@ keybindings, menus, and extension command references.
 | `workbench.action.terminal.newWithProfile` | `terminal.new_with_profile` | implemented |
 | `workbench.action.terminal.selectDefaultShell` | `terminal.select_default_profile` | implemented |
 | `workbench.action.terminal.focusFind` | `terminal.find` | implemented |
+| `workbench.action.terminal.split`, `workbench.action.terminal.splitActiveTerminal`, `workbench.action.terminal.splitInstance` | `terminal.split` | implemented |
 | `workbench.files.action.compareWithSaved` | `diff.compare_saved` | implemented |
 | `workbench.files.action.compareWithClipboard` | `diff.compare_clipboard` | implemented |
 | `workbench.action.compareEditor.nextChange` | `diff.next_hunk` | implemented |
@@ -344,7 +345,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Output channels | partial | Separate bounded per-channel buffers with selector, extension append/clear/show selection, per-channel filter/level/timestamp/word-wrap/scroll-lock state, clear, and channel removal; extension-driven disposal events remain a gap. |
 | Source control | partial | Core git CLI flows: statuses, staging, commit, branches, branch create/checkout/merge/rebase with continue/skip/abort and in-progress operation state, stash push/apply/pop/drop (indexed), diff preview, SCM menus and `Git:` palette commands; partial staging, multi-repo, and conflict editor integration gaps. |
 | Debug | partial | Primary session plus compounds, breakpoints, variables, watch, console, exceptionInfo/loadedSources and capabilities events; remaining reverse requests and settings UI gaps. |
-| Terminal | partial | PTY-backed VT100, tabs via task/extension terminals, platform `profiles.*`/`defaultProfile.*` settings with profile picker and default-profile persistence, find widget with case toggle/next/previous match highlighting and scrollback navigation; splits, reflow, mouse reporting gaps. |
+| Terminal | partial | PTY-backed VT100, tabs via task/extension terminals, side-by-side local-terminal split panes with click-to-focus and active-pane input/selection/search, platform `profiles.*`/`defaultProfile.*` settings with profile picker and default-profile persistence, find widget with case toggle/next/previous match highlighting and scrollback navigation; reflow and mouse reporting gaps. |
 | Tasks | partial | `tasks.json` with per-task platform overrides, local `problemMatcher` declarations/inline/built-in catalogs producing Problems diagnostics, `applyTo` open/closed/all document filtering, `fileLocation: ["search", {include, exclude}]` resolution, extension matchers, custom execution; extension task dependency composition gap. |
 | Testing / Comments / Notebooks | gap | Core UI surfaces and extension contracts still to be built. |
 | Chat | partial | Built-in participant UI and context; full agent/tool/extension LM integration depends on extension track. |

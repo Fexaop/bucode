@@ -10,7 +10,7 @@ use blenderui::prelude::*;
 use crate::model::document::{Position, char_col_from_utf16};
 use crate::model::settings::TerminalProfile;
 use crate::model::task::{ProblemApplyTo, TaskProblem, TaskProblemMatcherSet};
-use crate::model::terminal::{Cell, TermColor, TerminalModel};
+use crate::model::terminal::{Cell, TermColor, TerminalModel, TerminalSearchMatch};
 use crate::services::lsp::{Diagnostic, LspPosition, LspRange};
 use crate::services::pty::{TerminalCallback, TerminalEvent, TerminalSession, TerminalSpec};
 
@@ -141,16 +141,7 @@ impl Workbench {
         }) {
             return;
         }
-        let profile = self.settings.default_terminal_profile().cloned();
-        let profile_name = profile.as_ref().map(|p| p.name.clone());
-        let rows = self.terminal_rows_hint();
-        let cols = self.terminal_cols_hint();
-        let spec = self.spec_for_terminal_profile(
-            profile.as_ref(),
-            self.workspace.root.clone(),
-            rows,
-            cols,
-        );
+        let (spec, profile_name) = self.default_terminal_spec(false);
         self.start_terminal_spec(spec, cx);
         self.terminal_profile_name = profile_name;
     }
@@ -248,8 +239,27 @@ impl Workbench {
     }
 
     pub(super) fn restart_terminal(&mut self, cx: &mut Context<Self>) {
-        self.teardown_primary_terminal(cx);
-        self.ensure_terminal(cx);
+        let split = self.active_slot_is_split();
+        if split {
+            self.close_terminal_split();
+            let (spec, profile_name) = self.default_terminal_spec(true);
+            let view = self.spawn_terminal_view(spec, cx);
+            self.terminal_split = Some(view);
+            self.terminal_split_active = true;
+            if profile_name.is_some() {
+                self.terminal_profile_name = profile_name;
+            }
+        } else {
+            self.teardown_primary_terminal(cx);
+            let (spec, profile_name) = self.default_terminal_spec(self.terminal_split.is_some());
+            let view = self.spawn_terminal_view(spec, cx);
+            self.terminal = Some(view);
+            if profile_name.is_some() {
+                self.terminal_profile_name = profile_name;
+            }
+        }
+        self.reset_terminal_search_cache();
+        cx.notify();
     }
 
     /// Start a terminal running an explicit command (used by tests and tools).
@@ -408,9 +418,181 @@ impl Workbench {
         (((self.panel_h - PANEL_HEADER_H - 12.0) / TERM_LINE_H).floor() as i64).clamp(4, 200) as u16
     }
 
-    fn terminal_cols_hint(&self) -> u16 {
+    fn terminal_cols_hint_for(&self, split: bool) -> u16 {
         let term_char_w = (self.char_w * TERM_FONT / FONT_SIZE).max(4.0);
-        (((self.geom.vp_w - 18.0) / term_char_w).floor() as i64).clamp(20, 500) as u16
+        let width = if split {
+            (self.geom.vp_w - 8.0) / 2.0
+        } else {
+            self.geom.vp_w
+        };
+        (((width - 18.0) / term_char_w).floor() as i64).clamp(20, 500) as u16
+    }
+
+    fn terminal_cols_hint(&self) -> u16 {
+        self.terminal_cols_hint_for(self.terminal_split.is_some())
+    }
+
+    fn default_terminal_spec(&self, split: bool) -> (TerminalSpec, Option<String>) {
+        let profile = self.settings.default_terminal_profile().cloned();
+        let profile_name = profile.as_ref().map(|p| p.name.clone());
+        let rows = self.terminal_rows_hint();
+        let cols = self.terminal_cols_hint_for(split);
+        let spec = self.spec_for_terminal_profile(
+            profile.as_ref(),
+            self.workspace.root.clone(),
+            rows,
+            cols,
+        );
+        (spec, profile_name)
+    }
+
+    fn terminal_slot(&self, split: bool) -> Option<&TerminalView> {
+        if split {
+            self.terminal_split.as_ref()
+        } else {
+            self.terminal.as_ref()
+        }
+    }
+
+    fn terminal_slot_mut(&mut self, split: bool) -> Option<&mut TerminalView> {
+        if split {
+            self.terminal_split.as_mut()
+        } else {
+            self.terminal.as_mut()
+        }
+    }
+
+    fn active_slot_is_split(&self) -> bool {
+        self.terminal_split.is_some() && self.terminal_split_active
+    }
+
+    /// The focused terminal view. The primary terminal stays in `terminal`
+    /// and the split pane in `terminal_split`; `terminal_split_active` decides
+    /// which one receives input, selection and search commands.
+    pub fn active_terminal(&self) -> Option<&TerminalView> {
+        self.terminal_slot(self.active_slot_is_split())
+    }
+
+    fn active_terminal_mut(&mut self) -> Option<&mut TerminalView> {
+        let split = self.active_slot_is_split();
+        self.terminal_slot_mut(split)
+    }
+
+    /// Kill and drop the split pane, leaving the primary terminal active.
+    fn close_terminal_split(&mut self) {
+        if let Some(view) = self.terminal_split.take() {
+            if let Some(session) = view.session {
+                session.kill();
+            }
+            if let Some(pty_id) = view.ext_pty_id {
+                if let Some(host) = &self.exthost {
+                    host.terminal_pty_close(pty_id);
+                }
+            }
+        }
+        self.terminal_split_active = false;
+        self.reset_terminal_search_cache();
+    }
+
+    /// Focus one of the two terminal panes.
+    pub(crate) fn activate_terminal_pane(&mut self, split: bool, cx: &mut Context<Self>) {
+        if split && self.terminal_split.is_none() {
+            return;
+        }
+        self.terminal_split_active = split && self.terminal_split.is_some();
+        self.focus = FocusArea::Terminal;
+        self.terminal_search.open = false;
+        self.reset_terminal_search_cache();
+        cx.notify();
+    }
+
+    /// Spawn a terminal process (or an errored placeholder view) for a spec.
+    fn spawn_terminal_view(
+        &mut self,
+        spec: TerminalSpec,
+        cx: &mut Context<Self>,
+    ) -> TerminalView {
+        self.terminal_generation += 1;
+        let generation = self.terminal_generation;
+        let rows = spec.rows.max(1) as usize;
+        let cols = spec.cols.max(1) as usize;
+        let model = TerminalModel::new(rows, cols);
+        let sender = cx.ui_sender();
+        let weak = cx.weak_entity();
+        let callback: TerminalCallback = Arc::new(move |event| {
+            let sender = sender.clone();
+            sender.send(move |app| {
+                weak.update(app, |wb, cx| {
+                    wb.on_terminal_event(generation, event, cx);
+                    cx.notify();
+                });
+            });
+        });
+        match TerminalSession::spawn(&spec, callback) {
+            Ok(session) => TerminalView {
+                model,
+                session: Some(session),
+                ext_pty_id: None,
+                rows,
+                cols,
+                generation,
+                exited: None,
+                scroll_back: 0,
+                selection_anchor: None,
+                selection_head: None,
+                selecting: false,
+                menu_pos: None,
+            },
+            Err(e) => {
+                self.status_message = Some(format!("Terminal failed: {e}"));
+                TerminalView {
+                    model,
+                    session: None,
+                    ext_pty_id: None,
+                    rows,
+                    cols,
+                    generation,
+                    exited: Some(-1),
+                    scroll_back: 0,
+                    selection_anchor: None,
+                    selection_head: None,
+                    selecting: false,
+                    menu_pos: None,
+                }
+            }
+        }
+    }
+
+    /// Create a split terminal pane beside the active local terminal.
+    pub(crate) fn split_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.terminal.is_none() {
+            self.ensure_terminal(cx);
+        }
+        if self.terminal.is_none() {
+            return;
+        }
+        if self.ext_terminal_id.is_some() || self.task_execution_id.is_some() {
+            self.status_message =
+                Some("Split terminal is only available for local terminals".into());
+            cx.notify();
+            return;
+        }
+        self.panel_visible = true;
+        self.panel_tab = PanelTab::Terminal;
+        self.focus = FocusArea::Terminal;
+        if self.terminal_split.is_some() {
+            self.activate_terminal_pane(true, cx);
+            return;
+        }
+        let (spec, profile_name) = self.default_terminal_spec(true);
+        let view = self.spawn_terminal_view(spec, cx);
+        self.terminal_split = Some(view);
+        self.terminal_split_active = true;
+        if profile_name.is_some() {
+            self.terminal_profile_name = profile_name;
+        }
+        self.reset_terminal_search_cache();
+        cx.notify();
     }
 
     /// Kill/close whatever currently occupies the primary terminal slot and
@@ -442,58 +624,10 @@ impl Workbench {
     }
 
     fn start_terminal_spec(&mut self, spec: TerminalSpec, cx: &mut Context<Self>) {
+        self.close_terminal_split();
         self.teardown_primary_terminal(cx);
-        self.terminal_generation += 1;
-        let generation = self.terminal_generation;
-        let rows = spec.rows.max(1) as usize;
-        let cols = spec.cols.max(1) as usize;
-        let model = TerminalModel::new(rows, cols);
-        let sender = cx.ui_sender();
-        let weak = cx.weak_entity();
-        let callback: TerminalCallback = Arc::new(move |event| {
-            let sender = sender.clone();
-            sender.send(move |app| {
-                weak.update(app, |wb, cx| {
-                    wb.on_terminal_event(generation, event, cx);
-                    cx.notify();
-                });
-            });
-        });
-        match TerminalSession::spawn(&spec, callback) {
-            Ok(session) => {
-                self.terminal = Some(TerminalView {
-                    model,
-                    session: Some(session),
-                    ext_pty_id: None,
-                    rows,
-                    cols,
-                    generation,
-                    exited: None,
-                    scroll_back: 0,
-                    selection_anchor: None,
-                    selection_head: None,
-                    selecting: false,
-                    menu_pos: None,
-                });
-            }
-            Err(e) => {
-                self.status_message = Some(format!("Terminal failed: {e}"));
-                self.terminal = Some(TerminalView {
-                    model,
-                    session: None,
-                    ext_pty_id: None,
-                    rows,
-                    cols,
-                    generation,
-                    exited: Some(-1),
-                    scroll_back: 0,
-                    selection_anchor: None,
-                    selection_head: None,
-                    selecting: false,
-                    menu_pos: None,
-                });
-            }
-        }
+        let view = self.spawn_terminal_view(spec, cx);
+        self.terminal = Some(view);
     }
 
     /// Create a terminal for an extension-provided pseudoterminal
@@ -529,6 +663,7 @@ impl Workbench {
             self.ext_terminals.push(ExtTerminal { id, name, view });
         } else {
             // Replacing a plain terminal must not leak its child session.
+            self.close_terminal_split();
             self.teardown_primary_terminal(cx);
             self.terminal = Some(view);
             self.ext_terminal_id = Some(id);
@@ -724,6 +859,7 @@ impl Workbench {
 
     pub(super) fn ext_terminal_dispose(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.ext_terminal_id.as_deref() == Some(id) {
+            self.close_terminal_split();
             if let Some(view) = self.terminal.take() {
                 if let Some(session) = view.session {
                     session.kill();
@@ -783,6 +919,7 @@ impl Workbench {
         else {
             return;
         };
+        self.close_terminal_split();
         let next = self.ext_terminals.remove(index);
         let old_view = self.terminal.take();
         let old_ext_id = self.ext_terminal_id.take();
@@ -1083,6 +1220,7 @@ impl Workbench {
     }
 
     fn start_custom_task_terminal(&mut self, cx: &mut Context<Self>) {
+        self.close_terminal_split();
         self.teardown_primary_terminal(cx);
         self.terminal_generation += 1;
         let generation = self.terminal_generation;
@@ -1363,11 +1501,15 @@ impl Workbench {
         event: TerminalEvent,
         cx: &mut Context<Self>,
     ) {
-        let current = self
+        let primary = self
             .terminal
             .as_ref()
             .is_some_and(|view| view.generation == generation);
-        if !current {
+        let split = self
+            .terminal_split
+            .as_ref()
+            .is_some_and(|view| view.generation == generation);
+        if !primary && !split {
             if self
                 .task_terminals
                 .iter()
@@ -1376,6 +1518,39 @@ impl Workbench {
                 self.on_extra_terminal_event(generation, event, cx);
             } else {
                 self.on_extra_ext_terminal_event(generation, event, cx);
+            }
+            return;
+        }
+        if split {
+            match event {
+                TerminalEvent::Output(bytes) => {
+                    let replies = {
+                        let Some(view) = self.terminal_split.as_mut() else {
+                            return;
+                        };
+                        view.model.feed(&bytes);
+                        let replies = view.model.take_responses();
+                        let max = view.model.scrollback_len();
+                        view.scroll_back = view.scroll_back.min(max);
+                        replies
+                    };
+                    if !replies.is_empty() {
+                        if let Some(session) =
+                            self.terminal_split.as_ref().and_then(|view| view.session.as_ref())
+                        {
+                            session.write(&replies);
+                        }
+                    }
+                }
+                TerminalEvent::Exited(code) => {
+                    if let Some(view) = self.terminal_split.as_mut() {
+                        if view.exited.is_some() {
+                            return;
+                        }
+                        view.exited = Some(code.unwrap_or(-1));
+                        view.session = None;
+                    }
+                }
             }
             return;
         }
@@ -1483,6 +1658,7 @@ impl Workbench {
         if index >= self.task_terminals.len() {
             return;
         }
+        self.close_terminal_split();
         let mut selected = self.task_terminals.remove(index);
         let old_view = self.terminal.replace(selected.view);
         let old_execution_id = self.task_execution_id.take();
@@ -1583,7 +1759,7 @@ impl Workbench {
         };
         let mut pty_id = None;
         let mut wrote = false;
-        if let Some(view) = self.terminal.as_mut() {
+        if let Some(view) = self.active_terminal_mut() {
             if let Some(session) = &view.session {
                 session.write(bytes);
                 wrote = true;
@@ -1661,7 +1837,7 @@ impl Workbench {
     }
 
     pub fn terminal_selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
-        let view = self.terminal.as_ref()?;
+        let view = self.active_terminal()?;
         let a = view.selection_anchor?;
         let b = view.selection_head?;
         if a == b {
@@ -1675,7 +1851,7 @@ impl Workbench {
     }
 
     pub fn terminal_selected_text(&self) -> Option<String> {
-        let view = self.terminal.as_ref()?;
+        let view = self.active_terminal()?;
         let ((sr, sc), (er, ec)) = self.terminal_selection_range()?;
         let mut lines = Vec::new();
         for row_idx in sr..=er {
@@ -1723,7 +1899,7 @@ impl Workbench {
         let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
         if self.task_is_custom && self.task_execution_id.is_some() {
             if self.write_terminal_input(normalized.as_bytes()) {
-                if let Some(view) = self.terminal.as_mut() {
+                if let Some(view) = self.active_terminal_mut() {
                     view.scroll_back = 0;
                     view.selection_anchor = None;
                     view.selection_head = None;
@@ -1734,8 +1910,7 @@ impl Workbench {
             return false;
         }
         let target = self
-            .terminal
-            .as_ref()
+            .active_terminal()
             .map(|view| (view.session.is_some(), view.ext_pty_id.is_some(), view.model.bracketed_paste));
         if let Some((has_session, has_pty, bracketed)) = target {
             if has_session || has_pty {
@@ -1745,7 +1920,7 @@ impl Workbench {
                     normalized
                 };
                 if self.write_terminal_input(payload.as_bytes()) {
-                    if let Some(view) = self.terminal.as_mut() {
+                    if let Some(view) = self.active_terminal_mut() {
                         view.selection_anchor = None;
                         view.selection_head = None;
                         view.menu_pos = None;
@@ -1758,7 +1933,7 @@ impl Workbench {
     }
 
     fn terminal_select_all(&mut self) {
-        if let Some(view) = self.terminal.as_mut() {
+        if let Some(view) = self.active_terminal_mut() {
             let total = view.model.scrollback_len() + view.model.rows();
             if total > 0 {
                 view.selection_anchor = Some((0, 0));
@@ -1771,7 +1946,7 @@ impl Workbench {
     }
 
     fn terminal_clear(&mut self) {
-        if let Some(view) = self.terminal.as_mut() {
+        if let Some(view) = self.active_terminal_mut() {
             view.model.clear_all();
             view.scroll_back = 0;
             view.selection_anchor = None;
@@ -1782,6 +1957,10 @@ impl Workbench {
     }
 
     fn terminal_kill(&mut self, cx: &mut Context<Self>) {
+        if self.active_slot_is_split() {
+            self.close_terminal_split();
+            return;
+        }
         if let Some(id) = self.task_execution_id.clone() {
             self.on_task_terminate(&id, cx);
         }
@@ -1804,6 +1983,12 @@ impl Workbench {
         self.ext_terminal_id = None;
         self.ext_terminal_name = None;
         self.terminal_profile_name = None;
+        // Killing the primary pane promotes the remaining split pane, keeping
+        // the surviving terminal visible and focused.
+        if let Some(view) = self.terminal_split.take() {
+            self.terminal = Some(view);
+            self.terminal_split_active = false;
+        }
         self.reset_terminal_search_cache();
     }
 
@@ -1834,7 +2019,7 @@ impl Workbench {
     }
 
     pub(super) fn refresh_terminal_search(&mut self) {
-        let Some(view) = self.terminal.as_ref() else {
+        let Some(view) = self.active_terminal() else {
             self.reset_terminal_search_cache();
             return;
         };
@@ -1896,7 +2081,7 @@ impl Workbench {
         else {
             return;
         };
-        let Some(view) = self.terminal.as_mut() else {
+        let Some(view) = self.active_terminal_mut() else {
             return;
         };
         let total = view.model.scrollback_len() + view.model.rows();
@@ -2036,7 +2221,7 @@ impl Workbench {
             return;
         }
 
-        if let Some(view) = self.terminal.as_mut() {
+        if let Some(view) = self.active_terminal_mut() {
             view.selection_anchor = None;
             view.selection_head = None;
             view.menu_pos = None;
@@ -2428,8 +2613,7 @@ impl Workbench {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.status_message =
-                                Some("Split terminals are not available yet".to_string());
+                            this.split_terminal(cx);
                             cx.notify();
                         }),
                     )
@@ -2962,82 +3146,15 @@ impl Workbench {
         body
     }
 
-    fn render_terminal_body(&mut self, cx: &mut Context<Self>) -> Div {
-        // VS Code starts the terminal automatically when the Terminal panel is
-        // focused — there is no "Start Terminal" button.
-        if self.terminal.is_none() {
-            self.ensure_terminal(cx);
-        }
-        if self.terminal.is_none() {
-            return div()
-                .id("panel-body")
-                .class("panel-body panel-terminal")
-                .child(div().class("terminal-starting").child("Starting terminal…"));
-        }
-        // Keep the PTY size in sync with the panel dimensions.
-        let panel_w = self.geom.vp_w;
-        let body_h = self.panel_h - PANEL_HEADER_H;
-        let term_char_w = (self.char_w * TERM_FONT / FONT_SIZE).max(4.0);
-        let cols = (((panel_w - 18.0) / term_char_w).floor() as i64)
-            .clamp(20, 500) as usize;
-        let rows = (((body_h - 12.0) / TERM_LINE_H).floor() as i64)
-            .clamp(4, 200) as usize;
-        let mut pty_resizes: Vec<(i64, u16, u16)> = Vec::new();
-        if let Some(view) = self.terminal.as_mut() {
-            if view.cols != cols || view.rows != rows {
-                view.model.resize(rows, cols);
-                view.cols = cols;
-                view.rows = rows;
-                if let Some(session) = &view.session {
-                    session.resize(rows as u16, cols as u16);
-                } else if let Some(id) = view.ext_pty_id {
-                    pty_resizes.push((id, rows as u16, cols as u16));
-                }
-                let max_back = view.model.scrollback_len();
-                view.scroll_back = view.scroll_back.min(max_back);
-            }
-        }
-        for terminal in &mut self.task_terminals {
-            let view = &mut terminal.view;
-            if view.cols != cols || view.rows != rows {
-                view.model.resize(rows, cols);
-                view.cols = cols;
-                view.rows = rows;
-                if let Some(session) = &view.session {
-                    session.resize(rows as u16, cols as u16);
-                } else if let Some(id) = view.ext_pty_id {
-                    pty_resizes.push((id, rows as u16, cols as u16));
-                }
-                let max_back = view.model.scrollback_len();
-                view.scroll_back = view.scroll_back.min(max_back);
-            }
-        }
-        for terminal in &mut self.ext_terminals {
-            let view = &mut terminal.view;
-            if view.cols != cols || view.rows != rows {
-                view.model.resize(rows, cols);
-                view.cols = cols;
-                view.rows = rows;
-                if let Some(session) = &view.session {
-                    session.resize(rows as u16, cols as u16);
-                } else if let Some(id) = view.ext_pty_id {
-                    pty_resizes.push((id, rows as u16, cols as u16));
-                }
-                let max_back = view.model.scrollback_len();
-                view.scroll_back = view.scroll_back.min(max_back);
-            }
-        }
-        if !pty_resizes.is_empty() {
-            if let Some(host) = &self.exthost {
-                for (id, rows, cols) in pty_resizes {
-                    host.terminal_pty_resize(id, rows, cols);
-                }
-            }
-        }
-        self.refresh_terminal_search();
-        let Some(view) = self.terminal.as_ref() else {
-            return div().id("panel-body").class("panel-body");
-        };
+    fn render_terminal_pane(
+        &mut self,
+        split: bool,
+        term_char_w: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let view = self.terminal_slot(split)?;
+        let is_active = self.active_slot_is_split() == split;
+        let focused = self.focus == FocusArea::Terminal && is_active;
         let scroll_back = view.scroll_back.min(view.model.scrollback_len());
         let visible = view.model.visible_row_refs(view.rows, scroll_back);
         let total = view.model.scrollback_len() + view.model.rows();
@@ -3047,15 +3164,15 @@ impl Workbench {
         let cursor_combined = view.model.scrollback_len() + crow;
         let cursor_visible = view.exited.is_none() && scroll_back == 0;
         let cursor_display = cursor_combined.checked_sub(start).filter(|r| *r < visible.len());
-        let selection = self.terminal_selection_range();
-        let focused = self.focus == FocusArea::Terminal;
-        let search_active = self.terminal_search.open && !self.terminal_search.query.is_empty();
-        let search_matches: &[crate::model::terminal::TerminalSearchMatch] =
-            if search_active {
-                &self.terminal_search.matches
-            } else {
-                &[]
-            };
+        let selection = terminal_selection_range_for(view);
+        let search_active = is_active
+            && self.terminal_search.open
+            && !self.terminal_search.query.is_empty();
+        let search_matches: &[TerminalSearchMatch] = if search_active {
+            &self.terminal_search.matches
+        } else {
+            &[]
+        };
         let visible_end = start + visible.len();
         let first_visible_match = if search_matches.is_empty() {
             0
@@ -3073,32 +3190,32 @@ impl Workbench {
             Some(self.terminal_search.index.min(search_matches.len() - 1))
         };
         let mut next_match = first_visible_match;
-
+        let element_id = if split { "terminal-split" } else { "terminal" };
+        let terminal_class = if focused {
+            "terminal terminal-pane focused"
+        } else {
+            "terminal terminal-pane"
+        };
         let mut terminal = div()
-            .id("terminal")
-            .class(if focused {
-                "terminal focused"
-            } else {
-                "terminal"
-            })
+            .id(element_id)
+            .class(terminal_class)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                    this.focus = FocusArea::Terminal;
-                    this.terminal_search.open = false;
                     cx.stop_propagation();
+                    this.activate_terminal_pane(split, cx);
                     let cell = {
-                        let Some(view) = this.terminal.as_ref() else {
+                        let Some(view) = this.terminal_slot(split) else {
                             return;
                         };
-                        let Some(bounds) = window.bounds_of("terminal") else {
+                        let Some(bounds) = window.bounds_of(element_id) else {
                             return;
                         };
                         let rel_x = e.position.x.0 - bounds.origin.x;
                         let rel_y = e.position.y.0 - bounds.origin.y;
                         terminal_cell_at(view, rel_x, rel_y, term_char_w)
                     };
-                    if let Some(view) = this.terminal.as_mut() {
+                    if let Some(view) = this.terminal_slot_mut(split) {
                         view.menu_pos = None;
                         view.selecting = true;
                         view.selection_anchor = Some(cell);
@@ -3111,50 +3228,53 @@ impl Workbench {
                 if e.pressed_button != Some(MouseButton::Left) {
                     return;
                 }
+                if this.active_slot_is_split() != split {
+                    return;
+                }
                 let cell = {
-                    let Some(view) = this.terminal.as_ref() else {
+                    let Some(view) = this.terminal_slot(split) else {
                         return;
                     };
                     if !view.selecting {
                         return;
                     }
-                    let Some(bounds) = window.bounds_of("terminal") else {
+                    let Some(bounds) = window.bounds_of(element_id) else {
                         return;
                     };
                     let rel_x = e.position.x.0 - bounds.origin.x;
                     let rel_y = e.position.y.0 - bounds.origin.y;
                     terminal_cell_at(view, rel_x, rel_y, term_char_w)
                 };
-                if let Some(view) = this.terminal.as_mut() {
+                if let Some(view) = this.terminal_slot_mut(split) {
                     view.selection_head = Some(cell);
                 }
                 cx.notify();
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if let Some(view) = this.terminal.as_mut() {
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(view) = this.terminal_slot_mut(split) {
                         view.selecting = false;
                     }
                     cx.notify();
                 }),
             )
-            .on_context_menu(cx.listener(|this, e: &ContextMenuEvent, window, cx| {
+            .on_context_menu(cx.listener(move |this, e: &ContextMenuEvent, window, cx| {
                 cx.stop_propagation();
-                this.focus = FocusArea::Terminal;
-                let pos = window.bounds_of("terminal").map(|bounds| {
+                this.activate_terminal_pane(split, cx);
+                let pos = window.bounds_of(element_id).map(|bounds| {
                     (
                         e.position.x.0 - bounds.origin.x,
                         e.position.y.0 - bounds.origin.y,
                     )
                 });
-                if let Some(view) = this.terminal.as_mut() {
+                if let Some(view) = this.terminal_slot_mut(split) {
                     view.menu_pos = pos.or(Some((12.0, 12.0)));
                 }
                 cx.notify();
             }))
-            .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
-                if let Some(view) = this.terminal.as_mut() {
+            .on_scroll_wheel(cx.listener(move |this, e: &ScrollWheelEvent, _, cx| {
+                if let Some(view) = this.terminal_slot_mut(split) {
                     let max_back = view.model.scrollback_len();
                     let delta = e.delta.round() as i32;
                     let cur = view.scroll_back as i32;
@@ -3199,11 +3319,11 @@ impl Workbench {
                 None;
             let mut spans: Vec<Div> = Vec::new();
             let flush = |run_text: &mut String,
-                             run_sig: &mut Option<(
+                         run_sig: &mut Option<(
                 (String, Option<Rgba>, Option<Rgba>),
                 TermStyleKey,
             )>,
-                             spans: &mut Vec<Div>| {
+                         spans: &mut Vec<Div>| {
                 if run_text.is_empty() {
                     return;
                 }
@@ -3259,10 +3379,82 @@ impl Workbench {
                     .child(format!("[process exited with code {code}]")),
             );
         }
-        let menu_pos = view.menu_pos;
+        Some(terminal)
+    }
+
+    fn render_terminal_body(&mut self, cx: &mut Context<Self>) -> Div {
+        // VS Code starts the terminal automatically when the Terminal panel is
+        // focused — there is no "Start Terminal" button.
+        if self.terminal.is_none() {
+            self.ensure_terminal(cx);
+        }
+        if self.terminal.is_none() {
+            return div()
+                .id("panel-body")
+                .class("panel-body panel-terminal")
+                .child(div().class("terminal-starting").child("Starting terminal…"));
+        }
+        // Keep the PTY size in sync with the panel dimensions. When split the
+        // two local panes share the panel width; task/extension terminals stay
+        // full width because they occupy the primary view alone.
+        let panel_w = self.geom.vp_w;
+        let body_h = self.panel_h - PANEL_HEADER_H;
+        let term_char_w = (self.char_w * TERM_FONT / FONT_SIZE).max(4.0);
+        let full_cols = (((panel_w - 18.0) / term_char_w).floor() as i64)
+            .clamp(20, 500) as usize;
+        let pane_width = (panel_w - 8.0) / 2.0;
+        let pane_cols = (((pane_width - 18.0) / term_char_w).floor() as i64)
+            .clamp(20, 500) as usize;
+        let rows = (((body_h - 12.0) / TERM_LINE_H).floor() as i64)
+            .clamp(4, 200) as usize;
+        let split = self.terminal_split.is_some();
+        let primary_cols = if split { pane_cols } else { full_cols };
+        let mut pty_resizes: Vec<(i64, u16, u16)> = Vec::new();
+        if let Some(view) = self.terminal.as_mut() {
+            resize_terminal_view(view, rows, primary_cols, &mut pty_resizes);
+        }
+        if let Some(view) = self.terminal_split.as_mut() {
+            resize_terminal_view(view, rows, pane_cols, &mut pty_resizes);
+        }
+        for terminal in &mut self.task_terminals {
+            resize_terminal_view(&mut terminal.view, rows, full_cols, &mut pty_resizes);
+        }
+        for terminal in &mut self.ext_terminals {
+            resize_terminal_view(&mut terminal.view, rows, full_cols, &mut pty_resizes);
+        }
+        if !pty_resizes.is_empty() {
+            if let Some(host) = &self.exthost {
+                for (id, rows, cols) in pty_resizes {
+                    host.terminal_pty_resize(id, rows, cols);
+                }
+            }
+        }
+        self.refresh_terminal_search();
+        let panes = if split {
+            let left = self.render_terminal_pane(false, term_char_w, cx);
+            let right = self.render_terminal_pane(true, term_char_w, cx);
+            match (left, right) {
+                (Some(left), Some(right)) => div()
+                    .id("terminal-split-row")
+                    .class("terminal-split-row")
+                    .child(left)
+                    .child(div().class("terminal-split-divider"))
+                    .child(right),
+                (Some(left), _) => left,
+                (_, Some(right)) => right,
+                _ => div().id("panel-body").class("panel-body"),
+            }
+        } else {
+            self.render_terminal_pane(false, term_char_w, cx)
+                .unwrap_or_else(|| div().id("panel-body").class("panel-body"))
+        };
         let mut body = div()
             .id("panel-body")
-            .class("panel-body panel-terminal");
+            .class(if split {
+                "panel-body panel-terminal panel-terminal-split"
+            } else {
+                "panel-body panel-terminal"
+            });
         if !self.task_terminals.is_empty() || !self.ext_terminals.is_empty() {
             let primary_label = self
                 .ext_terminal_name
@@ -3426,7 +3618,8 @@ impl Workbench {
                 );
             body = body.child(widget);
         }
-        body = body.child(terminal);
+        body = body.child(panes);
+        let menu_pos = self.active_terminal().and_then(|view| view.menu_pos);
         if let Some((mx, my)) = menu_pos {
             let menu_item = |id: &'static str, label: &'static str| {
                 div()
@@ -3444,7 +3637,7 @@ impl Workbench {
                     menu_item("terminal-menu-copy", "Copy")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.terminal_copy_selection(window);
-                            if let Some(view) = this.terminal.as_mut() {
+                            if let Some(view) = this.active_terminal_mut() {
                                 view.menu_pos = None;
                             }
                             cx.notify();
@@ -3460,7 +3653,7 @@ impl Workbench {
                 .child(
                     menu_item("terminal-menu-find", "Find")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(view) = this.terminal.as_mut() {
+                            if let Some(view) = this.active_terminal_mut() {
                                 view.menu_pos = None;
                             }
                             this.open_terminal_search(cx);
@@ -3490,6 +3683,41 @@ impl Workbench {
             body = body.child(menu);
         }
         body
+    }
+}
+
+fn terminal_selection_range_for(
+    view: &TerminalView,
+) -> Option<((usize, usize), (usize, usize))> {
+    let a = view.selection_anchor?;
+    let b = view.selection_head?;
+    if a == b {
+        return None;
+    }
+    if a <= b {
+        Some((a, b))
+    } else {
+        Some((b, a))
+    }
+}
+
+fn resize_terminal_view(
+    view: &mut TerminalView,
+    rows: usize,
+    cols: usize,
+    pty_resizes: &mut Vec<(i64, u16, u16)>,
+) {
+    if view.cols != cols || view.rows != rows {
+        view.model.resize(rows, cols);
+        view.cols = cols;
+        view.rows = rows;
+        if let Some(session) = &view.session {
+            session.resize(rows as u16, cols as u16);
+        } else if let Some(id) = view.ext_pty_id {
+            pty_resizes.push((id, rows as u16, cols as u16));
+        }
+        let max_back = view.model.scrollback_len();
+        view.scroll_back = view.scroll_back.min(max_back);
     }
 }
 

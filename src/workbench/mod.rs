@@ -2848,6 +2848,12 @@ pub struct Workbench {
     pub panel_h_restore: f32,
     pub panel_tab: PanelTab,
     pub terminal: Option<TerminalView>,
+    /// Optional second terminal pane shown beside the primary terminal when
+    /// split. `terminal_split_active` selects which pane receives input,
+    /// selection and search commands.
+    pub terminal_split: Option<TerminalView>,
+    /// True when the split pane is the focused one.
+    pub terminal_split_active: bool,
     /// Name of the configured terminal profile backing the primary terminal.
     pub terminal_profile_name: Option<String>,
     pub ext_terminal_id: Option<String>,
@@ -3216,6 +3222,8 @@ impl Workbench {
             panel_h_restore: PANEL_H,
             panel_tab: PanelTab::Output,
             terminal: None,
+            terminal_split: None,
+            terminal_split_active: false,
             terminal_profile_name: None,
             ext_terminal_id: None,
             ext_terminal_name: None,
@@ -7494,6 +7502,9 @@ impl Workbench {
             "terminal.find" => {
                 self.open_terminal_search(cx);
             }
+            "terminal.split" => {
+                self.split_terminal(cx);
+            }
             "view.explorer" => {
                 self.sidebar = SidebarView::Explorer;
                 self.sidebar_visible = true;
@@ -11487,6 +11498,11 @@ impl Drop for Workbench {
         }
         self.lsp_shutdown_all();
         if let Some(view) = &self.terminal {
+            if let Some(session) = &view.session {
+                session.kill();
+            }
+        }
+        if let Some(view) = &self.terminal_split {
             if let Some(session) = &view.session {
                 session.kill();
             }
