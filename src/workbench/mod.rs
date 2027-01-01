@@ -7010,16 +7010,12 @@ impl Workbench {
                 self.ensure_cursor_visible();
             }
             "edit.insert_line_above" => {
-                if let Some(open) = self.active_doc_mut() {
-                    open.doc.insert_line_above();
-                }
+                self.multi_insert_line(true);
                 self.ensure_cursor_visible();
                 self.lsp_after_editor_edit(None, cx);
             }
             "edit.insert_line_below" => {
-                if let Some(open) = self.active_doc_mut() {
-                    open.doc.insert_line_below();
-                }
+                self.multi_insert_line(false);
                 self.ensure_cursor_visible();
                 self.lsp_after_editor_edit(None, cx);
             }
@@ -7060,50 +7056,22 @@ impl Workbench {
                 self.ensure_cursor_visible();
             }
             "edit.duplicate_selection" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.duplicate_selection());
-                if changed {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.refresh_max_line_cols();
-                    }
-                }
+                self.multi_duplicate_selection();
                 self.ensure_cursor_visible();
                 self.lsp_after_editor_edit(None, cx);
             }
             "edit.transpose" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.transpose());
-                if changed {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.refresh_max_line_cols();
-                    }
-                }
+                self.multi_transpose();
                 self.ensure_cursor_visible();
                 self.lsp_after_editor_edit(None, cx);
             }
             "edit.delete_all_left" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.delete_all_left());
-                if changed {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.refresh_max_line_cols();
-                    }
-                }
+                self.multi_delete_all_left();
                 self.ensure_cursor_visible();
                 self.lsp_after_editor_edit(None, cx);
             }
             "edit.delete_all_right" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.delete_all_right());
-                if changed {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.refresh_max_line_cols();
-                    }
-                }
+                self.multi_delete_all_right();
                 self.ensure_cursor_visible();
                 self.lsp_after_editor_edit(None, cx);
             }
@@ -7262,17 +7230,11 @@ impl Workbench {
                 self.lsp_after_editor_edit(None, cx);
             }
             "edit.toggle_block_comment" => {
-                let changed = self
+                let supported = self
                     .active_doc()
                     .is_some_and(|open| open.doc.language.block_comment().is_some());
-                let applied = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.toggle_block_comment());
-                if applied {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.refresh_max_line_cols();
-                    }
-                } else if !changed {
+                let applied = self.multi_toggle_block_comment();
+                if !applied && !supported {
                     self.status_message =
                         Some("Block comments are not supported for this language".into());
                 }
@@ -7734,13 +7696,8 @@ impl Workbench {
     }
 
     fn transform_case(&mut self, kind: CaseTransform, cx: &mut Context<Self>) {
-        let changed = self
-            .active_doc_mut()
-            .is_some_and(|open| open.doc.transform_case(kind));
+        let changed = self.multi_transform_case(kind);
         if changed {
-            if let Some(open) = self.active_doc_mut() {
-                open.refresh_max_line_cols();
-            }
             self.ensure_cursor_visible();
             self.lsp_after_editor_edit(None, cx);
         }

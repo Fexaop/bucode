@@ -76,6 +76,62 @@ impl Selection {
     }
 }
 
+/// One selection's edits computed against the document before any multi-cursor
+/// plans are applied, plus the selection that results from applying only those
+/// edits. Multi-cursor commands compose these plans into one atomic undo step.
+struct SelectionEditPlan {
+    /// Disjoint replacements sorted left-to-right in pre-edit coordinates.
+    edits: Vec<(Position, Position, String)>,
+    /// Selection in the document after applying only `edits`.
+    selection_after: Selection,
+}
+
+/// Map an original char offset through sorted, non-overlapping edits
+/// `(start_offset, end_offset, inserted_char_len)`. Offsets inside a replaced
+/// span clamp to the start of that replacement.
+fn map_offset_through_edits(offset: usize, edits: &[(usize, usize, usize)]) -> usize {
+    let mut delta: isize = 0;
+    for &(start, end, new_len) in edits {
+        if offset < start {
+            break;
+        }
+        if offset >= end {
+            delta += new_len as isize - (end - start) as isize;
+        } else {
+            return (start as isize + delta).max(0) as usize;
+        }
+    }
+    (offset as isize + delta).max(0) as usize
+}
+
+fn plan_regions_overlap(
+    a_start: Position,
+    a_end: Position,
+    b_start: Position,
+    b_end: Position,
+) -> bool {
+    let a_point = a_start == a_end;
+    let b_point = b_start == b_end;
+    if a_point && b_point {
+        return a_start == b_start;
+    }
+    if a_point {
+        return b_start < a_start && a_start < b_end;
+    }
+    if b_point {
+        return a_start < b_start && b_start < a_end;
+    }
+    a_start < b_end && b_start < a_end
+}
+
+fn plan_edits_overlap(a: &[(Position, Position, String)], b: &[(Position, Position, String)]) -> bool {
+    a.iter().any(|(a_start, a_end, _)| {
+        b.iter().any(|(b_start, b_end, _)| {
+            plan_regions_overlap(*a_start, *a_end, *b_start, *b_end)
+        })
+    })
+}
+
 /// A single buffer mutation, in order, for incremental consumers (LSP
 /// `didChange`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,6 +372,30 @@ fn shift_position_after_insert(pos: Position, at: Position, text: &str) -> Posit
         return Position::new(pos.line + newlines, pos.col);
     }
     pos
+}
+
+/// Map a recorded position (in the document after a replacement) through an
+/// earlier replacement `[start, end) -> text` that is applied later while
+/// composing multi-cursor plans bottom-up.
+fn shift_position_edit(pos: &mut Position, start: Position, end: Position, text: &str) {
+    if *pos < start {
+        return;
+    }
+    if start == end {
+        *pos = shift_position_after_insert(*pos, start, text);
+        return;
+    }
+    let end_new = TextDocument::end_of_text(start, text);
+    if *pos <= end {
+        *pos = if *pos == end { end_new } else { start };
+        return;
+    }
+    if pos.line == end.line {
+        let delta = pos.col - end.col;
+        *pos = Position::new(end_new.line, end_new.col + delta);
+    } else {
+        *pos = Position::new(end_new.line + (pos.line - end.line), pos.col);
+    }
 }
 
 pub fn col_of_byte(line: &str, byte: usize) -> usize {
@@ -3316,20 +3396,17 @@ impl TextDocument {
         true
     }
 
-    /// Toggle a block comment around the selection (or at the cursor) using
-    /// the language's block-comment delimiters, matching VS Code's
-    /// BlockCommentCommand behavior. Returns false when unsupported.
-    pub fn toggle_block_comment(&mut self) -> bool {
-        let Some((start_token_raw, end_token_raw)) = self.language.block_comment() else {
-            return false;
-        };
-        if start_token_raw.is_empty() || end_token_raw.is_empty() {
-            return false;
-        }
+    fn plan_toggle_block_comment(
+        &self,
+        state: Selection,
+        start_token_raw: &str,
+        end_token_raw: &str,
+    ) -> Option<SelectionEditPlan> {
+        let state = Selection::between(self.clamp_pos(state.anchor), self.clamp_pos(state.cursor));
         let insert_space = true;
-        let (sel_start, sel_end) = self
-            .selected_range()
-            .unwrap_or_else(|| (self.cursor(), self.cursor()));
+        let (sel_start, sel_end) = state
+            .range()
+            .unwrap_or_else(|| (state.cursor, state.cursor));
         let start_line_text = self.line_owned(sel_start.line);
         let end_line_text = if sel_end.line == sel_start.line {
             start_line_text.clone()
@@ -3341,12 +3418,12 @@ impl TextDocument {
 
         let mut start_idx = find_last_token_at_or_before(
             &start_line_text,
-            &start_token_raw,
+            start_token_raw,
             sel_start.col + start_token_len,
         );
         let mut end_idx = find_first_token_from(
             &end_line_text,
-            &end_token_raw,
+            end_token_raw,
             sel_end.col.saturating_sub(end_token_len),
         );
         if let (Some(si), Some(ei)) = (start_idx, end_idx) {
@@ -3357,14 +3434,14 @@ impl TextDocument {
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                 let between_start = byte_of_col(&start_line_text, lo);
                 let between_end = byte_of_col(&start_line_text, hi);
-                if start_line_text[between_start..between_end].contains(&end_token_raw) {
+                if start_line_text[between_start..between_end].contains(end_token_raw) {
                     force_add = true;
                 }
             } else {
                 let after_start = byte_of_col(&start_line_text, si + start_token_len);
                 let before_end = byte_of_col(&end_line_text, ei);
-                if start_line_text[after_start..].contains(&end_token_raw)
-                    || end_line_text[..before_end].contains(&end_token_raw)
+                if start_line_text[after_start..].contains(end_token_raw)
+                    || end_line_text[..before_end].contains(end_token_raw)
                 {
                     force_add = true;
                 }
@@ -3378,8 +3455,8 @@ impl TextDocument {
         if let (Some(si), Some(ei)) = (start_idx, end_idx) {
             // Remove an existing comment, treating optional padding spaces as
             // part of the delimiters when present.
-            let mut start_token = start_token_raw;
-            let mut end_token = end_token_raw;
+            let mut start_token = start_token_raw.to_string();
+            let mut end_token = end_token_raw.to_string();
             let mut end_idx = ei;
             if insert_space {
                 let after_start = si + start_token_len;
@@ -3406,70 +3483,95 @@ impl TextDocument {
             let end_token_len = end_token.chars().count();
             let inner_start = Position::new(sel_start.line, si + start_token_len);
             let inner_end = Position::new(sel_end.line, end_idx);
-            let comment_start =
-                Position::new(inner_start.line, si);
+            let comment_start = Position::new(inner_start.line, si);
             let comment_end = Position::new(inner_end.line, end_idx + end_token_len);
             if inner_start >= inner_end {
-                // Continuously delete the whole empty comment.
-                self.commit(
-                    comment_start,
-                    comment_end,
-                    "",
-                    Selection::new(comment_start),
-                    Coalesce::None,
-                );
-            } else {
-                let edits = [
-                    (comment_start, inner_start, ""),
-                    (inner_end, comment_end, ""),
-                ];
-                let cursor = if inner_start.line == inner_end.line {
-                    Position::new(
-                        inner_end.line,
-                        inner_end.col.saturating_sub(start_token_len),
-                    )
-                } else {
-                    inner_end
-                };
-                self.apply_edits_atomic(
-                    &edits,
-                    Selection::between(comment_start, cursor),
-                );
+                return Some(SelectionEditPlan {
+                    edits: vec![(comment_start, comment_end, String::new())],
+                    selection_after: Selection::new(comment_start),
+                });
             }
-            return true;
+            let cursor = if inner_start.line == inner_end.line {
+                Position::new(
+                    inner_end.line,
+                    inner_end.col.saturating_sub(start_token_len),
+                )
+            } else {
+                inner_end
+            };
+            return Some(SelectionEditPlan {
+                edits: vec![
+                    (comment_start, inner_start, String::new()),
+                    (inner_end, comment_end, String::new()),
+                ],
+                selection_after: Selection::between(comment_start, cursor),
+            });
         }
 
         // No matching pair found: add a block comment.
         if sel_start == sel_end {
             let text = format!("{start_token_raw}  {end_token_raw}");
             let cursor = Self::end_of_text(sel_start, &format!("{start_token_raw} "));
-            self.commit(
-                sel_start,
-                sel_start,
-                &text,
-                Selection::new(cursor),
-                Coalesce::None,
-            );
-        } else {
-            let start_ins = if insert_space {
-                format!("{start_token_raw} ")
-            } else {
-                start_token_raw
-            };
-            let end_ins = if insert_space {
-                format!(" {end_token_raw}")
-            } else {
-                end_token_raw
-            };
-            let edits = [
-                (sel_start, sel_start, start_ins.as_str()),
-                (sel_end, sel_end, end_ins.as_str()),
-            ];
-            let anchor = Self::end_of_text(sel_start, &start_ins);
-            let cursor = shift_position_after_insert(sel_end, sel_start, &start_ins);
-            self.apply_edits_atomic(&edits, Selection::between(anchor, cursor));
+            return Some(SelectionEditPlan {
+                edits: vec![(sel_start, sel_start, text)],
+                selection_after: Selection::new(cursor),
+            });
         }
-        true
+        let start_ins = if insert_space {
+            format!("{start_token_raw} ")
+        } else {
+            start_token_raw.to_string()
+        };
+        let end_ins = if insert_space {
+            format!(" {end_token_raw}")
+        } else {
+            end_token_raw.to_string()
+        };
+        let anchor = Self::end_of_text(sel_start, &start_ins);
+        let cursor = shift_position_after_insert(sel_end, sel_start, &start_ins);
+        Some(SelectionEditPlan {
+            edits: vec![
+                (sel_start, sel_start, start_ins),
+                (sel_end, sel_end, end_ins),
+            ],
+            selection_after: Selection::between(anchor, cursor),
+        })
+    }
+
+    /// Toggle a block comment around the selection (or at the cursor) using
+    /// the language's block-comment delimiters, matching VS Code's
+    /// BlockCommentCommand behavior. Returns false when unsupported.
+    pub fn toggle_block_comment(&mut self) -> bool {
+        let Some((start_token_raw, end_token_raw)) = self.language.block_comment() else {
+            return false;
+        };
+        if start_token_raw.is_empty() || end_token_raw.is_empty() {
+            return false;
+        }
+        let plan = self.plan_toggle_block_comment(
+            self.selection,
+            &start_token_raw,
+            &end_token_raw,
+        );
+        self.apply_plan_single(plan)
+    }
+
+    /// Toggle block comments for every selection as one atomic edit.
+    pub(crate) fn toggle_block_comment_multi(&mut self, states: &mut [Selection]) -> bool {
+        let Some((start_token_raw, end_token_raw)) = self.language.block_comment() else {
+            return false;
+        };
+        if start_token_raw.is_empty() || end_token_raw.is_empty() {
+            return false;
+        }
+        let original = states.to_vec();
+        let plans: Vec<Option<SelectionEditPlan>> = original
+            .iter()
+            .map(|state| {
+                self.plan_toggle_block_comment(*state, &start_token_raw, &end_token_raw)
+            })
+            .collect();
+        self.apply_selection_plans_multi(states, plans)
     }
 
     /// Move the selected lines (or the current line) one line up or down,
@@ -3983,13 +4085,14 @@ impl TextDocument {
         self.apply_edits_atomic(&edits, selection_after)
     }
 
-    /// Range of the usual-separator word at the collapsed cursor, matching
-    /// VS Code's `getConfiguredWordAtPosition` with default word separators.
-    fn transform_word_at_cursor(&self) -> Option<(usize, usize, usize)> {
-        let line_idx = self.cursor().line.min(self.line_count().saturating_sub(1));
+    /// Range of the usual-separator word at a collapsed cursor position,
+    /// matching VS Code's `getConfiguredWordAtPosition` with default word
+    /// separators.
+    fn transform_word_at_position(&self, pos: Position) -> Option<(usize, usize, usize)> {
+        let line_idx = pos.line.min(self.line_count().saturating_sub(1));
         let line = self.line_owned(line_idx);
         let chars: Vec<char> = line.chars().collect();
-        let col = self.cursor().col.min(chars.len());
+        let col = pos.col.min(chars.len());
         let find_start = |end: usize| -> usize {
             let mut start = end;
             while start > 0 && is_transform_word_char(chars[start - 1]) {
@@ -4017,18 +4120,14 @@ impl TextDocument {
         Some((line_idx, word_start, word_end))
     }
 
-    /// Transform the selected text or the word at a collapsed cursor,
-    /// matching VS Code's `editor.action.transformTo*` case actions. Returns
-    /// true when the buffer changed.
-    pub fn transform_case(&mut self, kind: CaseTransform) -> bool {
-        let original = self.selection;
+    fn plan_transform_case(&self, state: Selection, kind: CaseTransform) -> Option<SelectionEditPlan> {
+        let original = Selection::between(self.clamp_pos(state.anchor), self.clamp_pos(state.cursor));
         let (edit_start, edit_end, source_text, is_collapsed, cursor_col) =
             if let Some((start, end)) = original.range() {
                 (start, end, self.slice(start, end), false, 0usize)
             } else {
-                let Some((line, word_start, word_end)) = self.transform_word_at_cursor() else {
-                    return false;
-                };
+                let (line, word_start, word_end) =
+                    self.transform_word_at_position(original.cursor)?;
                 let source = self.slice(
                     Position::new(line, word_start),
                     Position::new(line, word_end),
@@ -4038,12 +4137,12 @@ impl TextDocument {
                     Position::new(line, word_end),
                     source,
                     true,
-                    self.cursor().col,
+                    original.cursor.col,
                 )
             };
         let transformed = transform_case_text(kind, &source_text);
         if transformed == source_text {
-            return false;
+            return None;
         }
         let selection_after = if is_collapsed {
             let new_len = transformed.chars().count();
@@ -4063,8 +4162,32 @@ impl TextDocument {
                 Selection::between(new_end, edit_start)
             }
         };
-        let edits = [(edit_start, edit_end, transformed.as_str())];
-        self.apply_edits_atomic(&edits, selection_after)
+        Some(SelectionEditPlan {
+            edits: vec![(edit_start, edit_end, transformed)],
+            selection_after,
+        })
+    }
+
+    /// Transform the selected text or the word at a collapsed cursor,
+    /// matching VS Code's `editor.action.transformTo*` case actions. Returns
+    /// true when the buffer changed.
+    pub fn transform_case(&mut self, kind: CaseTransform) -> bool {
+        let plan = self.plan_transform_case(self.selection, kind);
+        self.apply_plan_single(plan)
+    }
+
+    /// Transform the selection/word under every cursor as one atomic edit.
+    pub(crate) fn transform_case_multi(
+        &mut self,
+        states: &mut [Selection],
+        kind: CaseTransform,
+    ) -> bool {
+        let original = states.to_vec();
+        let plans: Vec<Option<SelectionEditPlan>> = original
+            .iter()
+            .map(|state| self.plan_transform_case(*state, kind))
+            .collect();
+        self.apply_selection_plans_multi(states, plans)
     }
 
     /// Indent the selected lines (or the current line), matching VS Code's
@@ -4749,6 +4872,149 @@ impl TextDocument {
         Some(selections)
     }
 
+    /// Apply per-selection edit plans computed on the current document as one
+    /// atomic undo step. Identical plans share one edit so a shared word or
+    /// line is never transformed twice; partially overlapping plans are skipped
+    /// and their selections are tracked through the applied edits.
+    fn apply_selection_plans_multi(
+        &mut self,
+        states: &mut [Selection],
+        plans: Vec<Option<SelectionEditPlan>>,
+    ) -> bool {
+        if states.is_empty() {
+            return false;
+        }
+        let original: Vec<Selection> = states
+            .iter()
+            .map(|state| {
+                Selection::between(self.clamp_pos(state.anchor), self.clamp_pos(state.cursor))
+            })
+            .collect();
+        struct PlanGroup {
+            edits: Vec<(Position, Position, String)>,
+            results: Vec<(usize, Selection)>,
+            region_start: Position,
+            region_end: Position,
+        }
+        let mut groups: Vec<PlanGroup> = Vec::new();
+        for (index, plan) in plans.into_iter().enumerate() {
+            let Some(plan) = plan else { continue };
+            if plan.edits.is_empty() {
+                continue;
+            }
+            let region_start = plan.edits.iter().map(|edit| edit.0).min().unwrap();
+            let region_end = plan.edits.iter().map(|edit| edit.1).max().unwrap();
+            if let Some(group) = groups.iter_mut().find(|group| group.edits == plan.edits) {
+                group.results.push((index, plan.selection_after));
+                continue;
+            }
+            let overlaps = groups.iter().any(|group| {
+                plan_regions_overlap(
+                    group.region_start,
+                    group.region_end,
+                    region_start,
+                    region_end,
+                ) || plan_edits_overlap(&group.edits, &plan.edits)
+            });
+            if overlaps {
+                continue;
+            }
+            groups.push(PlanGroup {
+                edits: plan.edits,
+                results: vec![(index, plan.selection_after)],
+                region_start,
+                region_end,
+            });
+        }
+        if groups.is_empty() {
+            return false;
+        }
+        // Apply from the end of the document backward so earlier plan
+        // coordinates remain valid, then shift already-recorded results.
+        groups.sort_by_key(|group| group.region_start);
+        let mut all_spans: Vec<(usize, usize, usize)> = Vec::new();
+        for group in &groups {
+            for (start, end, text) in &group.edits {
+                all_spans.push((
+                    self.offset_of(*start),
+                    self.offset_of(*end),
+                    text.chars().count(),
+                ));
+            }
+        }
+        all_spans.sort_by_key(|&(start, end, _)| (start, end));
+        let original_offsets: Vec<(usize, usize)> = original
+            .iter()
+            .map(|state| (self.offset_of(state.anchor), self.offset_of(state.cursor)))
+            .collect();
+        let before_selection = self.selection;
+        let marker = self.undo_revision_marker();
+        let mut results: Vec<Option<Selection>> = vec![None; states.len()];
+        let mut recorded: Vec<usize> = Vec::new();
+        for group in groups.iter().rev() {
+            let refs: Vec<(Position, Position, &str)> = group
+                .edits
+                .iter()
+                .map(|(start, end, text)| (*start, *end, text.as_str()))
+                .collect();
+            if !self.apply_edits_atomic(&refs, group.results[0].1) {
+                return false;
+            }
+            for &index in &recorded {
+                if let Some(selection) = results[index].as_mut() {
+                    for (start, end, text) in group.edits.iter().rev() {
+                        shift_position_edit(&mut selection.anchor, *start, *end, text);
+                        shift_position_edit(&mut selection.cursor, *start, *end, text);
+                    }
+                }
+            }
+            for &(index, selection) in &group.results {
+                results[index] = Some(selection);
+            }
+            for &(index, _) in &group.results {
+                if !recorded.contains(&index) {
+                    recorded.push(index);
+                }
+            }
+        }
+        for (index, result) in results.iter_mut().enumerate() {
+            if result.is_some() {
+                continue;
+            }
+            let (anchor_offset, cursor_offset) = original_offsets[index];
+            let anchor =
+                self.position_of_offset(map_offset_through_edits(anchor_offset, &all_spans));
+            let cursor =
+                self.position_of_offset(map_offset_through_edits(cursor_offset, &all_spans));
+            *result = Some(Selection::between(anchor, cursor));
+        }
+        for (state, result) in states.iter_mut().zip(results) {
+            if let Some(result) = result {
+                *state = result;
+            }
+        }
+        if let Some(primary) = states.first().copied() {
+            self.selection = Selection::between(primary.anchor, primary.cursor);
+        }
+        self.merge_undo_since(marker, before_selection);
+        true
+    }
+
+    fn apply_plan_single(&mut self, plan: Option<SelectionEditPlan>) -> bool {
+        let Some(plan) = plan else {
+            return false;
+        };
+        if plan.edits.is_empty() {
+            return false;
+        }
+        let edits: Vec<(Position, Position, &str)> = plan
+            .edits
+            .iter()
+            .map(|(start, end, text)| (*start, *end, text.as_str()))
+            .collect();
+        self.apply_edits_atomic(&edits, plan.selection_after)
+    }
+
     /// Delete the lines touched by every selection as one atomic edit,
     /// matching VS Code's Delete Line action: adjacent/overlapping ranges
     /// merge, a multi-line selection ending at column 0 excludes its last
@@ -5204,36 +5470,57 @@ impl TextDocument {
         self.commit(s, e, &text, Selection::new(cursor), Coalesce::None);
     }
 
+    fn plan_insert_line(&self, state: Selection, above: bool) -> SelectionEditPlan {
+        let cursor = self.clamp_pos(state.cursor);
+        let line = cursor.line;
+        if above && line == 0 {
+            return SelectionEditPlan {
+                edits: vec![(
+                    Position::new(0, 0),
+                    Position::new(0, 0),
+                    "\n".to_string(),
+                )],
+                selection_after: Selection::new(Position::new(0, 0)),
+            };
+        }
+        let target = if above {
+            Position::new(line - 1, self.line_len(line - 1))
+        } else {
+            Position::new(line, self.line_len(line))
+        };
+        let (text, cursor) = self.newline_edit_for(target);
+        SelectionEditPlan {
+            edits: vec![(target, target, text)],
+            selection_after: Selection::new(cursor),
+        }
+    }
+
+    fn insert_line_single(&mut self, above: bool) -> bool {
+        let plan = self.plan_insert_line(self.selection, above);
+        self.apply_plan_single(Some(plan))
+    }
+
+    pub(crate) fn insert_line_multi(&mut self, states: &mut [Selection], above: bool) -> bool {
+        let original = states.to_vec();
+        let plans: Vec<Option<SelectionEditPlan>> = original
+            .iter()
+            .map(|state| Some(self.plan_insert_line(*state, above)))
+            .collect();
+        self.apply_selection_plans_multi(states, plans)
+    }
+
     /// Insert a line above the cursor line, matching VS Code's Insert Line
     /// Above command (`editor.action.insertLineBefore`). On the first line a
     /// bare newline is inserted at the top; otherwise the new line inherits
     /// the auto-indent rules of the previous line.
     pub fn insert_line_above(&mut self) -> bool {
-        let line = self.cursor().line;
-        if line == 0 {
-            self.commit(
-                Position::new(0, 0),
-                Position::new(0, 0),
-                "\n",
-                Selection::new(Position::new(0, 0)),
-                Coalesce::None,
-            );
-            return true;
-        }
-        let target = Position::new(line - 1, self.line_len(line - 1));
-        let (text, cursor) = self.newline_edit_for(target);
-        self.commit(target, target, &text, Selection::new(cursor), Coalesce::None);
-        true
+        self.insert_line_single(true)
     }
 
     /// Insert a line below the cursor line, matching VS Code's Insert Line
     /// Below command (`editor.action.insertLineAfter`).
     pub fn insert_line_below(&mut self) -> bool {
-        let line = self.cursor().line;
-        let target = Position::new(line, self.line_len(line));
-        let (text, cursor) = self.newline_edit_for(target);
-        self.commit(target, target, &text, Selection::new(cursor), Coalesce::None);
-        true
+        self.insert_line_single(false)
     }
 
     /// Compute the auto-indented newline replacement and resulting cursor for
@@ -5613,26 +5900,103 @@ impl TextDocument {
         }
     }
 
+    fn plan_copy_line_down(&self, state: Selection) -> SelectionEditPlan {
+        let original =
+            Selection::between(self.clamp_pos(state.anchor), self.clamp_pos(state.cursor));
+        let (start, end) = original.normalized();
+        let reversed = original.anchor > original.cursor;
+        let mut s_end = end;
+        if start.line < s_end.line && s_end.col == 0 {
+            s_end = Position::new(s_end.line - 1, self.line_len(s_end.line - 1));
+        }
+        let mut source_text = String::new();
+        for line in start.line..=s_end.line {
+            if line > start.line {
+                source_text.push('\n');
+            }
+            source_text.push_str(&self.line(line));
+        }
+        let block_lines = s_end.line - start.line + 1;
+        let insert_text = format!("{source_text}\n");
+        let insert_pos = Position::new(start.line, 0);
+        let new_start = Position::new(start.line + block_lines, start.col);
+        let new_end = Position::new(end.line + block_lines, end.col);
+        let selection_after = if reversed {
+            Selection::between(new_end, new_start)
+        } else {
+            Selection::between(new_start, new_end)
+        };
+        SelectionEditPlan {
+            edits: vec![(insert_pos, insert_pos, insert_text)],
+            selection_after,
+        }
+    }
+
+    fn plan_duplicate_selection(&self, state: Selection) -> SelectionEditPlan {
+        let original =
+            Selection::between(self.clamp_pos(state.anchor), self.clamp_pos(state.cursor));
+        if original.is_empty() {
+            return self.plan_copy_line_down(original);
+        }
+        let (start, end) = original.normalized();
+        let text = self.slice(start, end);
+        let after = Self::end_of_text(end, &text);
+        SelectionEditPlan {
+            edits: vec![(end, end, text)],
+            selection_after: Selection::between(end, after),
+        }
+    }
+
     /// Duplicate the current selection inline, or duplicate the current line
     /// when there is no selection, matching VS Code's Duplicate Selection
     /// command. The duplicate is left selected. Returns true when the buffer
     /// changed.
     pub fn duplicate_selection(&mut self) -> bool {
-        let original = self.selection;
-        let (start, end) = original.normalized();
-        if original.is_empty() {
-            return self.copy_lines(true);
+        let plan = self.plan_duplicate_selection(self.selection);
+        self.apply_plan_single(Some(plan))
+    }
+
+    /// Duplicate each selection inline (or each empty cursor's line) as one
+    /// atomic edit.
+    pub(crate) fn duplicate_selection_multi(&mut self, states: &mut [Selection]) -> bool {
+        let original = states.to_vec();
+        let plans: Vec<Option<SelectionEditPlan>> = original
+            .iter()
+            .map(|state| Some(self.plan_duplicate_selection(*state)))
+            .collect();
+        self.apply_selection_plans_multi(states, plans)
+    }
+
+    fn plan_transpose(&self, state: Selection) -> Option<SelectionEditPlan> {
+        if !state.is_empty() {
+            return None;
         }
-        let text = self.slice(start, end);
-        let after = Self::end_of_text(end, &text);
-        self.commit(
-            end,
-            end,
-            &text,
-            Selection::between(end, after),
-            Coalesce::None,
-        );
-        true
+        let cursor = self.clamp_pos(state.cursor);
+        let line_count = self.line_count();
+        let line_len = self.line_len(cursor.line);
+        if cursor.col >= line_len {
+            if cursor.line + 1 >= line_count {
+                return None;
+            }
+            let start = Position::new(cursor.line, cursor.col.saturating_sub(1));
+            let end = Position::new(cursor.line + 1, 0);
+            let value = self.slice(start, end);
+            let reversed: String = value.chars().rev().collect();
+            let after = Self::end_of_text(start, &reversed);
+            return Some(SelectionEditPlan {
+                edits: vec![(start, end, reversed)],
+                selection_after: Selection::new(after),
+            });
+        }
+        let start = Position::new(cursor.line, cursor.col.saturating_sub(1));
+        let end = Position::new(cursor.line, cursor.col + 1);
+        let value = self.slice(start, end);
+        let reversed: String = value.chars().rev().collect();
+        let after = Position::new(cursor.line, cursor.col + 1);
+        Some(SelectionEditPlan {
+            edits: vec![(start, end, reversed)],
+            selection_after: Selection::new(after),
+        })
     }
 
     /// Transpose the characters around the cursor, matching VS Code's
@@ -5640,45 +6004,30 @@ impl TextDocument {
     /// the previous character swaps with the following line break. Non-empty
     /// selections are ignored.
     pub fn transpose(&mut self) -> bool {
-        let original = self.selection;
-        if !original.is_empty() {
-            return false;
-        }
-        let cursor = self.clamp_pos(original.cursor);
-        let line_count = self.line_count();
-        let line_len = self.line_len(cursor.line);
-        if cursor.col >= line_len {
-            if cursor.line + 1 >= line_count {
-                return false;
-            }
-            let start = Position::new(cursor.line, cursor.col.saturating_sub(1));
-            let end = Position::new(cursor.line + 1, 0);
-            let value = self.slice(start, end);
-            let reversed: String = value.chars().rev().collect();
-            let after = Self::end_of_text(start, &reversed);
-            self.commit(start, end, &reversed, Selection::new(after), Coalesce::None);
-            return true;
-        }
-        let start = Position::new(cursor.line, cursor.col.saturating_sub(1));
-        let end = Position::new(cursor.line, cursor.col + 1);
-        let value = self.slice(start, end);
-        let reversed: String = value.chars().rev().collect();
-        let after = Position::new(cursor.line, cursor.col + 1);
-        self.commit(start, end, &reversed, Selection::new(after), Coalesce::None);
-        true
+        let plan = self.plan_transpose(self.selection);
+        self.apply_plan_single(plan)
     }
 
-    /// Delete from the start of the selected line(s) through the cursor (or
-    /// selection end), or join with the previous line at column zero, matching
-    /// VS Code's Delete All Left command. Returns true when the buffer changed.
-    pub fn delete_all_left(&mut self) -> bool {
-        let original = self.selection;
+    /// Transpose the characters around every collapsed cursor as one atomic
+    /// edit.
+    pub(crate) fn transpose_multi(&mut self, states: &mut [Selection]) -> bool {
+        let original = states.to_vec();
+        let plans: Vec<Option<SelectionEditPlan>> = original
+            .iter()
+            .map(|state| self.plan_transpose(*state))
+            .collect();
+        self.apply_selection_plans_multi(states, plans)
+    }
+
+    fn plan_delete_all_left(&self, state: Selection) -> Option<SelectionEditPlan> {
+        let original =
+            Selection::between(self.clamp_pos(state.anchor), self.clamp_pos(state.cursor));
         let (start, end) = original.normalized();
         let (edit_start, edit_end) = if !original.is_empty() {
             (Position::new(start.line, 0), end)
         } else if start.col == 0 {
             if start.line == 0 {
-                return false;
+                return None;
             }
             let prev = Position::new(start.line - 1, self.line_len(start.line - 1));
             (prev, start)
@@ -5686,24 +6035,35 @@ impl TextDocument {
             (Position::new(start.line, 0), start)
         };
         if edit_start == edit_end {
-            return false;
+            return None;
         }
-        self.commit(
-            edit_start,
-            edit_end,
-            "",
-            Selection::new(edit_start),
-            Coalesce::None,
-        );
-        true
+        Some(SelectionEditPlan {
+            edits: vec![(edit_start, edit_end, String::new())],
+            selection_after: Selection::new(edit_start),
+        })
     }
 
-    /// Delete from the cursor (or selection start) to the end of the line, or
-    /// join with the next line at line end, matching VS Code's Delete All Right
-    /// command. Non-empty selections are deleted exactly. Returns true when the
-    /// buffer changed.
-    pub fn delete_all_right(&mut self) -> bool {
-        let original = self.selection;
+    /// Delete from the start of the selected line(s) through the cursor (or
+    /// selection end), or join with the previous line at column zero, matching
+    /// VS Code's Delete All Left command. Returns true when the buffer changed.
+    pub fn delete_all_left(&mut self) -> bool {
+        let plan = self.plan_delete_all_left(self.selection);
+        self.apply_plan_single(plan)
+    }
+
+    /// Delete all left for every selection as one atomic edit.
+    pub(crate) fn delete_all_left_multi(&mut self, states: &mut [Selection]) -> bool {
+        let original = states.to_vec();
+        let plans: Vec<Option<SelectionEditPlan>> = original
+            .iter()
+            .map(|state| self.plan_delete_all_left(*state))
+            .collect();
+        self.apply_selection_plans_multi(states, plans)
+    }
+
+    fn plan_delete_all_right(&self, state: Selection) -> Option<SelectionEditPlan> {
+        let original =
+            Selection::between(self.clamp_pos(state.anchor), self.clamp_pos(state.cursor));
         let (start, end) = original.normalized();
         let (edit_start, edit_end) = if !original.is_empty() {
             (start, end)
@@ -5713,22 +6073,37 @@ impl TextDocument {
                 (start, Position::new(start.line, line_len))
             } else {
                 if start.line + 1 >= self.line_count() {
-                    return false;
+                    return None;
                 }
                 (start, Position::new(start.line + 1, 0))
             }
         };
         if edit_start == edit_end {
-            return false;
+            return None;
         }
-        self.commit(
-            edit_start,
-            edit_end,
-            "",
-            Selection::new(edit_start),
-            Coalesce::None,
-        );
-        true
+        Some(SelectionEditPlan {
+            edits: vec![(edit_start, edit_end, String::new())],
+            selection_after: Selection::new(edit_start),
+        })
+    }
+
+    /// Delete from the cursor (or selection start) to the end of the line, or
+    /// join with the next line at line end, matching VS Code's Delete All Right
+    /// command. Non-empty selections are deleted exactly. Returns true when the
+    /// buffer changed.
+    pub fn delete_all_right(&mut self) -> bool {
+        let plan = self.plan_delete_all_right(self.selection);
+        self.apply_plan_single(plan)
+    }
+
+    /// Delete all right for every selection as one atomic edit.
+    pub(crate) fn delete_all_right_multi(&mut self, states: &mut [Selection]) -> bool {
+        let original = states.to_vec();
+        let plans: Vec<Option<SelectionEditPlan>> = original
+            .iter()
+            .map(|state| self.plan_delete_all_right(*state))
+            .collect();
+        self.apply_selection_plans_multi(states, plans)
     }
 
     /// Tab: indent the selected lines, or insert spaces at the cursor.
@@ -7079,6 +7454,247 @@ mod tests {
                 Selection::new(Position::new(2, 0)),
             ]
         );
+    }
+
+    #[test]
+    fn insert_line_multi_inserts_around_every_cursor_atomically() {
+        let mut d = TextDocument::from_text(
+            Some(PathBuf::from("a.rs")),
+            "let a = 1;\nlet b = 2;\n",
+        );
+        let mut states = vec![
+            Selection::new(Position::new(0, 3)),
+            Selection::new(Position::new(1, 3)),
+        ];
+        d.set_selection(states[0].anchor, states[0].cursor);
+        assert!(d.insert_line_multi(&mut states, false));
+        assert_eq!(d.text(), "let a = 1;\n\nlet b = 2;\n\n");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(1, 0)),
+                Selection::new(Position::new(3, 0)),
+            ]
+        );
+        assert!(d.undo());
+        assert_eq!(d.text(), "let a = 1;\nlet b = 2;\n");
+        assert_eq!(d.selection, Selection::new(Position::new(0, 3)));
+
+        // Inserting above the first line and a later line keeps each cursor on
+        // the line it inserted.
+        let mut above = doc("a\nb");
+        let mut states = vec![
+            Selection::new(Position::new(0, 0)),
+            Selection::new(Position::new(1, 0)),
+        ];
+        above.set_selection(states[0].anchor, states[0].cursor);
+        assert!(above.insert_line_multi(&mut states, true));
+        assert_eq!(above.text(), "\na\n\nb");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(0, 0)),
+                Selection::new(Position::new(2, 0)),
+            ]
+        );
+
+        // Two cursors on the same line share one inserted line.
+        let mut shared = doc("foo\nbar");
+        let mut states = vec![
+            Selection::new(Position::new(1, 1)),
+            Selection::new(Position::new(1, 3)),
+        ];
+        assert!(shared.insert_line_multi(&mut states, true));
+        assert_eq!(shared.text(), "foo\n\nbar");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(1, 0)),
+                Selection::new(Position::new(1, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_selection_multi_duplicates_each_range_and_empty_line() {
+        let mut d = doc("foo bar foo bar");
+        let mut states = vec![
+            Selection::between(Position::new(0, 0), Position::new(0, 3)),
+            Selection::between(Position::new(0, 8), Position::new(0, 11)),
+        ];
+        d.set_selection(states[0].anchor, states[0].cursor);
+        assert!(d.duplicate_selection_multi(&mut states));
+        assert_eq!(d.text(), "foofoo bar foofoo bar");
+        assert_eq!(
+            states,
+            vec![
+                Selection::between(Position::new(0, 3), Position::new(0, 6)),
+                Selection::between(Position::new(0, 14), Position::new(0, 17)),
+            ]
+        );
+        assert!(d.undo());
+        assert_eq!(d.text(), "foo bar foo bar");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 3))
+        );
+
+        // Empty cursors duplicate their lines below.
+        let mut lines = doc("a\nb\nc");
+        let mut states = vec![
+            Selection::new(Position::new(0, 0)),
+            Selection::new(Position::new(2, 0)),
+        ];
+        assert!(lines.duplicate_selection_multi(&mut states));
+        assert_eq!(lines.text(), "a\na\nb\nc\nc");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(1, 0)),
+                Selection::new(Position::new(4, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn transpose_multi_transposes_each_cursor_and_skips_overlap() {
+        let mut d = doc("ab\ncd");
+        let mut states = vec![
+            Selection::new(Position::new(0, 1)),
+            Selection::new(Position::new(1, 1)),
+        ];
+        d.set_selection(states[0].anchor, states[0].cursor);
+        assert!(d.transpose_multi(&mut states));
+        assert_eq!(d.text(), "ba\ndc");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(0, 2)),
+                Selection::new(Position::new(1, 2)),
+            ]
+        );
+
+        let mut overlap = doc("abc");
+        let mut states = vec![
+            Selection::new(Position::new(0, 1)),
+            Selection::new(Position::new(0, 2)),
+        ];
+        assert!(overlap.transpose_multi(&mut states));
+        assert_eq!(overlap.text(), "bac");
+        assert_eq!(states[1], Selection::new(Position::new(0, 2)));
+    }
+
+    #[test]
+    fn delete_all_left_and_right_multi_edit_every_selection() {
+        let mut left = doc("one\ntwo\nthree");
+        let mut states = vec![
+            Selection::new(Position::new(0, 2)),
+            Selection::new(Position::new(2, 3)),
+        ];
+        left.set_selection(states[0].anchor, states[0].cursor);
+        assert!(left.delete_all_left_multi(&mut states));
+        assert_eq!(left.text(), "e\ntwo\nee");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(0, 0)),
+                Selection::new(Position::new(2, 0)),
+            ]
+        );
+        assert!(left.undo());
+        assert_eq!(left.text(), "one\ntwo\nthree");
+
+        let mut right = doc("one\ntwo\nthree");
+        let mut states = vec![
+            Selection::new(Position::new(0, 1)),
+            Selection::new(Position::new(1, 1)),
+        ];
+        right.set_selection(states[0].anchor, states[0].cursor);
+        assert!(right.delete_all_right_multi(&mut states));
+        assert_eq!(right.text(), "o\nt\nthree");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(0, 1)),
+                Selection::new(Position::new(1, 1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn transform_case_multi_shares_words_and_keeps_each_cursor() {
+        let mut d = doc("foo foo foo");
+        let mut states = vec![
+            Selection::new(Position::new(0, 1)),
+            Selection::new(Position::new(0, 5)),
+        ];
+        d.set_selection(states[0].anchor, states[0].cursor);
+        assert!(d.transform_case_multi(&mut states, CaseTransform::Upper));
+        assert_eq!(d.text(), "FOO FOO foo");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(0, 1)),
+                Selection::new(Position::new(0, 5)),
+            ]
+        );
+        assert!(d.undo());
+        assert_eq!(d.text(), "foo foo foo");
+
+        // Two cursors inside the same word transform it once and both map.
+        let mut shared = doc("foo");
+        let mut states = vec![
+            Selection::new(Position::new(0, 1)),
+            Selection::new(Position::new(0, 2)),
+        ];
+        assert!(shared.transform_case_multi(&mut states, CaseTransform::Upper));
+        assert_eq!(shared.text(), "FOO");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(0, 1)),
+                Selection::new(Position::new(0, 2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn toggle_block_comment_multi_adds_and_removes_each_selection() {
+        let mut d = TextDocument::from_text(
+            Some(PathBuf::from("a.rs")),
+            "alpha beta\ngamma delta",
+        );
+        let mut states = vec![
+            Selection::between(Position::new(0, 0), Position::new(0, 5)),
+            Selection::between(Position::new(1, 6), Position::new(1, 11)),
+        ];
+        d.set_selection(states[0].anchor, states[0].cursor);
+        assert!(d.toggle_block_comment_multi(&mut states));
+        assert_eq!(d.text(), "/* alpha */ beta\ngamma /* delta */");
+        assert_eq!(
+            states,
+            vec![
+                Selection::between(Position::new(0, 3), Position::new(0, 8)),
+                Selection::between(Position::new(1, 9), Position::new(1, 14)),
+            ]
+        );
+        assert!(d.undo());
+        assert_eq!(d.text(), "alpha beta\ngamma delta");
+
+        assert!(d.redo());
+        assert!(d.toggle_block_comment_multi(&mut states));
+        assert_eq!(d.text(), "alpha beta\ngamma delta");
+        assert_eq!(
+            states,
+            vec![
+                Selection::between(Position::new(0, 0), Position::new(0, 5)),
+                Selection::between(Position::new(1, 6), Position::new(1, 11)),
+            ]
+        );
+
+        let mut plain = doc("hello");
+        let mut states = [Selection::new(Position::new(0, 1))];
+        assert!(!plain.toggle_block_comment_multi(&mut states));
     }
 
     #[test]
