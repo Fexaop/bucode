@@ -2224,6 +2224,9 @@ impl Workbench {
             }
             return;
         }
+        let show_toast = self
+            .notification_center
+            .should_show_toast(super::EXTENSION_NOTIFICATION_SOURCE, level);
         self.notification_counter = self.notification_counter.wrapping_add(1);
         let id = self.notification_counter;
         self.record_notification(
@@ -2235,6 +2238,12 @@ impl Workbench {
             super::EXTENSION_NOTIFICATION_SOURCE,
             actions.clone(),
         );
+        if !show_toast {
+            if let Some(request_id) = request_id {
+                self.respond_ext_ui(request_id, Value::Null);
+            }
+            return;
+        }
         self.notifications.push(ExtToastNotification {
             id,
             request_id,
@@ -2281,6 +2290,10 @@ impl Workbench {
             self.respond_ext_ui(notification.request_id, Value::Null);
             return;
         }
+        let show_toast = self.notification_center.should_show_toast(
+            super::EXTENSION_NOTIFICATION_SOURCE,
+            &notification.level,
+        );
         self.notification_counter = self.notification_counter.wrapping_add(1);
         let id = self.notification_counter;
         let actions: Vec<String> = notification
@@ -2303,6 +2316,10 @@ impl Workbench {
             super::EXTENSION_NOTIFICATION_SOURCE,
             actions,
         );
+        if !show_toast {
+            self.respond_ext_ui(notification.request_id, Value::Null);
+            return;
+        }
         self.ext_notifications.push(notification);
         while self.ext_notifications.len() > EXT_NOTIFICATION_LIMIT {
             let dropped = self.ext_notifications.remove(0);

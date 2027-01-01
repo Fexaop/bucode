@@ -7846,6 +7846,10 @@ html, body {
   gap: 4px;
 }
 
+.status-notifications.dnd {
+  opacity: 0.65;
+}
+
 .status-notification-badge {
   min-width: 14px;
   padding: 0 4px;

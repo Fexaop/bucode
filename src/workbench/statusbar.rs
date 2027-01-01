@@ -561,10 +561,19 @@ impl Workbench {
             }
         }
         let unread = self.notification_center.unread;
+        let dnd = self.notification_center.do_not_disturb;
         let mut bell = div()
             .id("status-notifications")
-            .class("status-item status-core status-notifications")
-            .title("Notifications")
+            .class(if dnd {
+                "status-item status-core status-notifications dnd"
+            } else {
+                "status-item status-core status-notifications"
+            })
+            .title(if dnd {
+                "Notifications (Do Not Disturb)"
+            } else {
+                "Notifications"
+            })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_notification_center();
                 cx.notify();

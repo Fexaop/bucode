@@ -39,6 +39,7 @@ Every ID in `src/model/commands.rs` (`COMMANDS`) is listed below by group.
 **Go** — `editor.action.marker.nextInFiles`, `editor.action.marker.prevInFiles`, `editor.goto_parent_fold`, `editor.goto_previous_fold`, `editor.goto_next_fold`, `go.back`, `go.forward`, `go.definition`, `go.symbol`, `go.workspace_symbol`, `go.to_line`, `editor.action.jumpToBracket`, `go.line_start`, `go.line_end`, `editor.showCallHierarchy`, `editor.showIncomingCalls`, `editor.showOutgoingCalls`, `editor.showTypeHierarchy`, `editor.showSupertypes`, `editor.showSubtypes`
 **Run** — `run.start`, `debug.open`, `debug.select_configuration`, `debug.add_watch`, `debug.open_launch`, `debug.create_launch`, `debug.add_inline_breakpoint`, `debug.remove_all_breakpoints`, `run.run_without_debugging`, `run.stop`, `run.restart`, `debug.continue`, `debug.toggle_breakpoint`, `debug.step_over`, `debug.step_into`, `debug.step_out`, `debug.pause`
 **Extensions** — `extensions.install_vsix`
+**Notifications** — `notifications.show_list`, `notifications.hide_list`, `notifications.clear_all`, `notifications.toggle_do_not_disturb`, `notifications.toggle_do_not_disturb_by_source`
 **Preferences** — `preferences.open_settings`, `preferences.open_settings_ui`, `preferences.open_workspace_settings`, `preferences.open_keybindings_ui`, `preferences.open_keybindings`, `preferences.color_theme`, `preferences.icon_theme`
 **Source control** — `git.refresh`, `git.fetch`, `git.pull`, `git.push`, `git.stash`, `git.stash_apply`, `git.stash_pop`, `git.stash_drop`, `git.create_branch`, `git.checkout`, `git.merge`, `git.merge_abort`, `git.rebase`, `git.rebase_continue`, `git.rebase_skip`, `git.rebase_abort`
 **Terminal** — `terminal.toggle`, `terminal.new`, `terminal.new_with_profile`, `terminal.select_default_profile`, `terminal.find`
@@ -107,6 +108,11 @@ keybindings, menus, and extension command references.
 | `workbench.view.scm` | `view.source_control` | implemented |
 | `workbench.view.extensions` | `view.extensions` | implemented |
 | `workbench.view.debug`, `debug.openView` | `debug.open` | implemented |
+| `notifications.showList` | `notifications.show_list` | implemented |
+| `notifications.hideList` | `notifications.hide_list` | implemented |
+| `notifications.clearAll` | `notifications.clear_all` | implemented |
+| `notifications.toggleDoNotDisturbMode` | `notifications.toggle_do_not_disturb` | implemented |
+| `notifications.toggleDoNotDisturbModeBySource` | `notifications.toggle_do_not_disturb_by_source` | implemented |
 | `workbench.action.openSettings`, `workbench.action.openGlobalSettings` | `preferences.open_settings_ui` | implemented |
 | `workbench.action.openSettingsJson` | `preferences.open_settings` | implemented |
 | `workbench.action.openWorkspaceSettings` | `preferences.open_workspace_settings` | implemented |
@@ -340,7 +346,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Workspace search and replace | implemented | Filters, include/exclude, regex/whole-word/preserve-case, background replace, atomic writes. |
 | Search editor | gap | Workspace search only; no dedicated search editor. |
 | Quick input / palette / confirm dialogs | partial | Single/multi pick, extension pick/input, confirm flows; shared single-line editing with cursor/selection/word motion and deletion; full VS Code QuickPick events/buttons and input validation partial. |
-| Notifications | partial | Severity, actions, dedupe, notification center history with severity filter/clear/read state, persisted do-not-show-again, source labels, notification-location progress toasts with cancellation; per-toast timers/settings and source attribution for extension API messages gaps. |
+| Notifications | partial | Severity, actions, dedupe, notification center history with severity filter/clear/read state, persisted do-not-show-again, source labels, global and per-source Do Not Disturb (errors always shown, persisted), notification commands and source picker, notification-location progress toasts with cancellation; per-toast timers/settings and source attribution for extension API messages gaps. |
 | Output channels | partial | Separate bounded per-channel buffers with selector, extension append/clear/show selection, per-channel filter/level/timestamp/word-wrap/scroll-lock state, clear, and channel removal; extension-driven disposal events remain a gap. |
 | Source control | partial | Core git CLI flows: statuses, staging, commit, branches, branch create/checkout/merge/rebase with continue/skip/abort and in-progress operation state, stash push/apply/pop/drop (indexed), diff preview, SCM menus and `Git:` palette commands; partial staging, multi-repo, and conflict editor integration gaps. |
 | Debug | partial | Primary session plus compounds, breakpoints, variables, watch, console, exceptionInfo/loadedSources and capabilities events; remaining reverse requests and settings UI gaps. |

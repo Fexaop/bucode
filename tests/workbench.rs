@@ -4039,6 +4039,153 @@ fn notification_center_history_filter_suppression_persistence_and_progress() {
 }
 
 #[test]
+fn notification_do_not_disturb_commands_source_picker_and_persistence() {
+    use bucode::workbench::{Overlay, PaletteMode};
+
+    let dir = temp_dir("notifications-dnd");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("notifications-dnd");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let click = |cx: &mut App, id: &str| {
+            let b = cx
+                .element_bounds(w, id)
+                .unwrap_or_else(|| panic!("missing element {id}"));
+            cx.simulate_click(
+                w,
+                b.origin.x + b.size.width / 2.0,
+                b.origin.y + b.size.height / 2.0,
+            );
+        };
+
+        // Register Core and Git sources and open the center via VS Code alias.
+        h.update(cx, |wb, window, cx| {
+            assert!(wb.show_notification("info", "Core ready", "Core").is_some());
+            assert!(wb.show_notification("warning", "Git warning", "Git").is_some());
+            assert!(wb.show_notification("error", "Git error", "Git").is_some());
+            assert_eq!(wb.notifications.len(), 3);
+            wb.execute_command("notifications.showList", window, cx);
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.notification_center.open);
+            assert_eq!(wb.notification_center.unread, 0);
+        }
+        assert!(cx.element_bounds(w, "notification-center").is_some());
+
+        // The center header toggles global Do Not Disturb, which persists.
+        click(cx, "notification-center-dnd");
+        cx.draw(w);
+        assert!(wb(&h, cx).notification_center.do_not_disturb);
+        h.update(cx, |wb, _, cx| {
+            let before = wb.notifications.len();
+            let info = wb
+                .show_notification("info", "Muted info", "Core")
+                .expect("recorded despite DND");
+            assert!(wb.notification_center.record(info).is_some());
+            let warning = wb
+                .show_notification("warning", "Muted warning", "Git")
+                .expect("recorded despite DND");
+            assert!(wb.notification_center.record(warning).is_some());
+            assert_eq!(wb.notifications.len(), before, "non-errors must not toast");
+            let error = wb
+                .show_notification("error", "Visible error", "Core")
+                .expect("errors bypass DND");
+            assert!(wb.notification_center.record(error).is_some());
+            assert_eq!(wb.notifications.len(), before + 1);
+            assert!(wb.notifications.iter().any(|note| note.text == "Visible error"));
+            cx.notify();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("notifications.hideList", window, cx);
+        })
+        .unwrap();
+        assert!(!wb(&h, cx).notification_center.open);
+
+        // Toggle global DND off, then toggle per-source DND through the picker.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("notifications.toggleDoNotDisturbMode", window, cx);
+        })
+        .unwrap();
+        assert!(!wb(&h, cx).notification_center.do_not_disturb);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("notifications.toggleDoNotDisturbModeBySource", window, cx);
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Palette(state) => {
+                    assert_eq!(state.mode, PaletteMode::NotificationSources);
+                    let labels: Vec<&str> = state
+                        .items
+                        .iter()
+                        .map(|item| item.label.as_str())
+                        .collect();
+                    assert!(labels.contains(&"Core"), "labels: {labels:?}");
+                    assert!(labels.contains(&"Git"), "labels: {labels:?}");
+                }
+                other => panic!("expected notification source picker, got {other:?}"),
+            }
+        }
+        type_str(cx, w, "Git");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(wb(&h, cx).notification_center.source_do_not_disturb("Git"));
+        assert!(wb(&h, cx)
+            .status_message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("errors only")));
+
+        // Git info toasts are muted while Core and Git errors still toast.
+        h.update(cx, |wb, _, cx| {
+            let before = wb.notifications.len();
+            assert!(wb.show_notification("info", "Git info muted", "Git").is_some());
+            assert_eq!(wb.notifications.len(), before);
+            assert!(!wb.notifications.iter().any(|note| note.text == "Git info muted"));
+            assert!(wb.show_notification("info", "Core info shown", "Core").is_some());
+            assert!(wb.notifications.iter().any(|note| note.text == "Core info shown"));
+            assert!(wb.show_notification("error", "Git error shown", "Git").is_some());
+            assert!(wb.notifications.iter().any(|note| note.text == "Git error shown"));
+            cx.notify();
+        });
+
+        // Persist DND state and clear-all command behavior across reloads.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("notifications.toggleDoNotDisturbMode", window, cx);
+            wb.execute_command("notifications.clearAll", window, cx);
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.notification_center.do_not_disturb);
+            assert!(wb.notification_center.records.is_empty());
+            assert_eq!(wb.notification_center.unread, 0);
+            assert!(wb.notifications.is_empty());
+        }
+        let state_path = bucode::workbench::notifications_state_path(&cfg);
+        let state = std::fs::read_to_string(&state_path).expect("notification state file");
+        assert!(state.contains("\"doNotDisturbMode\": true"), "{state}");
+        assert!(state.contains("\"Git\": true"), "{state}");
+        let h2 = open_with_config(cx, Some(&file), &cfg);
+        assert!(wb(&h2, cx).notification_center.do_not_disturb);
+        assert!(wb(&h2, cx).notification_center.source_do_not_disturb("Git"));
+        assert!(!wb(&h2, cx).notification_center.source_do_not_disturb("Core"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn watcher_reloads_tree_and_external_file() {
     let dir = temp_dir("watch");
     let file = dir.join("a.txt");
