@@ -1153,6 +1153,50 @@ pub enum Language {
 }
 
 impl Language {
+    /// Built-in languages in the order shown by the language picker.
+    pub const BUILTINS: [Language; 23] = [
+        Language::Plain,
+        Language::Rust,
+        Language::Python,
+        Language::JavaScript,
+        Language::TypeScript,
+        Language::Json,
+        Language::Toml,
+        Language::Yaml,
+        Language::Markdown,
+        Language::C,
+        Language::Cpp,
+        Language::Go,
+        Language::Java,
+        Language::Html,
+        Language::Css,
+        Language::Shell,
+        Language::Ruby,
+        Language::Php,
+        Language::Sql,
+        Language::Lua,
+        Language::CSharp,
+        Language::Swift,
+        Language::Xml,
+    ];
+
+    /// Every selectable language: built-ins followed by extension-contributed
+    /// languages currently registered.
+    pub fn all() -> Vec<Language> {
+        let mut out = Self::BUILTINS.to_vec();
+        let reg = LANGUAGE_REGISTRY
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        out.extend((0..reg.custom.len() as u32).map(Language::Custom));
+        out
+    }
+
+    /// Stable identifier suitable for session metadata; `plaintext` is the
+    /// VS Code id for the plain-text language.
+    pub fn id(self) -> &'static str {
+        self.lsp_id().unwrap_or("plaintext")
+    }
+
     fn builtin_from_path(path: &Path) -> Option<Language> {
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let dockerfile = file_name.eq_ignore_ascii_case("dockerfile")
@@ -1306,17 +1350,25 @@ impl Language {
     }
 
     pub fn from_id(id: &str) -> Language {
+        Self::from_id_exact(id).unwrap_or(Language::Plain)
+    }
+
+    /// Resolve a known language id without falling back to plain text, so
+    /// stale or extension-specific ids from session metadata can be ignored.
+    pub fn from_id_exact(id: &str) -> Option<Language> {
         let lower = id.trim().to_lowercase();
+        if lower == "plaintext" || lower == "plain" {
+            return Some(Language::Plain);
+        }
         if let Some(builtin) = Self::builtin_from_id(&lower) {
-            return builtin;
+            return Some(builtin);
         }
         let reg = LANGUAGE_REGISTRY
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(&idx) = reg.by_id.get(&lower) {
-            return Language::Custom(idx);
-        }
-        Language::Plain
+        reg.by_id
+            .get(&lower)
+            .map(|&idx| Language::Custom(idx))
     }
 
     pub fn name(self) -> &'static str {

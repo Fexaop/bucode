@@ -52,8 +52,8 @@ pub use output::{
 
 use crate::model::commands::{CommandGroup, canonical_command_id};
 use crate::model::document::{
-    CaseTransform, DocumentChange, FindMatch, LineCommentMode, Position, Selection, TextDocument,
-    display_col, raw_col_for_display,
+    CaseTransform, DocumentChange, Encoding, Eol, FindMatch, LineCommentMode, Position, Selection,
+    TextDocument, display_col, raw_col_for_display,
 };
 use crate::model::extension_state::ExtensionState;
 use crate::model::git::GitStatus;
@@ -446,7 +446,38 @@ struct UserKeybindingRaw {
 
 /// Restored session metadata for a document whose contents are still loading
 /// on the background hydration thread.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
+struct DocFormatMeta {
+    eol: Option<Eol>,
+    encoding: Option<Encoding>,
+    language: Option<Language>,
+}
+
+impl DocFormatMeta {
+    fn from_session(file: &SessionFile) -> Self {
+        DocFormatMeta {
+            eol: file.eol.as_deref().and_then(Eol::parse),
+            encoding: file.encoding.as_deref().and_then(Encoding::parse),
+            language: file.language.as_deref().and_then(Language::from_id_exact),
+        }
+    }
+
+    /// Apply restored metadata without marking the buffer dirty.
+    fn apply_to(self, doc: &mut TextDocument) {
+        if self.eol.is_some() || self.encoding.is_some() {
+            doc.restore_format(
+                self.eol.unwrap_or(doc.eol),
+                self.encoding.unwrap_or(doc.encoding),
+            );
+        }
+        if let Some(language) = self.language {
+            // Preserve the explicit flag even when the id matches the
+            // path-detected language.
+            doc.set_language_override(language);
+        }
+    }
+}
+
 struct DeferredDoc {
     path: PathBuf,
     anchor: Position,
@@ -456,6 +487,7 @@ struct DeferredDoc {
     folds: Vec<usize>,
     /// Hot-exit backup to read instead of the on-disk file, if restored dirty.
     backup_path: Option<PathBuf>,
+    format: DocFormatMeta,
 }
 
 /// Maximum number of recently closed editors available to Reopen Closed Editor.
@@ -1259,6 +1291,9 @@ pub enum PaletteMode {
     DebugConfigs,
     DebugInputPick,
     ReopenWith,
+    Encoding,
+    Eol,
+    Language,
     QuickPick,
 }
 
@@ -1384,6 +1419,9 @@ pub enum PalettePayload {
         path: PathBuf,
         view_type: String,
     },
+    Encoding(crate::model::document::Encoding),
+    Eol(crate::model::document::Eol),
+    Language(Language),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3398,6 +3436,72 @@ impl Workbench {
         self.docs.get_mut(i)
     }
 
+    /// Change the active document's save encoding from the status bar picker.
+    pub(super) fn change_active_encoding(&mut self, encoding: Encoding) {
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
+        open.doc.set_encoding(encoding);
+        let label = open.doc.encoding.label();
+        self.status_message = Some(format!("Encoding: {label}"));
+        self.schedule_session_save();
+    }
+
+    /// Change the active document's save line-ending sequence from the status
+    /// bar picker.
+    pub(super) fn change_active_eol(&mut self, eol: Eol) {
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
+        open.doc.set_eol(eol);
+        let label = open.doc.eol.label();
+        self.status_message = Some(format!("End of Line: {label}"));
+        self.schedule_session_save();
+    }
+
+    /// Change the active document's language mode from the status bar picker,
+    /// restarting LSP documentation for the new language and refreshing the
+    /// extension host document language.
+    pub(super) fn change_active_language(&mut self, language: Language) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let Some(open) = self.docs.get(idx) else {
+            return;
+        };
+        let old = open.doc.language;
+        if old == language {
+            return;
+        }
+        let path = open.doc.path.clone();
+        if let Some(path) = path.as_deref() {
+            self.lsp_did_close(path, old);
+            if self.ext_open_docs.contains_key(path) {
+                if let Some(host) = self.exthost.clone() {
+                    if host.did_close(path.to_path_buf()) {
+                        self.ext_open_docs.remove(path);
+                    }
+                }
+            }
+        }
+        if let Some(open) = self.docs.get_mut(idx) {
+            open.doc.set_language_override(language);
+            open.minimap = None;
+            open.fold_ranges.clear();
+            open.folds.clear();
+            open.fold_ranges_version = None;
+            open.provider_fold_ranges.clear();
+            open.provider_fold_ranges_version = None;
+        }
+        if path.is_some() {
+            self.lsp_did_open(idx);
+        }
+        self.sync_exthost_documents();
+        let name = language.name();
+        self.status_message = Some(format!("Language Mode: {name}"));
+        self.schedule_session_save();
+    }
+
     // ---- deferred session restore -----------------------------------------
 
     fn forget_deferred_doc(&mut self, idx: usize) {
@@ -3415,6 +3519,7 @@ impl Workbench {
         scroll_y: f32,
         folds: Vec<usize>,
         backup_path: Option<PathBuf>,
+        format: DocFormatMeta,
     ) -> OpenDoc {
         let token = self.next_deferred_token;
         self.next_deferred_token = self.next_deferred_token.wrapping_add(1);
@@ -3428,6 +3533,7 @@ impl Workbench {
                 scroll_y,
                 folds: folds.clone(),
                 backup_path,
+                format,
             },
         );
         let mut open = OpenDoc::placeholder(path.to_path_buf(), token, scroll_x, scroll_y);
@@ -3476,6 +3582,11 @@ impl Workbench {
         if lsp_active {
             self.lsp_did_close(&meta.path, lang);
         }
+        let mut doc = doc;
+        meta.format.apply_to(&mut doc);
+        let lang = doc.language;
+        let lsp_active_after = self.lsp_clients.contains_key(&lang);
+        let lsp_active = lsp_active || lsp_active_after;
         if self.ext_open_docs.contains_key(&meta.path) {
             if let Some(host) = &self.exthost {
                 host.did_close(meta.path.clone());
@@ -7640,6 +7751,21 @@ impl Workbench {
                 self.add_cursor_vertical(1)
             }
             "go.to_line" => self.open_input(InputPurpose::GoToLine, "Go to Line/Column", ""),
+            "files.change_encoding" => {
+                if self.active.is_some() {
+                    self.open_palette(PaletteMode::Encoding);
+                }
+            }
+            "files.change_eol" => {
+                if self.active.is_some() {
+                    self.open_palette(PaletteMode::Eol);
+                }
+            }
+            "editor.change_language_mode" => {
+                if self.active.is_some() {
+                    self.open_palette(PaletteMode::Language);
+                }
+            }
             "go.line_start" => self.editor_motion(crate::model::document::Motion::Home, false),
             "go.line_end" => self.editor_motion(crate::model::document::Motion::End, false),
             "editor.action.jumpToBracket" => self.jump_to_bracket(),
@@ -10271,6 +10397,20 @@ impl Workbench {
             } else {
                 None
             };
+            let (eol, encoding, language) = match deferred {
+                Some(meta) => (
+                    meta.format.eol.unwrap_or(open.doc.eol),
+                    meta.format.encoding.unwrap_or(open.doc.encoding),
+                    meta.format.language.map(|lang| lang.id().to_string()),
+                ),
+                None => (
+                    open.doc.eol,
+                    open.doc.encoding,
+                    open.doc
+                        .has_explicit_language()
+                        .then(|| open.doc.language.id().to_string()),
+                ),
+            };
             files.push(SessionFile {
                 path,
                 untitled: open.untitled.clone(),
@@ -10284,6 +10424,9 @@ impl Workbench {
                 scroll_x,
                 scroll_y,
                 folds,
+                language,
+                eol: Some(eol.label().to_string()),
+                encoding: Some(encoding.label().to_string()),
             });
         }
         let debug_source_breakpoints = self
@@ -10531,7 +10674,8 @@ impl Workbench {
                 };
                 let backup = entry.backup.clone();
                 match load_restored_document(&path, backup.as_deref()) {
-                    Ok(doc) => {
+                    Ok(mut doc) => {
+                        DocFormatMeta::from_session(entry.file).apply_to(&mut doc);
                         active_doc = Some(doc);
                         break;
                     }
@@ -10573,6 +10717,7 @@ impl Workbench {
                                     scroll_y,
                                     folds,
                                     entry.backup.clone(),
+                                    DocFormatMeta::from_session(file),
                                 )
                             }
                         } else {
@@ -10584,11 +10729,13 @@ impl Workbench {
                                 scroll_y,
                                 folds,
                                 entry.backup.clone(),
+                                DocFormatMeta::from_session(file),
                             )
                         }
                     } else if let Some(name) = &file.untitled {
                         let text = file.text.as_deref().unwrap_or("");
                         let mut doc = TextDocument::from_text(None, text);
+                        DocFormatMeta::from_session(file).apply_to(&mut doc);
                         if file.dirty || !text.is_empty() {
                             doc.dirty = true;
                         }
@@ -11515,6 +11662,9 @@ mod tests {
             scroll_x: 0.0,
             scroll_y: 0.0,
             folds: Vec::new(),
+            language: None,
+            eol: None,
+            encoding: None,
         }
     }
 

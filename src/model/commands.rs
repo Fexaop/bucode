@@ -73,7 +73,13 @@ impl Command {
     /// such as Reopen Editor With are excluded, matching VS Code's menu
     /// registrations.
     pub fn in_menu_bar(&self) -> bool {
-        !matches!(self.id, "file.reopen_with")
+        !matches!(
+            self.id,
+            "file.reopen_with"
+                | "files.change_encoding"
+                | "files.change_eol"
+                | "editor.change_language_mode"
+        )
     }
 }
 
@@ -172,6 +178,24 @@ pub const COMMANDS: &[Command] = &[
         id: "file.reopen_with",
         title: "Reopen Editor With...",
         group: CommandGroup::View,
+        keybinding: None,
+    },
+    Command {
+        id: "files.change_encoding",
+        title: "Change File Encoding",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
+        id: "files.change_eol",
+        title: "Change End of Line Sequence",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.change_language_mode",
+        title: "Change Language Mode",
+        group: CommandGroup::Edit,
         keybinding: None,
     },
     Command {
@@ -1671,6 +1695,9 @@ pub fn canonical_command_id(id: &str) -> &str {
         "workbench.action.gotoSymbol" | "editor.action.quickOutline" => "go.symbol",
         "workbench.action.showAllSymbols" => "go.workspace_symbol",
         "workbench.action.gotoLine" | "editor.action.gotoLine" => "go.to_line",
+        "workbench.action.editor.changeLanguageMode" => "editor.change_language_mode",
+        "workbench.action.editor.changeEncoding" => "files.change_encoding",
+        "workbench.action.editor.changeEOL" => "files.change_eol",
         "editor.action.findReferences"
         | "editor.action.goToReferences"
         | "editor.action.referenceSearch.trigger" => "editor.references",
