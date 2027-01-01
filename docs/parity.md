@@ -272,6 +272,8 @@ scope's `"[lang]"` block (with a removable language chip).
 | `editor.lineNumbers` | `lineNumbers`, `line_numbers` | `true` | user, workspace | implemented |
 | `breadcrumbs.enabled` | `breadcrumbs` | `true` | user, workspace | implemented |
 | `workbench.statusBar.visible` | — | `true` | user, workspace | implemented |
+| `workbench.notifications.position` | — | `"bottom-right"` | user, workspace | implemented |
+| `workbench.notifications.showInTitleBar` | — | `true` | user, workspace | implemented |
 | `workbench.activityBar.visible` | `activityBar.visible` | `true` | user, workspace | implemented |
 | `workbench.activityBar.location` | — | visible (unset) | user, workspace | implemented |
 | `window.menuBarVisibility` | — | `"classic"` | user, workspace | implemented |
@@ -340,7 +342,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Workspace search and replace | implemented | Filters, include/exclude, regex/whole-word/preserve-case, background replace, atomic writes. |
 | Search editor | gap | Workspace search only; no dedicated search editor. |
 | Quick input / palette / confirm dialogs | partial | Single/multi pick, extension pick/input, confirm flows; shared single-line editing with cursor/selection/word motion and deletion; full VS Code QuickPick events/buttons and input validation partial. |
-| Notifications | partial | Severity, actions, dedupe, notification center history with severity filter/clear/read state, persisted do-not-show-again, source labels, notification-location progress toasts with cancellation; per-toast timers/settings and source attribution for extension API messages gaps. |
+| Notifications | partial | Severity, actions, dedupe, notification center history with severity filter/clear/read state, persisted do-not-show-again, source labels, notification-location progress toasts with cancellation, severity-based auto-dismiss timers (coalesced worker; errors with actions stay sticky), notification position (`bottom-right`, `bottom-left`, `top-right`) with status/title bar bell placement and `showInTitleBar`; hover/focus pause and source attribution for extension API messages gaps. |
 | Output channels | partial | Separate bounded per-channel buffers with selector, extension append/clear/show selection, per-channel filter/level/timestamp/word-wrap/scroll-lock state, clear, and channel removal; extension-driven disposal events remain a gap. |
 | Source control | partial | Core git CLI flows: statuses, staging, commit, branches, branch create/checkout/merge/rebase with continue/skip/abort and in-progress operation state, stash push/apply/pop/drop (indexed), diff preview, SCM menus and `Git:` palette commands; partial staging, multi-repo, and conflict editor integration gaps. |
 | Debug | partial | Primary session plus compounds, breakpoints, variables, watch, console, exceptionInfo/loadedSources and capabilities events; remaining reverse requests and settings UI gaps. |

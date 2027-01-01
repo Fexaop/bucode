@@ -601,6 +601,65 @@ impl Workbench {
                 cx,
             ));
         }
+        if row_matches(
+            "Notifications Position",
+            "Controls where notification toasts and the notification center appear.",
+            "workbench.notifications.position",
+        ) {
+            let modified = modified_for("workbench.notifications.position");
+            let label = s.notifications_position.as_str();
+            let row = div()
+                .id("settings-row-notifications-position")
+                .class(Self::setting_row_class(modified))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = this.settings.notifications_position.next();
+                    this.write_setting_in_scope(
+                        scope,
+                        "workbench.notifications.position",
+                        json!(next.as_str()),
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .class("setting-info")
+                        .child(Self::setting_title("Notifications Position", modified))
+                        .child(
+                            div()
+                                .class("setting-desc")
+                                .child("Controls where notification toasts and the notification center appear."),
+                        ),
+                );
+            rows.push(row.child(self.setting_control(
+                scope,
+                language.as_deref(),
+                "workbench.notifications.position",
+                modified,
+                div()
+                    .class("setting-select")
+                    .child(span().class("setting-select-label").child(label))
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                cx,
+            )));
+        }
+        if row_matches(
+            "Show Notifications in Title Bar",
+            "Controls whether the notifications bell is shown in the title bar when notifications are positioned at top-right.",
+            "workbench.notifications.showInTitleBar",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                language.as_deref(),
+                "settings-row-notifications-titlebar",
+                "Show Notifications in Title Bar",
+                "Controls whether the notifications bell is shown in the title bar when notifications are positioned at top-right.",
+                "workbench.notifications.showInTitleBar",
+                modified_for("workbench.notifications.showInTitleBar"),
+                s.notifications_show_in_titlebar,
+                false,
+                cx,
+            ));
+        }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(
                 div().class("settings-category-title").child("Appearance"),
@@ -1003,6 +1062,9 @@ impl Workbench {
                     "window.menuBarVisibility" => this.settings.menu_bar_visible(),
                     "workbench.activityBar.visible" => this.settings.activity_bar_visible,
                     "workbench.statusBar.visible" => this.settings.status_bar_visible,
+                    "workbench.notifications.showInTitleBar" => {
+                        this.settings.notifications_show_in_titlebar
+                    }
                     "editor.formatOnSave" => this.settings.format_on_save,
                     "files.trimTrailingWhitespace" => this.settings.trim_trailing_whitespace,
                     "files.trimTrailingWhitespaceInRegexAndStrings" => {

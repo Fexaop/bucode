@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use blenderui::prelude::*;
 use bucode::model::document::Position;
 use bucode::model::git::GitOperation;
-use bucode::model::settings::Theme;
+use bucode::model::settings::{NotificationsPosition, Theme};
 use bucode::workbench::{
     BREADCRUMB_H, EditorLayout, InputPurpose, LINE_H, Overlay, PaletteMode,
     SidebarView, SplitOrientation, TAB_H, TEXT_PAD, TITLE_H, Workbench,
@@ -4033,6 +4033,161 @@ fn notification_center_history_filter_suppression_persistence_and_progress() {
         assert!(!wb(&h, cx).notification_center.open);
         let h2 = open_with_config(cx, Some(&file), &cfg);
         assert!(wb(&h2, cx).notification_is_suppressed("Core", "info", "Saved layout"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn notification_toast_timers_expire_non_sticky_and_keep_actionable_errors() {
+    let dir = temp_dir("notification-timers");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("notification-timers");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            assert!(wb.show_notification("info", "Info toast", "Core").is_some());
+            assert!(wb
+                .show_notification("warning", "Warning toast", "Core")
+                .is_some());
+            assert!(wb.show_notification("error", "Error toast", "Core").is_some());
+            // An error with actions stays sticky until the user resolves it.
+            wb.notifications.push(bucode::workbench::ExtToastNotification {
+                id: 9000,
+                request_id: None,
+                level: "error".into(),
+                text: "Actionable core error".into(),
+                actions: vec!["Retry".into()],
+            });
+            wb.ext_notifications.push(bucode::workbench::ExtNotification {
+                request_id: 9001,
+                level: "error".into(),
+                message: "Actionable extension error".into(),
+                detail: "details".into(),
+                items: vec![bucode::services::exthost::ExtUiItem {
+                    label: "Retry".into(),
+                    ..Default::default()
+                }],
+            });
+            // Non-actionable extension toasts auto-dismiss on the timer.
+            wb.ext_notifications.push(bucode::workbench::ExtNotification {
+                request_id: 9002,
+                level: "info".into(),
+                message: "Auto close".into(),
+                detail: String::new(),
+                items: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.notifications.len(), 4);
+            assert_eq!(wb.ext_notifications.len(), 2);
+        }
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        h.update(cx, |wb, _, cx| {
+            assert!(wb.expire_notification_toasts_at(later));
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.notifications
+                    .iter()
+                    .map(|note| note.text.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["Actionable core error"]
+            );
+            assert_eq!(
+                wb.ext_notifications
+                    .iter()
+                    .map(|note| note.request_id)
+                    .collect::<Vec<_>>(),
+                vec![9001]
+            );
+        }
+        // A later sweep leaves the sticky actionable error in place.
+        h.update(cx, |wb, _, _| {
+            assert!(!wb.expire_notification_toasts_at(
+                std::time::Instant::now() + std::time::Duration::from_secs(120)
+            ));
+        });
+        // Clear All removes the sticky toast and drops any pending timers.
+        h.update(cx, |wb, _, cx| {
+            wb.clear_all_notifications();
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).notifications.is_empty());
+        assert!(wb(&h, cx).ext_notifications.is_empty());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn notification_position_moves_bell_and_renders_toast_position() {
+    let dir = temp_dir("notification-position");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("notification-position");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert_eq!(
+            wb(&h, cx).settings.notifications_position,
+            NotificationsPosition::BottomRight
+        );
+        assert!(cx.element_bounds(w, "status-notifications").is_some());
+        assert!(cx.element_bounds(w, "title-notifications").is_none());
+
+        // top-right moves the bell from the status bar into the title bar.
+        h.update(cx, |wb, _, cx| {
+            wb.settings.notifications_position = NotificationsPosition::TopRight;
+            assert!(wb.show_notification("info", "Top toast", "Core").is_some());
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "status-notifications").is_none());
+        let title_bell = cx
+            .element_bounds(w, "title-notifications")
+            .expect("titlebar bell");
+        cx.simulate_click(
+            w,
+            title_bell.origin.x + title_bell.size.width / 2.0,
+            title_bell.origin.y + title_bell.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert!(wb(&h, cx).notification_center.open);
+        assert!(cx.element_bounds(w, "notification-center").is_some());
+
+        // showInTitleBar=false keeps the bell in the status bar.
+        h.update(cx, |wb, _, cx| {
+            wb.settings.notifications_show_in_titlebar = false;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "status-notifications").is_some());
+        assert!(cx.element_bounds(w, "title-notifications").is_none());
+
+        // bottom-left moves the status bar bell to the left side.
+        h.update(cx, |wb, _, cx| {
+            wb.settings.notifications_position = NotificationsPosition::BottomLeft;
+            cx.notify();
+        });
+        cx.draw(w);
+        let left_bell = cx
+            .element_bounds(w, "status-notifications")
+            .expect("status bell");
+        assert!(
+            left_bell.origin.x < 200.0,
+            "bottom-left bell should sit on the left side, x={}",
+            left_bell.origin.x
+        );
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);

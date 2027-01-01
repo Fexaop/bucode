@@ -2406,7 +2406,10 @@ impl Workbench {
             return None;
         }
         let notifications = self.notifications.clone();
-        let mut stack = div().class("notifications");
+        let mut stack = div().class(format!(
+            "notifications pos-{}",
+            self.settings.notifications_position.as_str()
+        ));
         for note in notifications {
             let id = note.id;
             let request_id = note.request_id;
@@ -2493,6 +2496,7 @@ impl Workbench {
         self.ext_progress.clear();
         self.ext_notifications.clear();
         self.notifications.clear();
+        self.notification_timers.clear();
         self.context_menu = None;
         self.active_webview = None;
         self.ext_open_docs.clear();
@@ -4444,7 +4448,10 @@ impl Workbench {
         }
         let notifications = self.ext_notifications.clone();
         let mut stack = div()
-            .class("ext-notifications")
+            .class(format!(
+                "ext-notifications pos-{}",
+                self.settings.notifications_position.as_str()
+            ))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for notification in notifications {
             let request_id = notification.request_id;

@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 use blenderui::prelude::*;
 
+use crate::model::settings::NotificationsPosition;
+
 use super::icons;
 use super::{ExtStatusItem, FocusArea, Workbench};
 
@@ -561,23 +563,37 @@ impl Workbench {
             }
         }
         let unread = self.notification_center.unread;
-        let mut bell = div()
-            .id("status-notifications")
-            .class("status-item status-core status-notifications")
-            .title("Notifications")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_notification_center();
-                cx.notify();
-            }))
-            .child(icons::icon(if unread > 0 {
-                icons::BELL_DOT
+        let position = self.settings.notifications_position;
+        let show_bell_in_titlebar =
+            position == NotificationsPosition::TopRight && self.settings.notifications_show_in_titlebar;
+        if !show_bell_in_titlebar {
+            let bell_class = if position == NotificationsPosition::BottomLeft {
+                "status-item status-core status-notifications pos-bottom-left"
             } else {
-                icons::BELL
-            }));
-        if unread > 0 {
-            bell = bell.child(span().class("status-notification-badge").child(unread.to_string()));
+                "status-item status-core status-notifications"
+            };
+            let mut bell = div()
+                .id("status-notifications")
+                .class(bell_class)
+                .title("Notifications")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_notification_center();
+                    cx.notify();
+                }))
+                .child(icons::icon(if unread > 0 {
+                    icons::BELL_DOT
+                } else {
+                    icons::BELL
+                }));
+            if unread > 0 {
+                bell = bell.child(span().class("status-notification-badge").child(unread.to_string()));
+            }
+            if position == NotificationsPosition::BottomLeft {
+                left = left.child(bell);
+            } else {
+                right = right.child(bell);
+            }
         }
-        right = right.child(bell);
         if let Some(open) = self.active_doc() {
             let cursor = open.doc.cursor();
             right = right.child(

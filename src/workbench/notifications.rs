@@ -7,8 +7,9 @@
 //! ("Do Not Show Again") notifications are matched by source+level+message and
 //! persisted under `<config>/User/notifications.json`.
 
-use std::collections::VecDeque;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blenderui::prelude::*;
 
@@ -24,6 +25,10 @@ const MAX_NOTIFICATION_SOURCE_CHARS: usize = 80;
 const MAX_NOTIFICATION_ACTIONS: usize = 16;
 const MAX_TOAST_NOTIFICATIONS: usize = 4;
 const MAX_SUPPRESS_KEY_BYTES: usize = 1024;
+/// VS Code's non-sticky toast purge timeouts by severity.
+const INFO_TOAST_TIMEOUT: Duration = Duration::from_millis(10_000);
+const WARNING_TOAST_TIMEOUT: Duration = Duration::from_millis(12_000);
+const ERROR_TOAST_TIMEOUT: Duration = Duration::from_millis(15_000);
 
 /// Standard source label for notifications that originate in the extension
 /// host (extension API calls do not carry an owning extension id).
@@ -80,6 +85,92 @@ pub struct NotificationRecord {
     pub actions: Vec<String>,
     pub timestamp_secs: u64,
     pub read: bool,
+}
+
+/// Identifies one visible toast for timer scheduling and cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ToastTarget {
+    /// Entry in `Workbench::notifications` keyed by notification id.
+    Core(u64),
+    /// Entry in `Workbench::ext_notifications` keyed by extension request id.
+    Extension(i64),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ToastTimerEntry {
+    target: ToastTarget,
+    deadline: Instant,
+}
+
+/// Tracks per-toast auto-dismiss deadlines. Timers are scheduled lazily by
+/// the render pass and run on one coalescing worker thread.
+#[derive(Default)]
+pub(super) struct NotificationTimers {
+    next_id: u64,
+    entries: HashMap<u64, ToastTimerEntry>,
+}
+
+impl NotificationTimers {
+    fn has_target(&self, target: ToastTarget) -> bool {
+        self.entries.values().any(|entry| entry.target == target)
+    }
+
+    fn schedule(&mut self, target: ToastTarget, deadline: Instant) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        self.entries.insert(id, ToastTimerEntry { target, deadline });
+        id
+    }
+
+    fn remove_timer(&mut self, timer_id: u64) -> Option<ToastTarget> {
+        self.entries.remove(&timer_id).map(|entry| entry.target)
+    }
+
+    fn cancel_target(&mut self, target: ToastTarget) {
+        self.entries.retain(|_, entry| entry.target != target);
+    }
+
+    fn prune_targets(&mut self, core: &HashSet<u64>, ext: &HashSet<i64>) {
+        self.entries.retain(|_, entry| match entry.target {
+            ToastTarget::Core(id) => core.contains(&id),
+            ToastTarget::Extension(request_id) => ext.contains(&request_id),
+        });
+    }
+
+    fn take_due(&mut self, now: Instant) -> Vec<ToastTarget> {
+        let due: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.deadline <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut targets = Vec::with_capacity(due.len());
+        for id in due {
+            if let Some(entry) = self.entries.remove(&id) {
+                targets.push(entry.target);
+            }
+        }
+        targets
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn toast_timeout(level: &str) -> Duration {
+    match normalized_level(level) {
+        "error" => ERROR_TOAST_TIMEOUT,
+        "warning" => WARNING_TOAST_TIMEOUT,
+        _ => INFO_TOAST_TIMEOUT,
+    }
+}
+
+/// Errors with action buttons stay visible until explicitly dismissed, like
+/// VS Code's sticky error prompts. Progress notifications live separately and
+/// are never auto-dismissed.
+fn toast_is_sticky(level: &str, has_actions: bool) -> bool {
+    normalized_level(level) == "error" && has_actions
 }
 
 #[derive(Clone, Debug)]
@@ -343,6 +434,156 @@ impl Workbench {
         })
     }
 
+    fn start_notification_timer_scheduler(&mut self, cx: &mut Context<Self>) {
+        if self.notification_timer_scheduler.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<(u64, Instant)>();
+        let ui = cx.ui_sender();
+        let weak = cx.weak_entity();
+        match std::thread::Builder::new()
+            .name("bucode-notifications".into())
+            .spawn(move || super::notification_timer_worker(rx, ui, weak))
+        {
+            Ok(thread) => {
+                self.notification_timer_scheduler =
+                    Some(super::NotificationTimerScheduler::new(tx, thread));
+            }
+            Err(_) => {
+                self.notification_timer_scheduler = None;
+            }
+        }
+    }
+
+    fn prune_notification_timers(&mut self) {
+        let core: HashSet<u64> = self.notifications.iter().map(|note| note.id).collect();
+        let ext: HashSet<i64> = self
+            .ext_notifications
+            .iter()
+            .map(|note| note.request_id)
+            .collect();
+        self.notification_timers.prune_targets(&core, &ext);
+    }
+
+    /// Schedule auto-dismiss timers for visible toasts. Called from render so
+    /// extension/core toast push paths do not need a `Context`.
+    pub(super) fn sync_notification_timers(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        self.prune_notification_timers();
+        let mut scheduled: Vec<(u64, Instant)> = Vec::new();
+        for note in &self.notifications {
+            let target = ToastTarget::Core(note.id);
+            if self.notification_timers.has_target(target)
+                || toast_is_sticky(&note.level, !note.actions.is_empty())
+            {
+                continue;
+            }
+            let deadline = now + toast_timeout(&note.level);
+            let timer_id = self.notification_timers.schedule(target, deadline);
+            scheduled.push((timer_id, deadline));
+        }
+        for note in &self.ext_notifications {
+            let target = ToastTarget::Extension(note.request_id);
+            if self.notification_timers.has_target(target)
+                || toast_is_sticky(&note.level, !note.items.is_empty())
+            {
+                continue;
+            }
+            let deadline = now + toast_timeout(&note.level);
+            let timer_id = self.notification_timers.schedule(target, deadline);
+            scheduled.push((timer_id, deadline));
+        }
+        if scheduled.is_empty() {
+            return;
+        }
+        if self.notification_timer_scheduler.is_none() {
+            self.start_notification_timer_scheduler(cx);
+        }
+        let mut send_failed = false;
+        if let Some(scheduler) = self.notification_timer_scheduler.as_ref() {
+            for &(timer_id, deadline) in &scheduled {
+                if !scheduler.schedule(timer_id, deadline) {
+                    send_failed = true;
+                    break;
+                }
+            }
+        } else {
+            send_failed = true;
+        }
+        if send_failed {
+            if let Some(mut scheduler) = self.notification_timer_scheduler.take() {
+                scheduler.shutdown();
+            }
+            // Without a live worker keep the toasts visible rather than
+            // silently dropping notifications; the next render retries.
+            for (timer_id, _) in scheduled {
+                self.notification_timers.remove_timer(timer_id);
+            }
+        }
+    }
+
+    fn dismiss_toast_target(&mut self, target: ToastTarget) -> bool {
+        self.notification_timers.cancel_target(target);
+        match target {
+            ToastTarget::Core(id) => {
+                let mut request_id = None;
+                let before = self.notifications.len();
+                self.notifications.retain(|note| {
+                    if note.id == id {
+                        request_id = note.request_id;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if self.notifications.len() == before {
+                    return false;
+                }
+                if let Some(request_id) = request_id {
+                    self.respond_ext_ui(request_id, serde_json::Value::Null);
+                }
+                true
+            }
+            ToastTarget::Extension(request_id) => {
+                let before = self.ext_notifications.len();
+                self.ext_notifications
+                    .retain(|note| note.request_id != request_id);
+                if self.ext_notifications.len() == before {
+                    return false;
+                }
+                self.respond_ext_ui(request_id, serde_json::Value::Null);
+                true
+            }
+        }
+    }
+
+    /// Expire the timers that the background worker reported due.
+    pub(super) fn expire_notification_timers(&mut self, timer_ids: &[u64]) -> bool {
+        let mut targets = Vec::with_capacity(timer_ids.len());
+        for id in timer_ids {
+            if let Some(target) = self.notification_timers.remove_timer(*id) {
+                targets.push(target);
+            }
+        }
+        let mut changed = false;
+        for target in targets {
+            changed |= self.dismiss_toast_target(target);
+        }
+        changed
+    }
+
+    /// Expire any auto-dismiss timers due at `now`. Exposed for deterministic
+    /// headless tests; production expiry runs through the scheduler worker.
+    #[doc(hidden)]
+    pub fn expire_notification_toasts_at(&mut self, now: Instant) -> bool {
+        let targets = self.notification_timers.take_due(now);
+        let mut changed = false;
+        for target in targets {
+            changed |= self.dismiss_toast_target(target);
+        }
+        changed
+    }
+
     pub fn notification_is_suppressed(&self, source: &str, level: &str, message: &str) -> bool {
         self.notification_center.is_suppressed(source, level, message)
     }
@@ -392,6 +633,7 @@ impl Workbench {
     /// Clear every active toast plus the notification center history.
     pub fn clear_all_notifications(&mut self) {
         self.notification_center.clear();
+        self.notification_timers.clear();
         let mut request_ids = Vec::new();
         for note in self.notifications.drain(..) {
             if let Some(request_id) = note.request_id {
@@ -456,6 +698,7 @@ impl Workbench {
                 !(normalized_level(&note.level) == level && note.text == message)
             });
         }
+        self.prune_notification_timers();
     }
 
     pub(crate) fn render_notification_center(&mut self, cx: &mut Context<Self>) -> Option<Div> {
@@ -466,7 +709,10 @@ impl Workbench {
         let filter_label = self.notification_center.filter.label();
         let mut panel = div()
             .id("notification-center")
-            .class("notification-center")
+            .class(format!(
+                "notification-center pos-{}",
+                self.settings.notifications_position.as_str()
+            ))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -598,7 +844,10 @@ impl Workbench {
         }
         let mut stack = div()
             .id("progress-notifications")
-            .class("progress-notifications")
+            .class(format!(
+                "progress-notifications pos-{}",
+                self.settings.notifications_position.as_str()
+            ))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for (id, progress) in progress_entries {
             let (title, detail) = progress_text(&progress);
@@ -678,6 +927,55 @@ mod tests {
             timestamp_secs: 0,
             read: false,
         }
+    }
+
+    #[test]
+    fn toast_timeout_and_sticky_rules_match_severity() {
+        assert_eq!(toast_timeout("info"), Duration::from_millis(10_000));
+        assert_eq!(toast_timeout("warning"), Duration::from_millis(12_000));
+        assert_eq!(toast_timeout("ERROR"), Duration::from_millis(15_000));
+        assert!(!toast_is_sticky("info", true));
+        assert!(!toast_is_sticky("warning", true));
+        assert!(!toast_is_sticky("error", false));
+        assert!(toast_is_sticky("error", true));
+    }
+
+    #[test]
+    fn timer_bookkeeping_tracks_targets_deadlines_and_pruning() {
+        let base = Instant::now();
+        let mut timers = NotificationTimers::default();
+        let core = ToastTarget::Core(1);
+        let ext = ToastTarget::Extension(7);
+        let core_timer = timers.schedule(core, base + Duration::from_secs(10));
+        let ext_timer = timers.schedule(ext, base + Duration::from_secs(5));
+        assert!(timers.has_target(core));
+        assert!(timers.has_target(ext));
+        assert!(timers.take_due(base + Duration::from_secs(4)).is_empty());
+        assert_eq!(timers.take_due(base + Duration::from_secs(6)), vec![ext]);
+        assert!(!timers.has_target(ext));
+
+        // Cancelling a target removes its timer entirely.
+        timers.cancel_target(core);
+        assert!(!timers.has_target(core));
+        assert!(!timers.entries.contains_key(&core_timer));
+        assert!(!timers.entries.contains_key(&ext_timer));
+
+        // Pruning against live toasts drops stale entries, including those
+        // whose toast was dismissed outside the timer API.
+        let stale = timers.schedule(ToastTarget::Core(2), base + Duration::from_secs(20));
+        let live = timers.schedule(ToastTarget::Core(3), base + Duration::from_secs(20));
+        let live_core: HashSet<u64> = [3].into_iter().collect();
+        let live_ext: HashSet<i64> = HashSet::new();
+        timers.prune_targets(&live_core, &live_ext);
+        assert!(!timers.entries.contains_key(&stale));
+        assert!(timers.entries.contains_key(&live));
+        assert_eq!(timers.remove_timer(live), Some(ToastTarget::Core(3)));
+        assert_eq!(timers.remove_timer(live), None);
+
+        let _ = timers.schedule(core, base + Duration::from_secs(30));
+        timers.clear();
+        assert!(!timers.has_target(core));
+        assert!(timers.entries.is_empty());
     }
 
     #[test]
