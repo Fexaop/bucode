@@ -24006,6 +24006,309 @@ fn multi_cursor_line_delete_move_copy_edit_atomically() {
 }
 
 #[test]
+fn multi_cursor_insert_line_and_duplicate_selection_commands_edit_atomically() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("multicursor-edit-lines");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "a\nb\nc\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors = vec![Position::new(2, 0)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.insert_line_below", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\n\nb\nc\n\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(1, 0)));
+            assert_eq!(open.extra_cursors, vec![Position::new(4, 0)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\n");
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::new(Position::new(0, 0))
+        );
+
+        // Duplicate Selection duplicates every selected range in one edit.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc
+                .set_selection(Position::new(1, 0), Position::new(1, 1));
+            open.extra_cursors.clear();
+            open.extra_selections = vec![Selection::between(
+                Position::new(2, 0),
+                Position::new(2, 1),
+            )];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.duplicate_selection", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nbb\ncc\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(1, 1), Position::new(1, 2))
+            );
+            assert_eq!(
+                open.extra_selections,
+                vec![Selection::between(
+                    Position::new(2, 1),
+                    Position::new(2, 2)
+                )]
+            );
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\n");
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::between(Position::new(1, 0), Position::new(1, 1))
+        );
+
+        // Insert Line Above on two lines keeps one cursor per inserted line.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_selections.clear();
+            open.extra_cursors = vec![Position::new(1, 0)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.insert_line_above", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "\na\n\nb\nc\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(0, 0)));
+            assert_eq!(open.extra_cursors, vec![Position::new(2, 0)]);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_cursor_transpose_delete_and_transform_commands_edit_atomically() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("multicursor-edit-misc");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "ab\ncd\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 1), false);
+            open.extra_cursors = vec![Position::new(1, 1)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.transpose", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "ba\ndc\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(0, 2)));
+            assert_eq!(open.extra_cursors, vec![Position::new(1, 2)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "ab\ncd\n");
+
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 1), false);
+            open.extra_cursors = vec![Position::new(1, 1)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.delete_all_left", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "b\nd\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(0, 0)));
+            assert_eq!(open.extra_cursors, vec![Position::new(1, 0)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 1), false);
+            open.extra_cursors = vec![Position::new(1, 1)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.delete_all_right", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nc\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(0, 1)));
+            assert_eq!(open.extra_cursors, vec![Position::new(1, 1)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_selection(Position::new(0, 0), Position::new(0, 2));
+            open.extra_cursors.clear();
+            open.extra_selections = vec![Selection::between(
+                Position::new(1, 0),
+                Position::new(1, 2),
+            )];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.transform_to_uppercase", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "AB\nCD\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(0, 0), Position::new(0, 2))
+            );
+            assert_eq!(
+                open.extra_selections,
+                vec![Selection::between(
+                    Position::new(1, 0),
+                    Position::new(1, 2)
+                )]
+            );
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "ab\ncd\n");
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 2))
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_cursor_block_comment_command_adds_and_removes_each_selection() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("multicursor-block-comment");
+    let file = dir.join("m.rs");
+    std::fs::write(&file, "alpha beta\ngamma delta").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc
+                .set_selection(Position::new(0, 0), Position::new(0, 5));
+            open.extra_selections = vec![Selection::between(
+                Position::new(1, 6),
+                Position::new(1, 11),
+            )];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.toggle_block_comment", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "/* alpha */ beta\ngamma /* delta */"
+        );
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(0, 3), Position::new(0, 8))
+            );
+            assert_eq!(
+                open.extra_selections,
+                vec![Selection::between(
+                    Position::new(1, 9),
+                    Position::new(1, 14)
+                )]
+            );
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha beta\ngamma delta");
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 5))
+        );
+
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc
+                .set_selection(Position::new(0, 0), Position::new(0, 5));
+            open.extra_selections = vec![Selection::between(
+                Position::new(1, 6),
+                Position::new(1, 11),
+            )];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.toggle_block_comment", window, cx);
+            wb.execute_command("edit.toggle_block_comment", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha beta\ngamma delta");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(0, 0), Position::new(0, 5))
+            );
+            assert_eq!(
+                open.extra_selections,
+                vec![Selection::between(
+                    Position::new(1, 6),
+                    Position::new(1, 11)
+                )]
+            );
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn add_cursor_above_and_below_preserve_selections() {
     use bucode::model::document::Selection;
 

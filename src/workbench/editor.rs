@@ -10,8 +10,8 @@ use blenderui::prelude::*;
 use std::rc::Rc;
 
 use crate::model::document::{
-    FindMatch, LineCommentMode, Motion, Position, Selection, TAB_WIDTH, TextDocument,
-    byte_of_col, char_col_from_utf16, display_col, expand_tabs_with_width,
+    CaseTransform, FindMatch, LineCommentMode, Motion, Position, Selection, TAB_WIDTH,
+    TextDocument, byte_of_col, char_col_from_utf16, display_col, expand_tabs_with_width,
 };
 use crate::model::keymap::{Chord, Lookup, normalize_key};
 use crate::model::settings::Theme;
@@ -1445,6 +1445,167 @@ impl Workbench {
         }
         let mut states = Self::multi_selection_states(open);
         if !open.doc.copy_lines_multi(&mut states, down) {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        open.refresh_max_line_cols();
+        true
+    }
+
+    /// Insert a line above/below every cursor as one atomic edit.
+    pub(super) fn multi_insert_line(&mut self, above: bool) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            let changed = if above {
+                open.doc.insert_line_above()
+            } else {
+                open.doc.insert_line_below()
+            };
+            if changed {
+                open.refresh_max_line_cols();
+            }
+            return changed;
+        }
+        let mut states = Self::multi_selection_states(open);
+        let changed = open.doc.insert_line_multi(&mut states, above);
+        if !changed {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        open.refresh_max_line_cols();
+        true
+    }
+
+    /// Duplicate every selection/line as one atomic edit.
+    pub(super) fn multi_duplicate_selection(&mut self) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            let changed = open.doc.duplicate_selection();
+            if changed {
+                open.refresh_max_line_cols();
+            }
+            return changed;
+        }
+        let mut states = Self::multi_selection_states(open);
+        let changed = open.doc.duplicate_selection_multi(&mut states);
+        if !changed {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        open.refresh_max_line_cols();
+        true
+    }
+
+    /// Transpose the characters around every collapsed cursor as one atomic
+    /// edit.
+    pub(super) fn multi_transpose(&mut self) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            let changed = open.doc.transpose();
+            if changed {
+                open.refresh_max_line_cols();
+            }
+            return changed;
+        }
+        let mut states = Self::multi_selection_states(open);
+        let changed = open.doc.transpose_multi(&mut states);
+        if !changed {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        open.refresh_max_line_cols();
+        true
+    }
+
+    /// Delete from the start of the line to every cursor/selection as one
+    /// atomic edit.
+    pub(super) fn multi_delete_all_left(&mut self) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            let changed = open.doc.delete_all_left();
+            if changed {
+                open.refresh_max_line_cols();
+            }
+            return changed;
+        }
+        let mut states = Self::multi_selection_states(open);
+        let changed = open.doc.delete_all_left_multi(&mut states);
+        if !changed {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        open.refresh_max_line_cols();
+        true
+    }
+
+    /// Delete from every cursor/selection to the end of the line as one atomic
+    /// edit.
+    pub(super) fn multi_delete_all_right(&mut self) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            let changed = open.doc.delete_all_right();
+            if changed {
+                open.refresh_max_line_cols();
+            }
+            return changed;
+        }
+        let mut states = Self::multi_selection_states(open);
+        let changed = open.doc.delete_all_right_multi(&mut states);
+        if !changed {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        open.refresh_max_line_cols();
+        true
+    }
+
+    /// Transform the selection/word under every cursor as one atomic edit.
+    pub(super) fn multi_transform_case(&mut self, kind: CaseTransform) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            let changed = open.doc.transform_case(kind);
+            if changed {
+                open.refresh_max_line_cols();
+            }
+            return changed;
+        }
+        let mut states = Self::multi_selection_states(open);
+        let changed = open.doc.transform_case_multi(&mut states, kind);
+        if !changed {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        open.refresh_max_line_cols();
+        true
+    }
+
+    /// Toggle block comments for every selection as one atomic edit.
+    pub(super) fn multi_toggle_block_comment(&mut self) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            let changed = open.doc.toggle_block_comment();
+            if changed {
+                open.refresh_max_line_cols();
+            }
+            return changed;
+        }
+        let mut states = Self::multi_selection_states(open);
+        let changed = open.doc.toggle_block_comment_multi(&mut states);
+        if !changed {
             return false;
         }
         Self::store_multi_selection_states(open, states);
