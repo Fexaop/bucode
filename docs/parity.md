@@ -270,6 +270,11 @@ scope's `"[lang]"` block (with a removable language chip).
 | `editor.wordWrap` | `wordWrap`, `word_wrap` | `false` | user, workspace | implemented |
 | `editor.minimap.enabled` | `minimap` | `true` | user, workspace | implemented |
 | `editor.lineNumbers` | `lineNumbers`, `line_numbers` | `true` | user, workspace | implemented |
+| `editor.folding` | — | `true` | user, workspace | implemented |
+| `editor.foldingStrategy` | — | `"auto"` | user, workspace | implemented |
+| `editor.showFoldingControls` | — | `"mouseover"` | user, workspace | implemented |
+| `editor.foldingHighlight` | — | `true` | user, workspace | implemented |
+| `editor.foldingImportsByDefault` | — | `false` | user, workspace | implemented |
 | `breadcrumbs.enabled` | `breadcrumbs` | `true` | user, workspace | implemented |
 | `workbench.statusBar.visible` | — | `true` | user, workspace | implemented |
 | `workbench.activityBar.visible` | `activityBar.visible` | `true` | user, workspace | implemented |
@@ -320,7 +325,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Completion/hover/signature help/code actions | implemented | Completion supports request `context` trigger kinds/characters, `completionItem/resolve` lazy details/edits/commands, `itemDefaults` materialization, snippet/plain edits, insert/replace selection ranges, commit characters, additional edits, preselect/deprecated/label details, and extension context mapping; hover, signature help, and deferred codeAction/resolve covered by mock LSP integration tests. |
 | Rename/references/definition/symbols | implemented | Workspace edits and symbol palettes wired. |
 | Formatting (document/selection/on save) | implemented | Runs through active language server. |
-| Folding | partial | Heuristic brace/indent plus comment `#region`/`// region`/`#pragma region` markers, LSP/extension ranges and server refresh requests; gutter chevrons, fold/unfold at cursor, recursive fold/unfold/toggle, fold all/unfold all, fold/unfold all except selected, fold levels 1–7, create/remove user-defined folding ranges, fold/unfold marker regions and block comments, toggle import folding, and fold persistence in session restore/reopen; folding strategy settings and comment/import kinds from providers remain partial. |
+| Folding | partial | Heuristic brace/indent plus comment `#region`/`// region`/`#pragma region` markers, LSP/extension ranges and server refresh requests; gutter chevrons, fold/unfold at cursor, recursive fold/unfold/toggle, fold all/unfold all, fold/unfold all except selected, fold levels 1–7, create/remove user-defined folding ranges, fold/unfold marker regions and block comments, toggle import folding, fold persistence in session restore/reopen, and `editor.folding`/`foldingStrategy`/`showFoldingControls`/`foldingHighlight`/`foldingImportsByDefault` settings with language overrides; comment/import kinds from providers remain partial. |
 | Semantic tokens | partial | Direct LSP full-document and `full/delta` (with `resultId`, bounded delta application, full-response fallback), standard token modifier flags and CSS classes, server refresh requests, and extension-provider tokens styled with shared overlays; range requests and theme-specific modifier tuning remain partial. |
 | Inlay hints / code lenses | implemented | Direct LSP and extension providers render, refresh (including server refresh requests), participate in word-wrap width, execute commands, apply clickable inlay hint edits/commands or inlayHint/resolve, and resolve deferred code lenses via codeLens/resolve. |
 | Selection ranges / document links / document highlights | implemented | Direct LSP and extension providers cover smart-select chains, clickable file links with underlines, and cursor highlights. |

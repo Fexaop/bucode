@@ -125,6 +125,59 @@ impl Theme {
     pub const ALL: [Theme; 3] = [Theme::Dark, Theme::Light, Theme::HighContrast];
 }
 
+/// `editor.foldingStrategy`: chooses how heuristic folds are detected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FoldingStrategy {
+    #[default]
+    Auto,
+    Indentation,
+}
+
+impl FoldingStrategy {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "auto" => Some(Self::Auto),
+            "indentation" => Some(Self::Indentation),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Indentation => "indentation",
+        }
+    }
+}
+
+/// `editor.showFoldingControls`: visibility of gutter fold chevrons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ShowFoldingControls {
+    #[default]
+    Mouseover,
+    Always,
+    Never,
+}
+
+impl ShowFoldingControls {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "mouseover" => Some(Self::Mouseover),
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mouseover => "mouseover",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
 /// One integrated terminal profile from
 /// `terminal.integrated.profiles.<platform>`. A profile with no explicit
 /// `path` inherits the configured/default shell.
@@ -187,6 +240,16 @@ pub struct Settings {
     pub minimap: bool,
     /// `editor.lineNumbers`: show the gutter.
     pub line_numbers: bool,
+    /// `editor.folding`: enable folding ranges, chevrons, and fold commands.
+    pub folding: bool,
+    /// `editor.foldingStrategy`: heuristic fold detection strategy.
+    pub folding_strategy: FoldingStrategy,
+    /// `editor.showFoldingControls`: when gutter fold chevrons are shown.
+    pub show_folding_controls: ShowFoldingControls,
+    /// `editor.foldingHighlight`: highlight collapsed fold headers.
+    pub folding_highlight: bool,
+    /// `editor.foldingImportsByDefault`: collapse import blocks on open.
+    pub folding_imports_by_default: bool,
     /// `breadcrumbs.enabled`: show the breadcrumb row.
     pub breadcrumbs: bool,
     /// `workbench.statusBar.visible`: show the bottom status bar.
@@ -250,6 +313,11 @@ impl Default for Settings {
             word_wrap: false,
             minimap: true,
             line_numbers: true,
+            folding: true,
+            folding_strategy: FoldingStrategy::Auto,
+            show_folding_controls: ShowFoldingControls::Mouseover,
+            folding_highlight: true,
+            folding_imports_by_default: false,
             breadcrumbs: true,
             status_bar_visible: true,
             activity_bar_visible: true,
@@ -583,6 +651,44 @@ impl Settings {
                 _ => self.line_numbers,
             };
         }
+        if let Some(val) = Self::lookup(v, &["editor.folding"]) {
+            if let Some(b) = val.as_bool() {
+                self.folding = b;
+            } else {
+                warnings.push("editor.folding: expected a boolean".into());
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.foldingStrategy"]) {
+            match val.as_str().and_then(FoldingStrategy::parse) {
+                Some(strategy) => self.folding_strategy = strategy,
+                None => warnings.push(
+                    "editor.foldingStrategy: expected \"auto\" or \"indentation\"".into(),
+                ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.showFoldingControls"]) {
+            match val.as_str().and_then(ShowFoldingControls::parse) {
+                Some(controls) => self.show_folding_controls = controls,
+                None => warnings.push(
+                    "editor.showFoldingControls: expected \"mouseover\", \"always\", or \"never\""
+                        .into(),
+                ),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.foldingHighlight"]) {
+            if let Some(b) = val.as_bool() {
+                self.folding_highlight = b;
+            } else {
+                warnings.push("editor.foldingHighlight: expected a boolean".into());
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["editor.foldingImportsByDefault"]) {
+            if let Some(b) = val.as_bool() {
+                self.folding_imports_by_default = b;
+            } else {
+                warnings.push("editor.foldingImportsByDefault: expected a boolean".into());
+            }
+        }
         if let Some(val) = Self::lookup(v, &["breadcrumbs.enabled", "breadcrumbs"]) {
             if let Some(b) = val.as_bool() {
                 self.breadcrumbs = b;
@@ -788,6 +894,17 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
     (
         "editor.lineNumbers",
         &["editor.lineNumbers", "lineNumbers", "line_numbers"],
+    ),
+    ("editor.folding", &["editor.folding"]),
+    ("editor.foldingStrategy", &["editor.foldingStrategy"]),
+    (
+        "editor.showFoldingControls",
+        &["editor.showFoldingControls"],
+    ),
+    ("editor.foldingHighlight", &["editor.foldingHighlight"]),
+    (
+        "editor.foldingImportsByDefault",
+        &["editor.foldingImportsByDefault"],
     ),
     ("breadcrumbs.enabled", &["breadcrumbs.enabled", "breadcrumbs"]),
     ("workbench.statusBar.visible", &["workbench.statusBar.visible"]),
@@ -2007,7 +2124,49 @@ mod tests {
     }
 
     #[test]
-    fn explorer_incremental_naming_parses_valid_and_warns_invalid() {
+    fn folding_settings_parse_and_warn_on_invalid_values() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.folding": false,
+                "editor.foldingStrategy": "indentation",
+                "editor.showFoldingControls": "always",
+                "editor.foldingHighlight": false,
+                "editor.foldingImportsByDefault": true,
+                "[rust]": { "editor.foldingStrategy": "auto" }
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!s.folding);
+        assert_eq!(s.folding_strategy, FoldingStrategy::Indentation);
+        assert_eq!(s.show_folding_controls, ShowFoldingControls::Always);
+        assert!(!s.folding_highlight);
+        assert!(s.folding_imports_by_default);
+        let rust = s.effective_for_language("rust");
+        assert_eq!(rust.folding_strategy, FoldingStrategy::Auto);
+        assert!(!rust.folding);
+
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.foldingStrategy": "bogus",
+                "editor.showFoldingControls": "sometimes",
+                "editor.folding": "yes"
+            }),
+            &mut warnings,
+        );
+        assert_eq!(s.folding_strategy, FoldingStrategy::Auto);
+        assert_eq!(s.show_folding_controls, ShowFoldingControls::Mouseover);
+        assert!(s.folding);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("editor.foldingStrategy")));
+        assert!(warnings.iter().any(|w| w.contains("editor.showFoldingControls")));
+        assert!(warnings.iter().any(|w| w.contains("editor.folding")));
+    }
+
+    #[test]
+    fn explorer_incremental_naming_parses_valid_and_warns_on_invalid() {
         let mut warnings = Vec::new();
         let s = Settings::from_value(
             &serde_json::json!({ "explorer.incrementalNaming": "smart" }),

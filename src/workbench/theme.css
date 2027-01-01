@@ -1357,6 +1357,20 @@ html, body {
   color: var(--accent);
 }
 
+.fold-chevron.hover-only {
+  opacity: 0;
+}
+
+.gutter:hover .fold-chevron.hover-only {
+  opacity: 1;
+}
+
+.fold-highlight {
+  position: absolute;
+  background: rgba(128, 128, 128, 0.14);
+  pointer-events: none;
+}
+
 .fold-ellipsis {
   opacity: 0.45;
   padding-left: 4px;

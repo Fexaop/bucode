@@ -67,7 +67,8 @@ use crate::model::session::{
     session_path,
 };
 use crate::model::settings::{
-    Settings, Theme, config_dir, parse_jsonc, user_keybindings_path, user_settings_path,
+    FoldingStrategy, Settings, ShowFoldingControls, Theme, config_dir, parse_jsonc,
+    user_keybindings_path, user_settings_path,
 };
 use crate::model::syntax::Language;
 use crate::model::theme::{ColorTheme, IconTheme};
@@ -232,6 +233,9 @@ impl OpenDoc {
             wrap_key: None,
             fold_ranges: Vec::new(),
             fold_ranges_version: None,
+            fold_ranges_strategy: None,
+            fold_ranges_enabled: None,
+            fold_defaults_applied: false,
             manual_fold_ranges: Vec::new(),
             extension_folds: None,
             ext_folds_requested_version: None,
@@ -953,6 +957,12 @@ pub struct OpenDoc {
     /// Fold ranges `(start, end)` (inclusive hidden end) detected for this doc.
     pub fold_ranges: Vec<(usize, usize)>,
     fold_ranges_version: Option<u64>,
+    /// Settings snapshot used to compute `fold_ranges`, so strategy/folding
+    /// toggles invalidate the cache without bumping the document version.
+    fold_ranges_strategy: Option<FoldingStrategy>,
+    fold_ranges_enabled: Option<bool>,
+    /// Whether default import folds have already been applied once.
+    fold_defaults_applied: bool,
     /// User-defined folding ranges created from editor selections.
     pub manual_fold_ranges: Vec<(usize, usize)>,
     /// Folding ranges returned by an extension provider for a document version.
@@ -8176,6 +8186,29 @@ impl Workbench {
             .unwrap_or(base)
     }
 
+    pub fn doc_folding_enabled(&self, idx: usize) -> bool {
+        self.doc_bool_setting(idx, "editor.folding", self.settings.folding)
+    }
+
+    pub fn doc_folding_strategy(&self, idx: usize) -> FoldingStrategy {
+        self.doc_language_id(idx)
+            .and_then(|lang| self.settings.language_value(lang, "editor.foldingStrategy"))
+            .and_then(|value| value.as_str())
+            .and_then(FoldingStrategy::parse)
+            .unwrap_or(self.settings.folding_strategy)
+    }
+
+    pub fn doc_show_folding_controls(&self, idx: usize) -> ShowFoldingControls {
+        self.doc_language_id(idx)
+            .and_then(|lang| {
+                self.settings
+                    .language_value(lang, "editor.showFoldingControls")
+            })
+            .and_then(|value| value.as_str())
+            .and_then(ShowFoldingControls::parse)
+            .unwrap_or(self.settings.show_folding_controls)
+    }
+
     /// Whether the given document currently wraps, including a transient
     /// per-model override from Toggle Word Wrap and language overrides.
     pub fn doc_word_wrap(&self, idx: usize) -> bool {
@@ -8195,6 +8228,15 @@ impl Workbench {
         let line_count = self.docs[idx].doc.line_count();
         let version = self.docs[idx].doc.version;
         let too_large = line_count > crate::model::viewmap::MAX_WRAP_LINES;
+        let folding_enabled = self.doc_folding_enabled(idx);
+        let folding_strategy = self.doc_folding_strategy(idx);
+        let folding_imports_by_default = self.doc_bool_setting(
+            idx,
+            "editor.foldingImportsByDefault",
+            self.settings.folding_imports_by_default,
+        );
+        let fold_settings_changed = self.docs[idx].fold_ranges_strategy != Some(folding_strategy)
+            || self.docs[idx].fold_ranges_enabled != Some(folding_enabled);
         if self.exthost_ready
             && self.docs[idx].semantic_tokens_requested_version != Some(version)
         {
@@ -8236,6 +8278,7 @@ impl Workbench {
             }
         }
         if !too_large
+            && folding_enabled
             && self.exthost_ready
             && self.docs[idx].ext_folds_requested_version != Some(version)
         {
@@ -8248,13 +8291,29 @@ impl Workbench {
                 self.request_ext_language("foldingRange", &path, None, pending);
             }
         }
-        if self.docs[idx].fold_ranges_version != Some(version) {
+        if !folding_enabled {
+            let open = &mut self.docs[idx];
+            if open.fold_ranges_version.is_some()
+                || !open.folds.is_empty()
+                || !open.fold_ranges.is_empty()
+            {
+                open.fold_ranges.clear();
+                open.folds.clear();
+                open.wrap_key = None;
+            }
+            open.fold_ranges_version = Some(version);
+            open.fold_ranges_strategy = Some(folding_strategy);
+            open.fold_ranges_enabled = Some(false);
+        } else if self.docs[idx].fold_ranges_version != Some(version) || fold_settings_changed {
             let lang = self.docs[idx].doc.language;
-            let can_reuse = self.docs[idx].fold_ranges_version.is_some()
+            let can_reuse = !fold_settings_changed
+                && self.docs[idx].fold_ranges_version.is_some()
                 && !too_large
                 && fold_edit_preserves_ranges(lang, self.docs[idx].doc.changes());
             if can_reuse {
                 self.docs[idx].fold_ranges_version = Some(version);
+                self.docs[idx].fold_ranges_strategy = Some(folding_strategy);
+                self.docs[idx].fold_ranges_enabled = Some(true);
             } else {
                 let ext_ranges = self.docs[idx]
                     .extension_folds
@@ -8281,7 +8340,10 @@ impl Workbench {
                 let ranges = if too_large {
                     Vec::new()
                 } else {
-                    let mut base = crate::model::viewmap::detect_folds(&self.docs[idx].doc);
+                    let mut base = crate::model::viewmap::detect_folds_with_strategy(
+                        &self.docs[idx].doc,
+                        folding_strategy,
+                    );
                     if let Some(ranges) = ext_ranges {
                         base.extend(ranges);
                     }
@@ -8289,9 +8351,32 @@ impl Workbench {
                     base.extend(manual_ranges);
                     merge_fold_ranges(base)
                 };
+                let default_imports = if folding_imports_by_default
+                    && !too_large
+                    && !self.docs[idx].fold_defaults_applied
+                {
+                    crate::model::viewmap::import_fold_ranges(&self.docs[idx].doc)
+                } else {
+                    Vec::new()
+                };
                 let open = &mut self.docs[idx];
                 open.fold_ranges = ranges;
                 open.fold_ranges_version = Some(version);
+                open.fold_ranges_strategy = Some(folding_strategy);
+                open.fold_ranges_enabled = Some(true);
+                if !too_large {
+                    open.fold_defaults_applied = true;
+                }
+                for (start, end) in default_imports {
+                    if end > start
+                        && open
+                            .fold_ranges
+                            .binary_search_by_key(&start, |r| r.0)
+                            .is_ok_and(|i| open.fold_ranges[i].1 >= end)
+                    {
+                        open.folds.insert(start);
+                    }
+                }
                 open.folds.retain(|s| {
                     open.fold_ranges
                         .binary_search_by_key(s, |r| r.0)
@@ -8426,6 +8511,12 @@ impl Workbench {
 
     /// Whether a foldable range starts on logical line `line`.
     pub fn foldable_at_line(&self, line: usize) -> bool {
+        let Some(idx) = self.active else {
+            return false;
+        };
+        if !self.doc_folding_enabled(idx) {
+            return false;
+        }
         self.active_doc()
             .map(|o| {
                 o.fold_ranges
@@ -8439,6 +8530,9 @@ impl Workbench {
     fn active_fold_regions(&mut self) -> Option<(usize, Vec<FoldRegion>)> {
         self.refresh_active_wrap();
         let idx = self.active?;
+        if !self.doc_folding_enabled(idx) {
+            return None;
+        }
         let regions = fold_regions(&self.docs[idx].fold_ranges);
         Some((idx, regions))
     }
@@ -8636,6 +8730,9 @@ impl Workbench {
     /// VS Code's Create Folding Range from Selection.
     pub fn create_manual_fold_from_selection(&mut self) {
         let Some(idx) = self.active else { return };
+        if !self.doc_folding_enabled(idx) {
+            return;
+        }
         let mut selections: Vec<Selection> = Vec::new();
         {
             let Some(open) = self.docs.get(idx) else { return };
@@ -8696,6 +8793,9 @@ impl Workbench {
     /// while non-empty selections remove intersecting manual ranges.
     pub fn remove_manual_folding_ranges(&mut self) {
         let Some(idx) = self.active else { return };
+        if !self.doc_folding_enabled(idx) {
+            return;
+        }
         let mut selections: Vec<Selection> = Vec::new();
         {
             let Some(open) = self.docs.get(idx) else { return };
@@ -8788,6 +8888,9 @@ impl Workbench {
 
     fn set_marker_regions_collapsed(&mut self, collapse: bool) {
         let Some(idx) = self.active else { return };
+        if !self.doc_folding_enabled(idx) {
+            return;
+        }
         self.refresh_active_wrap();
         let ranges = crate::model::viewmap::region_fold_ranges(&self.docs[idx].doc);
         self.fold_range_starts(&ranges, collapse);
@@ -8806,6 +8909,9 @@ impl Workbench {
     /// Fold every multi-line block comment range.
     pub fn fold_all_block_comments(&mut self) {
         let Some(idx) = self.active else { return };
+        if !self.doc_folding_enabled(idx) {
+            return;
+        }
         self.refresh_active_wrap();
         let ranges = crate::model::viewmap::block_comment_fold_ranges(&self.docs[idx].doc);
         self.fold_range_starts(&ranges, true);
@@ -8814,6 +8920,9 @@ impl Workbench {
     /// Toggle folding for the leading import block.
     pub fn toggle_import_fold(&mut self) {
         let Some(idx) = self.active else { return };
+        if !self.doc_folding_enabled(idx) {
+            return;
+        }
         self.refresh_active_wrap();
         let ranges = crate::model::viewmap::import_fold_ranges(&self.docs[idx].doc);
         let mut changed = false;
@@ -9016,6 +9125,9 @@ impl Workbench {
     pub fn fold_all(&mut self) {
         self.refresh_active_wrap();
         let Some(idx) = self.active else { return };
+        if !self.doc_folding_enabled(idx) {
+            return;
+        }
         if self.docs[idx].doc.line_count() > crate::model::viewmap::MAX_WRAP_LINES {
             self.status_message = Some("Folding is disabled for files over 50k lines".into());
             return;
@@ -9035,6 +9147,9 @@ impl Workbench {
     pub fn unfold_all(&mut self) {
         self.refresh_active_wrap();
         let Some(idx) = self.active else { return };
+        if !self.doc_folding_enabled(idx) {
+            return;
+        }
         let removed = self.docs[idx].folds.len();
         self.docs[idx].folds.clear();
         self.finish_fold_change(idx);
