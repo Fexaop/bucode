@@ -47,6 +47,8 @@ pub enum TextDocumentSyncKind {
 pub struct ProviderCapability {
     pub enabled: bool,
     pub trigger_characters: Vec<String>,
+    /// LSP `retriggerCharacters` (signature help while already active).
+    pub retrigger_characters: Vec<String>,
     pub resolve: bool,
     pub all_commit_characters: Vec<String>,
 }
@@ -56,6 +58,7 @@ impl Default for ProviderCapability {
         Self {
             enabled: true,
             trigger_characters: Vec::new(),
+            retrigger_characters: Vec::new(),
             resolve: false,
             all_commit_characters: Vec::new(),
         }
@@ -331,11 +334,21 @@ fn signature_help_capability(
         for trigger in options.trigger_characters.unwrap_or_default() {
             push_trigger_char(&mut out.trigger_characters, &trigger);
         }
+        for trigger in options.retrigger_characters.unwrap_or_default() {
+            push_trigger_char(&mut out.retrigger_characters, &trigger);
+        }
     } else if let Some(obj) = raw_object {
         collect_raw_trigger_characters(obj, &mut out.trigger_characters);
     }
     if let Some(obj) = raw_object {
         collect_legacy_trigger_fields(obj, &mut out.trigger_characters);
+        if let Some(items) = obj.get("retriggerCharacters").and_then(Value::as_array) {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    push_trigger_char(&mut out.retrigger_characters, text);
+                }
+            }
+        }
         out.resolve = obj
             .get("resolveProvider")
             .and_then(Value::as_bool)
@@ -3645,6 +3658,17 @@ impl LspClient {
         f(&guard.completion)
     }
 
+    /// Borrow the signature help capability without cloning the full
+    /// `ServerCapabilities` (used on per-keystroke trigger checks).
+    pub fn with_signature_help_capability<R>(&self, f: impl FnOnce(&ProviderCapability) -> R) -> R {
+        let guard = self
+            .shared
+            .capabilities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f(&guard.signature_help)
+    }
+
     /// Send a request; `tag` is returned with the matching `Response` event.
     pub fn request(&self, method: &str, params: impl Serialize, tag: LspRequestTag) -> i64 {
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
@@ -4634,7 +4658,8 @@ mod tests {
             "signatureHelpProvider": {
                 "triggerCharacters": ["("],
                 "firstTriggerCharacter": "[",
-                "moreTriggerCharacter": ["<", "("]
+                "moreTriggerCharacter": ["<", "("],
+                "retriggerCharacters": [",", " "]
             },
             "onTypeFormattingProvider": {
                 "firstTriggerCharacter": "}",
@@ -4654,11 +4679,53 @@ mod tests {
             vec!["(", "[", "<"]
         );
         assert_eq!(
+            providers.signature_help.retrigger_characters,
+            vec![",", " "]
+        );
+        assert_eq!(
             providers.on_type_formatting.trigger_characters,
             vec!["}", ";", ","]
         );
         assert!(providers.definition);
         assert!(providers.execute_command);
+    }
+
+    #[test]
+    fn signature_help_capability_parses_triggers_and_retriggers() {
+        let typed = ServerCapabilities::parse(Some(&json!({
+            "signatureHelpProvider": {
+                "triggerCharacters": ["(", "<"],
+                "retriggerCharacters": [",", " ", ","]
+            }
+        })));
+        assert!(typed.signature_help.enabled);
+        assert_eq!(typed.signature_help.trigger_characters, vec!["(", "<"]);
+        assert_eq!(
+            typed.signature_help.retrigger_characters,
+            vec![",", " "]
+        );
+
+        // Force the raw fallback path with a malformed unrelated capability.
+        let raw = ServerCapabilities::parse(Some(&json!({
+            "hoverProvider": "not-a-provider",
+            "signatureHelpProvider": {
+                "triggerCharacters": ["("],
+                "retriggerCharacters": [",", ")"]
+            }
+        })));
+        assert!(raw.signature_help.enabled);
+        assert_eq!(raw.signature_help.trigger_characters, vec!["("]);
+        assert_eq!(
+            raw.signature_help.retrigger_characters,
+            vec![",", ")"]
+        );
+
+        let disabled = ServerCapabilities::parse(Some(&json!({
+            "signatureHelpProvider": false
+        })));
+        assert!(!disabled.signature_help.enabled);
+        assert!(disabled.signature_help.trigger_characters.is_empty());
+        assert!(disabled.signature_help.retrigger_characters.is_empty());
     }
 
     #[test]

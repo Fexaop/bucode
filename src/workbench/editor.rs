@@ -1662,10 +1662,10 @@ impl Workbench {
                 self.lsp_after_editor_edit(None, cx);
             }
             "space" => {
-                self.signature_help = None;
                 self.signature_help_pending = false;
                 self.multi_insert_text(" ");
                 self.lsp_trigger_on_type_formatting(' ');
+                self.maybe_trigger_signature_help(" ", cx);
                 self.ensure_cursor_visible();
                 self.lsp_after_editor_edit(Some(' '), cx);
             }
@@ -1680,7 +1680,6 @@ impl Workbench {
                             _ => None,
                         };
                         let ch = ch.to_string();
-                        self.signature_help = None;
                         self.signature_help_pending = false;
                         self.multi_insert_text(&ch);
                         if let Some(c) = single {

@@ -23,8 +23,9 @@ use crate::model::syntax::{Language, TokenKind};
 use crate::model::viewmap::WrapLayout;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspLocation, LspPosition,
-    LspRange, LspRefreshKind, LspRequestTag, MAX_COMPLETION_ITEMS, ResourceOperationKind, ServerSpec,
-    SignatureHelpData, TextEdit, WorkspaceEdit, command_available, completion_item_to_resolve_value,
+    LspRange, LspRefreshKind, LspRequestTag, MAX_COMPLETION_ITEMS, ProviderCapability,
+    ResourceOperationKind, ServerSpec, SignatureHelpData, TextEdit, WorkspaceEdit,
+    command_available, completion_item_to_resolve_value,
     parse_code_action, parse_code_actions,
     parse_call_hierarchy_incoming, parse_call_hierarchy_items, parse_call_hierarchy_outgoing,
     parse_color_informations, parse_color_presentations, parse_completion_item,
@@ -552,6 +553,98 @@ fn signature_help_state(help: SignatureHelpData, pos: Position, path: PathBuf) -
         selected_signature,
         active_parameter,
     }
+}
+
+const MAX_SIGNATURE_CONTEXT_SIGNATURES: usize = 8;
+const MAX_SIGNATURE_CONTEXT_PARAMETERS: usize = 32;
+const MAX_SIGNATURE_CONTEXT_TEXT_BYTES: usize = 4096;
+
+fn truncate_signature_context_text(text: &str) -> String {
+    if text.len() <= MAX_SIGNATURE_CONTEXT_TEXT_BYTES {
+        return text.to_string();
+    }
+    let mut keep = MAX_SIGNATURE_CONTEXT_TEXT_BYTES;
+    while keep > 0 && !text.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    text[..keep].to_string()
+}
+
+/// Whether typing `ch` should auto-trigger signature help. When a direct LSP
+/// server declares no trigger characters (or no client is attached), fall back
+/// to the common `(` and `,` characters. While a popup is open, retrigger
+/// characters are also active; per LSP, every trigger character is also a
+/// retrigger character.
+fn signature_help_trigger_matches(
+    ch: char,
+    active: bool,
+    capability: &ProviderCapability,
+) -> bool {
+    if !capability.enabled {
+        return false;
+    }
+    let trigger = ch.to_string();
+    let matches = |list: &[String]| {
+        list.iter()
+            .any(|candidate| candidate == &trigger || candidate.ends_with(&trigger))
+    };
+    let has_triggers = !capability.trigger_characters.is_empty();
+    let has_retriggers = active && !capability.retrigger_characters.is_empty();
+    if has_triggers && matches(&capability.trigger_characters) {
+        return true;
+    }
+    if has_retriggers && matches(&capability.retrigger_characters) {
+        return true;
+    }
+    if has_triggers || has_retriggers {
+        return false;
+    }
+    matches!(ch, '(' | ',')
+}
+
+/// Build the LSP `SignatureHelpContext.activeSignatureHelp` payload from the
+/// popup currently shown, bounded to keep request size small.
+fn signature_help_active_context(state: &SignatureHelpState) -> serde_json::Value {
+    let mut signatures = Vec::new();
+    for sig in state
+        .help
+        .signatures
+        .iter()
+        .take(MAX_SIGNATURE_CONTEXT_SIGNATURES)
+    {
+        let parameters: Vec<serde_json::Value> = sig
+            .parameters
+            .iter()
+            .take(MAX_SIGNATURE_CONTEXT_PARAMETERS)
+            .map(|param| {
+                let mut param_json = json!({
+                    "label": truncate_signature_context_text(&param.label),
+                });
+                if !param.documentation.is_empty() {
+                    param_json["documentation"] =
+                        json!(truncate_signature_context_text(&param.documentation));
+                }
+                param_json
+            })
+            .collect();
+        let mut sig_json = json!({
+            "label": truncate_signature_context_text(&sig.label),
+            "parameters": parameters,
+        });
+        if !sig.documentation.is_empty() {
+            sig_json["documentation"] =
+                json!(truncate_signature_context_text(&sig.documentation));
+        }
+        if let Some(active) = sig.active_parameter {
+            sig_json["activeParameter"] = json!(active);
+        }
+        signatures.push(sig_json);
+    }
+    json!({
+        "signatures": signatures,
+        "activeSignature": state.selected_signature,
+        "activeParameter": state.active_parameter,
+    })
 }
 
 impl Workbench {
@@ -2133,6 +2226,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let _ = self.lsp_cancel_hover();
+        self.update_signature_help_anchor();
         // Explicit completion popups filter in place and leave the document
         // untouched, so post-edit sync must not disturb them.
         if self.completion.as_ref().is_some_and(|c| !c.auto) {
@@ -2235,11 +2329,23 @@ impl Workbench {
         let line_text = self.docs[idx].doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
         let trigger_text = trigger_character.map(|c| c.to_string());
+        let active_help = self
+            .signature_help
+            .as_ref()
+            .filter(|state| Self::same_path(&state.path, &path));
+        let is_retrigger = active_help.is_some();
+        let active_context = active_help.map(signature_help_active_context);
+        let mut context = json!({
+            "triggerKind": trigger_kind,
+            "isRetrigger": is_retrigger,
+        });
+        if let Some(ch) = &trigger_text {
+            context["triggerCharacter"] = json!(ch);
+        }
+        if let Some(help) = &active_context {
+            context["activeSignatureHelp"] = help.clone();
+        }
         if let Some(client) = self.lsp_clients.get(&lang).cloned() {
-            let mut context = json!({ "triggerKind": trigger_kind, "isRetrigger": false });
-            if let Some(ch) = &trigger_text {
-                context["triggerCharacter"] = json!(ch);
-            }
             client.request(
                 "textDocument/signatureHelp",
                 json!({
@@ -2254,10 +2360,6 @@ impl Workbench {
                 },
             );
             return;
-        }
-        let mut context = json!({ "triggerKind": trigger_kind });
-        if let Some(ch) = &trigger_text {
-            context["triggerCharacter"] = json!(ch);
         }
         let sent_ext = self.request_ext_language_with_context(
             "signatureHelp",
@@ -2275,16 +2377,53 @@ impl Workbench {
         }
     }
 
+    /// Update the active signature help anchor to the current cursor after an
+    /// edit while the popup stays open.
+    pub(super) fn update_signature_help_anchor(&mut self) {
+        let Some((path, cursor)) = self.active_doc().and_then(|open| {
+            let path = open.doc.path.clone()?;
+            Some((path, open.doc.cursor()))
+        }) else {
+            return;
+        };
+        if let Some(state) = self.signature_help.as_mut() {
+            if Self::same_path(&state.path, &path) {
+                state.pos = cursor;
+            }
+        }
+    }
+
     pub(super) fn maybe_trigger_signature_help(
         &mut self,
         ch: &str,
         cx: &mut Context<Self>,
     ) {
-        if matches!(ch, "(" | ",") {
+        let mut chars = ch.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return;
+        };
+        let Some((path, lang)) = self
+            .active_doc()
+            .and_then(|open| Some((open.doc.path.clone()?, open.doc.language)))
+        else {
+            return;
+        };
+        let active = self
+            .signature_help
+            .as_ref()
+            .is_some_and(|state| Self::same_path(&state.path, &path));
+        let trigger = if let Some(client) = self.lsp_clients.get(&lang) {
+            client.with_signature_help_capability(|capability| {
+                signature_help_trigger_matches(c, active, capability)
+            })
+        } else {
+            matches!(c, '(' | ',')
+        };
+        if trigger {
             // Defer to after document sync in the next render so providers see
             // the inserted trigger character instead of the previous snapshot.
             self.signature_help_pending = true;
-            self.signature_help_pending_trigger = Some((2, ch.chars().next()));
+            self.signature_help_pending_trigger = Some((2, Some(c)));
             cx.notify();
         }
     }
@@ -7641,6 +7780,78 @@ mod tests {
             Position::new(0, 2),
             Position::new(1, 2),
         ));
+    }
+
+    #[test]
+    fn signature_help_trigger_and_retrigger_matching() {
+        let defaults = ProviderCapability::default();
+        assert!(signature_help_trigger_matches('(', false, &defaults));
+        assert!(signature_help_trigger_matches(',', false, &defaults));
+        assert!(!signature_help_trigger_matches('.', false, &defaults));
+
+        let disabled = ProviderCapability {
+            enabled: false,
+            ..ProviderCapability::default()
+        };
+        assert!(!signature_help_trigger_matches('(', false, &disabled));
+        assert!(!signature_help_trigger_matches('(', true, &disabled));
+
+        let declared = ProviderCapability {
+            trigger_characters: vec!["(".into(), "::".into()],
+            retrigger_characters: vec![",".into()],
+            ..ProviderCapability::default()
+        };
+        assert!(signature_help_trigger_matches('(', false, &declared));
+        assert!(signature_help_trigger_matches(':', false, &declared));
+        assert!(!signature_help_trigger_matches(',', false, &declared));
+        assert!(signature_help_trigger_matches(',', true, &declared));
+        // All trigger characters are also retrigger characters per LSP.
+        assert!(signature_help_trigger_matches('(', true, &declared));
+        assert!(!signature_help_trigger_matches('.', true, &declared));
+    }
+
+    #[test]
+    fn signature_help_active_context_is_bounded_lsp_shape() {
+        let long_doc = "x".repeat(MAX_SIGNATURE_CONTEXT_TEXT_BYTES + 50);
+        let signatures = (0..MAX_SIGNATURE_CONTEXT_SIGNATURES + 3)
+            .map(|i| crate::services::lsp::SignatureInformation {
+                label: format!("fn_{i}({})", "a".repeat(64)),
+                documentation: if i == 0 { long_doc.clone() } else { String::new() },
+                parameters: (0..MAX_SIGNATURE_CONTEXT_PARAMETERS + 4)
+                    .map(|p| crate::services::lsp::SignatureParameter {
+                        label: format!("p{p}"),
+                        label_range: None,
+                        documentation: if p == 0 { "param doc".into() } else { String::new() },
+                    })
+                    .collect(),
+                active_parameter: Some(1),
+            })
+            .collect();
+        let help = SignatureHelpData {
+            signatures,
+            active_signature: 0,
+            active_parameter: 1,
+        };
+        let state = signature_help_state(
+            help,
+            Position::new(2, 3),
+            PathBuf::from("/tmp/context.rs"),
+        );
+        let context = signature_help_active_context(&state);
+        assert_eq!(context["activeSignature"], json!(0));
+        assert_eq!(context["activeParameter"], json!(1));
+        let out_sigs = context["signatures"].as_array().unwrap();
+        assert_eq!(out_sigs.len(), MAX_SIGNATURE_CONTEXT_SIGNATURES);
+        assert_eq!(
+            out_sigs[0]["documentation"].as_str().unwrap().len(),
+            MAX_SIGNATURE_CONTEXT_TEXT_BYTES
+        );
+        let params = out_sigs[0]["parameters"].as_array().unwrap();
+        assert_eq!(params.len(), MAX_SIGNATURE_CONTEXT_PARAMETERS);
+        assert_eq!(params[0]["label"], json!("p0"));
+        assert_eq!(params[0]["documentation"], json!("param doc"));
+        assert_eq!(out_sigs[0]["activeParameter"], json!(1));
+        assert!(out_sigs[1].get("documentation").is_none());
     }
 
     #[test]
