@@ -23,8 +23,8 @@ use super::extensions::expand_snippet;
 use super::icons;
 use super::{
     CodeLensSpan, EditorLayout, EditorSplit, FindCache, FocusArea, InlayHintSpan, OpenDoc,
-    Overlay, SEMANTIC_MODIFIER_CLASSES, ScopeSymbolCache, SemanticTokenSpan, SidebarView,
-    SplitOrientation, TEXT_PAD, Workbench,
+    Overlay, SEMANTIC_MODIFIER_CLASSES, ScopeSymbolCache, ScrollAxis, ScrollbarDrag,
+    SemanticTokenSpan, SidebarView, SplitOrientation, TEXT_PAD, Workbench,
 };
 
 /// Per-group element ids must stay unique across split editor panes; the
@@ -35,6 +35,83 @@ fn group_scoped_id(base: &'static str, group: usize) -> Cow<'static, str> {
     } else {
         Cow::Owned(format!("{base}-{group}"))
     }
+}
+
+/// Scrollbar thumb geometry. `thumb_pos` is the offset along the track from
+/// its start; `travel` is the distance the thumb can move. Computed with the
+/// same content/visible sizes as `clamp_scroll` so dragging matches wheel/track
+/// clamping exactly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScrollbarMetrics {
+    max_scroll: f32,
+    thumb_len: f32,
+    thumb_pos: f32,
+    travel: f32,
+}
+
+/// Metrics for a scrollbar, or `None` when the content fits without overflow.
+fn scrollbar_metrics(
+    track: f32,
+    viewport: f32,
+    content: f32,
+    scroll: f32,
+    min_thumb: f32,
+) -> Option<ScrollbarMetrics> {
+    let track = track.max(1.0);
+    let viewport = viewport.max(1.0);
+    let max_scroll = (content - viewport).max(0.0);
+    if max_scroll <= 0.0 {
+        return None;
+    }
+    let thumb_len = (track * viewport / content).clamp(min_thumb.min(track), track);
+    let travel = (track - thumb_len).max(0.0);
+    let frac = (scroll / max_scroll).clamp(0.0, 1.0);
+    Some(ScrollbarMetrics {
+        max_scroll,
+        thumb_len,
+        thumb_pos: frac * travel,
+        travel,
+    })
+}
+
+/// Scroll offset that places the thumb start at `pointer_rel - grab`.
+fn scrollbar_scroll_for_pointer(geom: ScrollbarMetrics, pointer_rel: f32, grab: f32) -> f32 {
+    if geom.max_scroll <= 0.0 || geom.travel <= 0.0 {
+        return 0.0;
+    }
+    let pos = (pointer_rel - grab).clamp(0.0, geom.travel);
+    (pos / geom.travel * geom.max_scroll).clamp(0.0, geom.max_scroll)
+}
+
+/// Vertical scrollbar metrics matching `clamp_scroll`'s content height
+/// (`row_count * LINE_H + 8` viewport padding).
+fn vertical_scrollbar_metrics(
+    row_count: usize,
+    vp_h: f32,
+    scroll_y: f32,
+) -> Option<ScrollbarMetrics> {
+    let content_h = row_count as f32 * LINE_H + 8.0;
+    scrollbar_metrics(vp_h, vp_h, content_h, scroll_y, 24.0)
+}
+
+/// Horizontal scrollbar metrics matching `clamp_scroll`'s horizontal clamp.
+/// Hidden while word wrap is active because wrapped documents never scroll
+/// horizontally.
+fn horizontal_scrollbar_metrics(
+    max_line_cols: usize,
+    char_w: f32,
+    gutter_w: f32,
+    vp_w: f32,
+    scroll_x: f32,
+    wrapped: bool,
+) -> Option<ScrollbarMetrics> {
+    if wrapped {
+        return None;
+    }
+    let content_w = max_line_cols as f32 * char_w + TEXT_PAD * 2.0 + 40.0;
+    let visible_w = (vp_w - gutter_w - 14.0).max(40.0);
+    let track_w = (vp_w - 14.0).max(1.0);
+    scrollbar_metrics(track_w, visible_w, content_w, scroll_x, 24.0)
 }
 
 /// One visible display row (a logical line, or a wrapped segment of it).
@@ -3439,6 +3516,80 @@ impl Workbench {
         self.render_viewport_idx(idx, 0, true, cx)
     }
 
+    fn doc_row_count(&self, idx: usize) -> usize {
+        let Some(open) = self.docs.get(idx) else {
+            return 0;
+        };
+        if open.wrap_key.is_some() {
+            open.wrap
+                .as_ref()
+                .map(|w| w.row_count())
+                .unwrap_or_else(|| open.doc.line_count())
+        } else {
+            open.doc.line_count()
+        }
+    }
+
+    fn doc_wrapped(&self, idx: usize) -> bool {
+        self.docs
+            .get(idx)
+            .and_then(|open| open.wrap.as_ref())
+            .map(|w| w.wrap_cols != usize::MAX)
+            .unwrap_or(false)
+    }
+
+    /// Move the target document's scroll offset to follow a scrollbar drag,
+    /// preserving `grab` (the pointer offset inside the thumb).
+    fn scrollbar_drag_to(
+        &mut self,
+        idx: usize,
+        group: usize,
+        axis: ScrollAxis,
+        pointer_x: f32,
+        pointer_y: f32,
+        grab: f32,
+    ) {
+        if self.split.is_some() {
+            self.focus_editor_group(group);
+        }
+        self.focus = FocusArea::Editor;
+        match axis {
+            ScrollAxis::Vertical => {
+                let vp_h = self.geom.vp_h.max(1.0);
+                let rel = (pointer_y - self.geom.vp_y).clamp(0.0, vp_h);
+                let row_count = self.doc_row_count(idx);
+                let scroll_y = self.docs.get(idx).map(|o| o.scroll_y).unwrap_or(0.0);
+                if let Some(metrics) = vertical_scrollbar_metrics(row_count, vp_h, scroll_y) {
+                    let next = scrollbar_scroll_for_pointer(metrics, rel, grab);
+                    if let Some(open) = self.docs.get_mut(idx) {
+                        open.scroll_y = next;
+                    }
+                }
+            }
+            ScrollAxis::Horizontal => {
+                let track_w = (self.geom.vp_w - 14.0).max(1.0);
+                let rel = (pointer_x - self.geom.vp_x).clamp(0.0, track_w);
+                let wrapped = self.doc_wrapped(idx);
+                let metrics = self.docs.get(idx).and_then(|open| {
+                    horizontal_scrollbar_metrics(
+                        open.max_line_cols,
+                        self.char_w,
+                        self.gutter_w,
+                        self.geom.vp_w,
+                        open.scroll_x,
+                        wrapped,
+                    )
+                });
+                if let Some(metrics) = metrics {
+                    let next = scrollbar_scroll_for_pointer(metrics, rel, grab);
+                    if let Some(open) = self.docs.get_mut(idx) {
+                        open.scroll_x = next;
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn render_viewport_idx(
         &mut self,
         idx: usize,
@@ -4689,40 +4840,241 @@ impl Workbench {
         }
 
         // vertical scrollbar
-        let content_h = row_count as f32 * LINE_H + 8.0;
-        let mut scrollbar = div().class("scrollbar-track").on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                this.refresh_active_wrap();
-                let rel_y = (e.position.y.0 - this.geom.vp_y).clamp(0.0, this.geom.vp_h);
-                let frac = if this.geom.vp_h > 1.0 {
-                    rel_y / this.geom.vp_h
-                } else {
-                    0.0
+        let wrapped = wrap
+            .as_ref()
+            .map(|w| w.wrap_cols != usize::MAX)
+            .unwrap_or(false);
+        let v_dragging = self
+            .scrollbar_drag
+            .is_some_and(|d| d.idx == idx && d.group == group && d.axis == ScrollAxis::Vertical);
+        let v_metrics = vertical_scrollbar_metrics(row_count, vp_h, scroll_y);
+        let v_class = if v_dragging {
+            "scrollbar-track dragging"
+        } else {
+            "scrollbar-track"
+        };
+        let mut scrollbar = div()
+            .id(group_scoped_id("scrollbar-v", group))
+            .class(v_class)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    if this.split.is_some() {
+                        this.focus_editor_group(group);
+                    }
+                    this.focus = FocusArea::Editor;
+                    this.refresh_active_wrap();
+                    let vp_h = this.geom.vp_h.max(1.0);
+                    let rel_y = (e.position.y.0 - this.geom.vp_y).clamp(0.0, vp_h);
+                    let row_count = this.doc_row_count(idx);
+                    let scroll_y = this.docs.get(idx).map(|o| o.scroll_y).unwrap_or(0.0);
+                    let metrics = vertical_scrollbar_metrics(row_count, vp_h, scroll_y);
+                    let grab = match metrics {
+                        Some(m)
+                            if rel_y >= m.thumb_pos
+                                && rel_y <= m.thumb_pos + m.thumb_len =>
+                        {
+                            rel_y - m.thumb_pos
+                        }
+                        Some(m) => {
+                            let grab = m.thumb_len * 0.5;
+                            let next = scrollbar_scroll_for_pointer(m, rel_y, grab);
+                            if let Some(open) = this.docs.get_mut(idx) {
+                                open.scroll_y = next;
+                            }
+                            grab
+                        }
+                        None => 0.0,
+                    };
+                    this.scrollbar_drag = Some(ScrollbarDrag {
+                        idx,
+                        group,
+                        axis: ScrollAxis::Vertical,
+                        grab,
+                    });
+                    window.set_pointer_capture(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
+                let Some(drag) = this.scrollbar_drag else {
+                    return;
                 };
-                let content_h = this.active_row_count() as f32 * LINE_H + 8.0;
-                let max_y = (content_h - this.geom.vp_h).max(0.0);
-                if let Some(open) = this.active_doc_mut() {
-                    open.scroll_y = frac * max_y;
+                if drag.idx != idx || drag.group != group || drag.axis != ScrollAxis::Vertical {
+                    return;
                 }
-                this.focus = FocusArea::Editor;
+                if e.pressed_button != Some(MouseButton::Left) {
+                    this.scrollbar_drag = None;
+                    cx.notify();
+                    return;
+                }
+                window.set_pointer_capture(cx);
+                this.scrollbar_drag_to(
+                    idx,
+                    group,
+                    ScrollAxis::Vertical,
+                    e.position.x.0,
+                    e.position.y.0,
+                    drag.grab,
+                );
                 cx.stop_propagation();
                 cx.notify();
-            }),
-        );
-        if content_h > vp_h {
-            let thumb_h = (vp_h * vp_h / content_h).max(24.0);
-            let travel = (vp_h - thumb_h).max(0.0);
-            let max_y = (content_h - vp_h).max(1.0);
-            let frac = (scroll_y / max_y).clamp(0.0, 1.0);
-            let thumb_top = frac * travel;
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.scrollbar_drag.is_some_and(|d| {
+                        d.idx == idx
+                            && d.group == group
+                            && d.axis == ScrollAxis::Vertical
+                    }) {
+                        this.scrollbar_drag = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            );
+        if let Some(metrics) = v_metrics {
+            let thumb_class = if v_dragging {
+                "scrollbar-thumb dragging"
+            } else {
+                "scrollbar-thumb"
+            };
             scrollbar = scrollbar.child(
                 div()
-                    .class("scrollbar-thumb")
-                    .top(px(thumb_top))
-                    .h(px(thumb_h)),
+                    .id(group_scoped_id("scrollbar-v-thumb", group))
+                    .class(thumb_class)
+                    .top(px(metrics.thumb_pos))
+                    .h(px(metrics.thumb_len)),
             );
         }
+
+        // horizontal scrollbar: hidden when wrapped or when lines fit
+        let h_metrics = horizontal_scrollbar_metrics(
+            self.docs[idx].max_line_cols,
+            char_w,
+            gutter_w,
+            vp_w,
+            scroll_x,
+            wrapped,
+        );
+        let h_dragging = self.scrollbar_drag.is_some_and(|d| {
+            d.idx == idx && d.group == group && d.axis == ScrollAxis::Horizontal
+        });
+        let hscrollbar = h_metrics.map(|metrics| {
+            let h_class = if h_dragging {
+                "scrollbar-h-track dragging"
+            } else {
+                "scrollbar-h-track"
+            };
+            let thumb_class = if h_dragging {
+                "scrollbar-h-thumb dragging"
+            } else {
+                "scrollbar-h-thumb"
+            };
+            let mut track = div()
+                .id(group_scoped_id("scrollbar-h", group))
+                .class(h_class)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                        if this.split.is_some() {
+                            this.focus_editor_group(group);
+                        }
+                        this.focus = FocusArea::Editor;
+                        this.refresh_active_wrap();
+                        let track_w = (this.geom.vp_w - 14.0).max(1.0);
+                        let rel_x = (e.position.x.0 - this.geom.vp_x).clamp(0.0, track_w);
+                        let wrapped = this.doc_wrapped(idx);
+                        let metrics = this.docs.get(idx).and_then(|open| {
+                            horizontal_scrollbar_metrics(
+                                open.max_line_cols,
+                                this.char_w,
+                                this.gutter_w,
+                                this.geom.vp_w,
+                                open.scroll_x,
+                                wrapped,
+                            )
+                        });
+                        let grab = match metrics {
+                            Some(m)
+                                if rel_x >= m.thumb_pos
+                                    && rel_x <= m.thumb_pos + m.thumb_len =>
+                            {
+                                rel_x - m.thumb_pos
+                            }
+                            Some(m) => {
+                                let grab = m.thumb_len * 0.5;
+                                let next = scrollbar_scroll_for_pointer(m, rel_x, grab);
+                                if let Some(open) = this.docs.get_mut(idx) {
+                                    open.scroll_x = next;
+                                }
+                                grab
+                            }
+                            None => 0.0,
+                        };
+                        this.scrollbar_drag = Some(ScrollbarDrag {
+                            idx,
+                            group,
+                            axis: ScrollAxis::Horizontal,
+                            grab,
+                        });
+                        window.set_pointer_capture(cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
+                    let Some(drag) = this.scrollbar_drag else {
+                        return;
+                    };
+                    if drag.idx != idx
+                        || drag.group != group
+                        || drag.axis != ScrollAxis::Horizontal
+                    {
+                        return;
+                    }
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        this.scrollbar_drag = None;
+                        cx.notify();
+                        return;
+                    }
+                    window.set_pointer_capture(cx);
+                    this.scrollbar_drag_to(
+                        idx,
+                        group,
+                        ScrollAxis::Horizontal,
+                        e.position.x.0,
+                        e.position.y.0,
+                        drag.grab,
+                    );
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.scrollbar_drag.is_some_and(|d| {
+                            d.idx == idx
+                                && d.group == group
+                                && d.axis == ScrollAxis::Horizontal
+                        }) {
+                            this.scrollbar_drag = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }),
+                );
+            track = track.child(
+                div()
+                    .id(group_scoped_id("scrollbar-h-thumb", group))
+                    .class(thumb_class)
+                    .left(px(metrics.thumb_pos))
+                    .w(px(metrics.thumb_len)),
+            );
+            track
+        });
 
         let viewport_id = group_scoped_id("editor-viewport", group);
         let mut viewport = div()
@@ -4848,6 +5200,9 @@ impl Workbench {
             )
             .child(gutter)
             .child(scrollbar);
+        if let Some(hscrollbar) = hscrollbar {
+            viewport = viewport.child(hscrollbar);
+        }
         for layer in layers {
             viewport = viewport.child(layer);
         }
@@ -5256,6 +5611,52 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrollbar_metrics_and_pointer_mapping() {
+        // Vertical: 100 rows * 19 + 8 = 1908 content, 500 viewport.
+        let geom = vertical_scrollbar_metrics(100, 500.0, 704.0).expect("overflow");
+        assert!((geom.max_scroll - 1408.0).abs() < 0.01);
+        assert!((geom.thumb_len - (500.0 * 500.0 / 1908.0)).abs() < 0.01);
+        assert!((geom.travel - (500.0 - geom.thumb_len)).abs() < 0.01);
+        assert!((geom.thumb_pos - geom.travel * 0.5).abs() < 0.01);
+
+        // Short documents have no scrollbar metrics.
+        assert!(vertical_scrollbar_metrics(2, 500.0, 0.0).is_none());
+        assert!(vertical_scrollbar_metrics(100, 1908.0, 0.0).is_none());
+
+        // Dragging preserves the grab offset: moving the pointer by delta moves
+        // the thumb top by the same delta.
+        let grab = 10.0;
+        let start = geom.thumb_pos + grab;
+        let delta = 50.0;
+        let moved = scrollbar_scroll_for_pointer(geom, start + delta, grab);
+        let expected = (geom.thumb_pos + delta) / geom.travel * geom.max_scroll;
+        assert!((moved - expected).abs() < 0.01);
+        // Dragging past either end clamps to the scroll range.
+        assert_eq!(
+            scrollbar_scroll_for_pointer(geom, 1000.0, grab),
+            geom.max_scroll
+        );
+        assert_eq!(scrollbar_scroll_for_pointer(geom, -100.0, grab), 0.0);
+
+        // Horizontal metrics follow clamp_scroll: content = cols * char_w +
+        // TEXT_PAD * 2 + 40; visible = (vp_w - gutter - 14).max(40);
+        // track = vp_w - 14. Hidden when wrapped or when content fits.
+        let h = horizontal_scrollbar_metrics(200, 8.0, 50.0, 800.0, 0.0, false)
+            .expect("horizontal overflow");
+        let content_w = 200.0 * 8.0 + TEXT_PAD * 2.0 + 40.0;
+        let visible_w = 800.0 - 50.0 - 14.0;
+        assert!((h.max_scroll - (content_w - visible_w)).abs() < 0.01);
+        let track_w = 800.0 - 14.0;
+        assert!((h.thumb_len - track_w * visible_w / content_w).abs() < 0.01);
+        assert!(horizontal_scrollbar_metrics(20, 8.0, 50.0, 800.0, 0.0, false).is_none());
+        assert!(horizontal_scrollbar_metrics(200, 8.0, 50.0, 800.0, 0.0, true).is_none());
+        // Pointer at the end of the track scrolls to max_scroll.
+        assert!(
+            (scrollbar_scroll_for_pointer(h, track_w + 1.0, 0.0) - h.max_scroll).abs() < 0.01
+        );
+    }
 
     #[test]
     fn inlay_hint_shift_uses_padding_and_columns() {

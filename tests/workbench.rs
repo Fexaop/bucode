@@ -11441,6 +11441,153 @@ fn toggle_minimap_persists_and_rerenders() {
 }
 
 #[test]
+fn scrollbar_thumb_drag_centering_and_horizontal_scrollbar() {
+    let dir = temp_dir("scrollbar-drag");
+    let file = dir.join("long.txt");
+    let mut text = String::new();
+    for i in 0..120 {
+        text.push_str(&format!("line {i} {}\n", "x".repeat(180)));
+    }
+    std::fs::write(&file, text).unwrap();
+    let cfg = temp_config("scrollbar-drag");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+
+        let vtrack = cx.element_bounds(w, "scrollbar-v").expect("vertical track");
+        let vthumb = cx
+            .element_bounds(w, "scrollbar-v-thumb")
+            .expect("vertical thumb");
+        let htrack = cx
+            .element_bounds(w, "scrollbar-h")
+            .expect("horizontal track");
+        let hthumb = cx
+            .element_bounds(w, "scrollbar-h-thumb")
+            .expect("horizontal thumb");
+        assert!(vthumb.size.height >= 24.0);
+        assert!(hthumb.size.width >= 24.0);
+
+        let (vp_y, vp_w, vp_h, row_count, char_w, gutter_w, max_cols) = {
+            let wb = wb(&h, cx);
+            (
+                wb.geom.vp_y,
+                wb.geom.vp_w,
+                wb.geom.vp_h,
+                wb.active_row_count().max(1),
+                wb.char_w,
+                wb.gutter_w,
+                wb.docs[0].max_line_cols,
+            )
+        };
+        let content_h = row_count as f32 * LINE_H + 8.0;
+        let max_scroll = (content_h - vp_h).max(0.0);
+        assert!(max_scroll > 0.0);
+        let thumb_len = (vp_h * vp_h / content_h).clamp(24.0, vp_h);
+        let travel = (vp_h - thumb_len).max(0.0);
+
+        // Clicking the track outside the thumb centers the thumb at the
+        // pointer (and a press/release leaves no active drag).
+        let track_x = vtrack.origin.x + 7.0;
+        let click_y = vp_y + vp_h * 0.85;
+        cx.simulate_click(w, track_x, click_y);
+        cx.draw(w);
+        let expected =
+            ((vp_h * 0.85 - thumb_len * 0.5).clamp(0.0, travel) / travel) * max_scroll;
+        let clicked = wb(&h, cx).docs[0].scroll_y;
+        assert!(
+            (clicked - expected).abs() < 2.0,
+            "click scroll {clicked} vs {expected}"
+        );
+        assert!(wb(&h, cx).scrollbar_drag.is_none());
+
+        // Pressing inside the thumb preserves the grab offset without snapping
+        // the viewport; dragging by 50px moves the thumb top by 50px.
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].scroll_y = 0.0;
+            cx.notify();
+        });
+        cx.draw(w);
+        let start_y = vp_y + 10.0;
+        cx.simulate_press(w, track_x, start_y);
+        cx.draw(w);
+        assert!(wb(&h, cx).scrollbar_drag.is_some());
+        assert_eq!(wb(&h, cx).docs[0].scroll_y, 0.0);
+        cx.simulate_release(w, track_x, start_y);
+        cx.draw(w);
+        assert!(wb(&h, cx).scrollbar_drag.is_none());
+
+        cx.simulate_drag(w, (track_x, start_y), (track_x, start_y + 50.0));
+        cx.draw(w);
+        let dragged = wb(&h, cx).docs[0].scroll_y;
+        let expected_drag = (50.0 / travel) * max_scroll;
+        assert!(
+            (dragged - expected_drag).abs() < 2.0,
+            "drag scroll {dragged} vs {expected_drag}"
+        );
+        assert!(wb(&h, cx).scrollbar_drag.is_none());
+
+        // Horizontal scrollbar drag follows clamp_scroll's horizontal range.
+        let content_w = max_cols as f32 * char_w + TEXT_PAD * 2.0 + 40.0;
+        let visible_w = (vp_w - gutter_w - 14.0).max(40.0);
+        let track_w = (vp_w - 14.0).max(1.0);
+        let h_max = (content_w - visible_w).max(0.0);
+        assert!(h_max > 0.0);
+        let h_thumb = (track_w * visible_w / content_w).clamp(24.0, track_w);
+        let h_travel = (track_w - h_thumb).max(0.0);
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].scroll_x = 0.0;
+            cx.notify();
+        });
+        cx.draw(w);
+        let h_start = htrack.origin.x + 10.0;
+        let h_y = htrack.origin.y + 7.0;
+        cx.simulate_press(w, h_start, h_y);
+        cx.draw(w);
+        assert!(wb(&h, cx).scrollbar_drag.is_some());
+        cx.simulate_release(w, h_start, h_y);
+        cx.simulate_drag(w, (h_start, h_y), (h_start + 60.0, h_y));
+        cx.draw(w);
+        let h_dragged = wb(&h, cx).docs[0].scroll_x;
+        let h_expected = (60.0 / h_travel).min(1.0) * h_max;
+        assert!(
+            (h_dragged - h_expected).abs() < 2.0,
+            "horizontal drag {h_dragged} vs {h_expected}"
+        );
+        assert!(wb(&h, cx).scrollbar_drag.is_none());
+
+        // Word wrap hides the horizontal scrollbar and zeroes scroll_x.
+        h.update(cx, |wb, _, cx| {
+            wb.settings.word_wrap = true;
+            wb.clamp_scroll();
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "scrollbar-h").is_none());
+        assert_eq!(wb(&h, cx).docs[0].scroll_x, 0.0);
+
+        // Unwrapped short documents have no horizontal overflow either.
+        h.update(cx, |wb, _, cx| {
+            wb.settings.word_wrap = false;
+            wb.clamp_scroll();
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "scrollbar-h").is_some());
+        let short = dir.join("short.txt");
+        std::fs::write(&short, "short line\nsecond\n").unwrap();
+        h.update(cx, |wb, _, cx| {
+            wb.load_file(&short);
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "scrollbar-h").is_none());
+        assert!(cx.element_bounds(w, "scrollbar-v").is_some());
+        assert!(cx.element_bounds(w, "scrollbar-v-thumb").is_none());
+    });
+}
+
+#[test]
 fn toggle_menu_bar_hides_menus_persists_and_reloads() {
     let dir = temp_dir("toggle-menubar");
     let file = dir.join("a.txt");

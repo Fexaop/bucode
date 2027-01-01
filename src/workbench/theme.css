@@ -1397,7 +1397,9 @@ html, body {
   background: var(--scrollbar);
 }
 
-.scrollbar-thumb:hover {
+.scrollbar-thumb:hover,
+.scrollbar-track.dragging .scrollbar-thumb,
+.scrollbar-thumb.dragging {
   background: var(--scrollbar-hover);
 }
 
@@ -1416,6 +1418,12 @@ html, body {
   height: 6px;
   border-radius: 3px;
   background: var(--scrollbar);
+}
+
+.scrollbar-h-thumb:hover,
+.scrollbar-h-track.dragging .scrollbar-h-thumb,
+.scrollbar-h-thumb.dragging {
+  background: var(--scrollbar-hover);
 }
 
 /* ---- syntax tokens ---------------------------------------------------- */
