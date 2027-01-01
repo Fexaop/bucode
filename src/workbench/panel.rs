@@ -10,7 +10,7 @@ use blenderui::prelude::*;
 use crate::model::document::{Position, char_col_from_utf16};
 use crate::model::settings::TerminalProfile;
 use crate::model::task::{ProblemApplyTo, TaskProblem, TaskProblemMatcherSet};
-use crate::model::terminal::{Cell, TermColor, TerminalModel};
+use crate::model::terminal::{Cell, TermColor, TerminalModel, TerminalMouseEvent};
 use crate::services::lsp::{Diagnostic, LspPosition, LspRange};
 use crate::services::pty::{TerminalCallback, TerminalEvent, TerminalSession, TerminalSpec};
 
@@ -1575,6 +1575,43 @@ impl Workbench {
         cx.notify();
     }
 
+    fn terminal_mouse_report(&mut self, event: TerminalMouseEvent) -> bool {
+        let Some(bytes) = self
+            .terminal
+            .as_ref()
+            .and_then(|view| view.model.encode_mouse_event(event))
+        else {
+            return false;
+        };
+        if let Some(view) = self.terminal.as_mut() {
+            view.menu_pos = None;
+            view.scroll_back = 0;
+            view.selecting = false;
+        }
+        let wrote = self.write_terminal_input(&bytes);
+        if wrote {
+            self.focus = FocusArea::Terminal;
+        }
+        wrote
+    }
+
+    fn terminal_mouse_cell_at(
+        &self,
+        e_position: Point<Pixels>,
+        window: &Window,
+        term_char_w: f32,
+    ) -> Option<(usize, usize)> {
+        let view = self.terminal.as_ref()?;
+        let bounds = window.bounds_of("terminal")?;
+        let rel_x = e_position.x.0 - bounds.origin.x;
+        let rel_y = e_position.y.0 - bounds.origin.y;
+        let row = ((rel_y / TERM_LINE_H).floor().max(0.0) as usize)
+            .min(view.rows.saturating_sub(1));
+        let col = ((rel_x / term_char_w.max(1.0)).floor().max(0.0) as usize)
+            .min(view.cols.saturating_sub(1));
+        Some((row, col))
+    }
+
     fn write_terminal_input(&mut self, bytes: &[u8]) -> bool {
         let custom_id = if self.task_is_custom {
             self.task_execution_id.clone()
@@ -3081,33 +3118,91 @@ impl Workbench {
             } else {
                 "terminal"
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                    this.focus = FocusArea::Terminal;
-                    this.terminal_search.open = false;
-                    cx.stop_propagation();
-                    let cell = {
-                        let Some(view) = this.terminal.as_ref() else {
-                            return;
-                        };
-                        let Some(bounds) = window.bounds_of("terminal") else {
-                            return;
-                        };
-                        let rel_x = e.position.x.0 - bounds.origin.x;
-                        let rel_y = e.position.y.0 - bounds.origin.y;
-                        terminal_cell_at(view, rel_x, rel_y, term_char_w)
-                    };
+            .on_any_mouse_down(cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                this.focus = FocusArea::Terminal;
+                this.terminal_search.open = false;
+                cx.stop_propagation();
+                let tracking = this
+                    .terminal
+                    .as_ref()
+                    .map(|view| view.model.mouse_tracking())
+                    .unwrap_or(false);
+                if tracking && !e.modifiers.shift {
+                    if let Some((row, col)) =
+                        this.terminal_mouse_cell_at(e.position, window, term_char_w)
+                    {
+                        let _ = this.terminal_mouse_report(TerminalMouseEvent::Press {
+                            button: match e.button {
+                                MouseButton::Left => 0,
+                                MouseButton::Middle => 1,
+                                MouseButton::Right => 2,
+                            },
+                            row,
+                            col,
+                            shift: e.modifiers.shift,
+                            alt: e.modifiers.alt,
+                            ctrl: e.modifiers.control,
+                        });
+                    }
                     if let Some(view) = this.terminal.as_mut() {
-                        view.menu_pos = None;
-                        view.selecting = true;
-                        view.selection_anchor = Some(cell);
-                        view.selection_head = Some(cell);
+                        view.selection_anchor = None;
+                        view.selection_head = None;
                     }
                     cx.notify();
-                }),
-            )
+                    return;
+                }
+                if e.button != MouseButton::Left {
+                    if let Some(view) = this.terminal.as_mut() {
+                        view.menu_pos = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+                let cell = {
+                    let Some(view) = this.terminal.as_ref() else {
+                        return;
+                    };
+                    let Some(bounds) = window.bounds_of("terminal") else {
+                        return;
+                    };
+                    let rel_x = e.position.x.0 - bounds.origin.x;
+                    let rel_y = e.position.y.0 - bounds.origin.y;
+                    terminal_cell_at(view, rel_x, rel_y, term_char_w)
+                };
+                if let Some(view) = this.terminal.as_mut() {
+                    view.menu_pos = None;
+                    view.selecting = true;
+                    view.selection_anchor = Some(cell);
+                    view.selection_head = Some(cell);
+                }
+                cx.notify();
+            }))
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
+                let tracking = this
+                    .terminal
+                    .as_ref()
+                    .map(|view| view.model.mouse_tracking() && !e.modifiers.shift)
+                    .unwrap_or(false);
+                if tracking {
+                    if let Some((row, col)) =
+                        this.terminal_mouse_cell_at(e.position, window, term_char_w)
+                    {
+                        let button = e.pressed_button.map(|button| match button {
+                            MouseButton::Left => 0,
+                            MouseButton::Middle => 1,
+                            MouseButton::Right => 2,
+                        });
+                        let _ = this.terminal_mouse_report(TerminalMouseEvent::Motion {
+                            button,
+                            row,
+                            col,
+                            shift: e.modifiers.shift,
+                            alt: e.modifiers.alt,
+                            ctrl: e.modifiers.control,
+                        });
+                    }
+                    return;
+                }
                 if e.pressed_button != Some(MouseButton::Left) {
                     return;
                 }
@@ -3132,9 +3227,78 @@ impl Workbench {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(move |this, e: &MouseUpEvent, window, cx| {
+                    let tracking = this
+                        .terminal
+                        .as_ref()
+                        .map(|view| view.model.mouse_tracking() && !e.modifiers.shift)
+                        .unwrap_or(false);
+                    if tracking {
+                        if let Some((row, col)) =
+                            this.terminal_mouse_cell_at(e.position, window, term_char_w)
+                        {
+                            let _ = this.terminal_mouse_report(TerminalMouseEvent::Release {
+                                button: 0,
+                                row,
+                                col,
+                                shift: e.modifiers.shift,
+                                alt: e.modifiers.alt,
+                                ctrl: e.modifiers.control,
+                            });
+                        }
+                    }
                     if let Some(view) = this.terminal.as_mut() {
                         view.selecting = false;
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(move |this, e: &MouseUpEvent, window, cx| {
+                    let tracking = this
+                        .terminal
+                        .as_ref()
+                        .map(|view| view.model.mouse_tracking() && !e.modifiers.shift)
+                        .unwrap_or(false);
+                    if tracking {
+                        if let Some((row, col)) =
+                            this.terminal_mouse_cell_at(e.position, window, term_char_w)
+                        {
+                            let _ = this.terminal_mouse_report(TerminalMouseEvent::Release {
+                                button: 1,
+                                row,
+                                col,
+                                shift: e.modifiers.shift,
+                                alt: e.modifiers.alt,
+                                ctrl: e.modifiers.control,
+                            });
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseUpEvent, window, cx| {
+                    let tracking = this
+                        .terminal
+                        .as_ref()
+                        .map(|view| view.model.mouse_tracking() && !e.modifiers.shift)
+                        .unwrap_or(false);
+                    if tracking {
+                        if let Some((row, col)) =
+                            this.terminal_mouse_cell_at(e.position, window, term_char_w)
+                        {
+                            let _ = this.terminal_mouse_report(TerminalMouseEvent::Release {
+                                button: 2,
+                                row,
+                                col,
+                                shift: e.modifiers.shift,
+                                alt: e.modifiers.alt,
+                                ctrl: e.modifiers.control,
+                            });
+                        }
                     }
                     cx.notify();
                 }),
@@ -3142,6 +3306,18 @@ impl Workbench {
             .on_context_menu(cx.listener(|this, e: &ContextMenuEvent, window, cx| {
                 cx.stop_propagation();
                 this.focus = FocusArea::Terminal;
+                let suppress = this
+                    .terminal
+                    .as_ref()
+                    .map(|view| view.model.mouse_tracking() && !e.modifiers.shift)
+                    .unwrap_or(false);
+                if suppress {
+                    if let Some(view) = this.terminal.as_mut() {
+                        view.menu_pos = None;
+                    }
+                    cx.notify();
+                    return;
+                }
                 let pos = window.bounds_of("terminal").map(|bounds| {
                     (
                         e.position.x.0 - bounds.origin.x,
@@ -3153,7 +3329,31 @@ impl Workbench {
                 }
                 cx.notify();
             }))
-            .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
+            .on_scroll_wheel(cx.listener(move |this, e: &ScrollWheelEvent, window, cx| {
+                let tracking = this
+                    .terminal
+                    .as_ref()
+                    .map(|view| view.model.mouse_tracking() && !e.modifiers.shift)
+                    .unwrap_or(false);
+                if tracking {
+                    if let Some((row, col)) =
+                        this.terminal_mouse_cell_at(e.position, window, term_char_w)
+                    {
+                        if e.delta.abs() > 0.0001 {
+                            let _ = this.terminal_mouse_report(TerminalMouseEvent::Wheel {
+                                up: e.delta > 0.0,
+                                row,
+                                col,
+                                shift: e.modifiers.shift,
+                                alt: e.modifiers.alt,
+                                ctrl: e.modifiers.control,
+                            });
+                        }
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if let Some(view) = this.terminal.as_mut() {
                     let max_back = view.model.scrollback_len();
                     let delta = e.delta.round() as i32;

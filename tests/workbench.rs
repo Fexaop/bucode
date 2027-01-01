@@ -12958,6 +12958,66 @@ fn terminal_find_highlights_cycles_scrollback_and_resets_on_clear() {
 }
 
 #[test]
+#[cfg(unix)]
+fn terminal_mouse_reporting_forwards_clicks_and_wheel() {
+    let dir = temp_dir("term-mouse");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("term-mouse");
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let script = r#"stty -echo
+printf 'MOUSE_READY\033[?1000h\033[?1006h'
+IFS= read -r line
+printf '%s' "$line" | od -An -tx1 | tr -d ' \n'"#;
+        h.update(cx, |wb, _, cx| {
+            wb.start_terminal_command(
+                vec!["/bin/sh".into(), "-c".into(), script.into()],
+                Some(dir.clone()),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal.as_ref().is_some_and(|t| {
+                t.model.screen_text().contains("MOUSE_READY")
+                    && t.model.mouse_tracking()
+                    && t.model.mouse_sgr()
+            })
+        });
+        assert!(
+            ready,
+            "terminal did not enable mouse tracking: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        let bounds = cx.element_bounds(w, "terminal").expect("terminal bounds");
+        let char_w = (wb(&h, cx).char_w * 12.0 / 13.0).max(4.0);
+        let x = bounds.origin.x + char_w * 0.5;
+        let y = bounds.origin.y + 8.0;
+        cx.simulate_click(w, x, y);
+        cx.draw(w);
+        cx.simulate_scroll(w, x, y, 1);
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let expected = "1b5b3c303b313b314d1b5b3c303b313b316d1b5b3c36343b313b314d";
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.all_text().contains(expected))
+        });
+        assert!(
+            got,
+            "mouse reports missing; expected {expected}; screen: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+    });
+}
+
+#[test]
 fn terminal_ctrl_backtick_default_shell_accepts_typing() {
     let dir = temp_dir("term-default-shell");
     let file = dir.join("a.txt");
