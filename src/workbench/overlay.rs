@@ -1007,13 +1007,21 @@ impl Workbench {
                 }
             }
             PaletteMode::QuickOpen => {
-                let root = self.workspace.root.as_deref();
+                let relative = |path: &Path| -> Cow<'_, str> {
+                    let owned = self
+                        .workspace
+                        .relative_to_folder(path)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .into_owned();
+                    Cow::Owned(owned)
+                };
                 if query.is_empty() {
                     for path in self.workspace.file_index.iter().take(MAX_FILE_ITEMS) {
                         scored.push((
                             0,
                             PaletteItem {
-                                label: relative_path_cow(path, root).into_owned(),
+                                label: relative(path).into_owned(),
                                 detail: String::new(),
                                 positions: Vec::new(),
                                 payload: PalettePayload::File(path.clone()),
@@ -1026,7 +1034,7 @@ impl Workbench {
                     let mut matcher = FuzzyMatcher::new(query);
                     let mut matches: Vec<(i64, usize)> = Vec::new();
                     for (idx, path) in self.workspace.file_index.iter().enumerate() {
-                        if let Some(score) = matcher.score(&relative_path_cow(path, root)) {
+                        if let Some(score) = matcher.score(&relative(path)) {
                             matches.push((score, idx));
                         }
                     }
@@ -1034,13 +1042,13 @@ impl Workbench {
                     for (score, idx) in matches.into_iter().take(MAX_FILE_ITEMS) {
                         let path = &self.workspace.file_index[idx];
                         let positions = matcher
-                            .match_candidate(&relative_path_cow(path, root))
+                            .match_candidate(&relative(path))
                             .map(|m| m.positions)
                             .unwrap_or_default();
                         scored.push((
                             score,
                             PaletteItem {
-                                label: relative_path_cow(path, root).into_owned(),
+                                label: relative(path).into_owned(),
                                 detail: String::new(),
                                 positions,
                                 payload: PalettePayload::File(path.clone()),

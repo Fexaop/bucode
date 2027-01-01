@@ -97,6 +97,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "file.open_workspace",
+        title: "Open Workspace...",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
         id: "file.save",
         title: "Save",
         group: CommandGroup::File,
@@ -1540,8 +1546,10 @@ pub fn canonical_command_id(id: &str) -> &str {
         "workbench.action.files.openFile" | "workbench.action.files.openFileFolder" => {
             "file.open_file"
         }
-        "workbench.action.files.openFolder"
-        | "workbench.action.files.openFolderViaWorkspace" => "file.open_folder",
+        "workbench.action.files.openFolder" => "file.open_folder",
+        "workbench.action.files.openFolderViaWorkspace" | "workbench.action.openWorkspace" => {
+            "file.open_workspace"
+        }
         "workbench.action.files.save" => "file.save",
         "workbench.action.files.saveAs" => "file.save_as",
         "workbench.action.files.saveAll" => "file.save_all",

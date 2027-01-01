@@ -243,6 +243,13 @@ are reusable by debug/tasks/Git/extensions; headless tests pass.
 ### 2.3 Workspace and session (`src/model/workspace.rs`, `src/model/session.rs`, `src/services/persist.rs`)
 
 - Multi-root `.code-workspace` support, folder add/remove/reorder, workspace trust.
+  - Implemented: JSONC workspace-file opening (`folders` relative/absolute paths,
+    optional names, invalid folder skipping, `file.open_workspace`), per-folder
+    Explorer trees/headers and confined file operations, all-folder quick-open
+    index, workspace-file session/backup identity, and workspace context keys.
+  - Deferred: editing the workspace file (add/remove/reorder/save), per-folder
+    settings/watchers/git/LSP/debug/extension hosts, search across secondary
+    folders, and workspace trust.
 - Recent files/workspaces, reopen with encoding/EOL, folders as workspaces.
 - Backup/hot exit, untitled buffers, crash recovery, dirty restore prompts.
 - Session restore of editors/groups/scroll/selection/folds/terminals/search state.
