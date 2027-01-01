@@ -4181,6 +4181,106 @@ fn git_panel_stage_commit_and_discard() {
 }
 
 #[test]
+fn explorer_outline_jumps_and_timeline_opens_commit_diff() {
+    if !require_git("explorer_outline_jumps_and_timeline_opens_commit_diff") {
+        return;
+    }
+    let dir = temp_dir("explorer-outline-timeline");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "commit.gpgsign", "false"]);
+    let file = dir.join("sample.py");
+    let first = "class Widget:\n    def render(self):\n        pass\n\ndef top():\n    pass\n";
+    let second = "class Widget:\n    def render(self):\n        return 1\n\ndef top():\n    pass\n";
+    std::fs::write(&file, first).unwrap();
+    run(&["add", "sample.py"]);
+    run(&["commit", "-q", "-m", "initial widget"]);
+    std::fs::write(&file, second).unwrap();
+    run(&["add", "sample.py"]);
+    run(&["commit", "-q", "-m", "render returns one"]);
+    let cfg = temp_config("explorer-outline-timeline");
+    let timeout = std::time::Duration::from_secs(10);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        // Footer sections start collapsed.
+        assert!(cx.element_bounds(w, "outline-row-0").is_none());
+        assert!(cx.element_bounds(w, "timeline-row-0").is_none());
+
+        // Expanding Outline shows the active Python symbols and clicking one
+        // moves the editor cursor to its declaration line.
+        let b = cx.element_bounds(w, "explorer-outline").expect("outline header");
+        cx.simulate_click(w, b.origin.x + 40.0, b.origin.y + 10.0);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "outline-row-0").is_some());
+        let row = cx.element_bounds(w, "outline-row-1").expect("method outline row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Editor);
+            assert_eq!(wb.docs[0].doc.cursor().line, 1);
+            assert_eq!(wb.docs[0].doc.cursor().col, 8);
+        }
+
+        // Expanding Timeline loads the file history in the background.
+        let b = cx.element_bounds(w, "explorer-timeline").expect("timeline header");
+        cx.simulate_click(w, b.origin.x + 40.0, b.origin.y + 10.0);
+        cx.draw(w);
+        let start = std::time::Instant::now();
+        let loaded = loop {
+            cx.run_pending();
+            cx.draw(w);
+            if cx.element_bounds(w, "timeline-row-0").is_some() {
+                break true;
+            }
+            if start.elapsed() > timeout {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        };
+        assert!(loaded, "timeline did not load rows");
+
+        // Clicking the newest commit opens a diff of its parent against the
+        // working copy (right side stays backed by the real file).
+        let row = cx.element_bounds(w, "timeline-row-0").expect("timeline row");
+        cx.simulate_click(w, row.origin.x + 60.0, row.origin.y + 10.0);
+        cx.draw(w);
+        let opened = pump_until(cx, w, &h, timeout, |wb| wb.diff_editor.is_some());
+        assert!(
+            opened,
+            "timeline diff did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        let wb = wb(&h, cx);
+        let diff = wb.diff_editor.as_ref().expect("diff editor");
+        assert_eq!(diff.left_text, first);
+        assert_eq!(diff.right_text, second);
+        assert!(diff.left_path.is_none());
+        assert_eq!(diff.right_path.as_deref(), Some(file.as_path()));
+        assert!(diff.left_label.contains("sample.py"));
+        assert_eq!(diff.right_label, "sample.py");
+        assert_eq!(wb.focus, bucode::workbench::FocusArea::Diff);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn extension_host_runs_command_edits_and_shows_status() {
     let dir = temp_dir("exthost-ws");
     let file = dir.join("sample.txt");

@@ -390,6 +390,108 @@ fn query_stashes(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// One commit entry in a file's Timeline history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitFileCommit {
+    pub hash: String,
+    pub short_hash: String,
+    /// First parent hash, or empty for a root commit.
+    pub parent: String,
+    pub author: String,
+    pub date: String,
+    pub subject: String,
+}
+
+/// Resolve a workspace file path to a path relative to the repository top.
+fn repo_relative_file(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let top = repo_top_level(root)?;
+    let top_canon = top.canonicalize().unwrap_or_else(|_| top.clone());
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let canon = full.canonicalize().unwrap_or(full);
+    let rel = canon
+        .strip_prefix(&top_canon)
+        .or_else(|_| canon.strip_prefix(&top))
+        .map_err(|_| "path is outside the repository".to_string())?
+        .to_path_buf();
+    if rel.as_os_str().is_empty()
+        || rel
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return Err("invalid repository path".to_string());
+    }
+    Ok((top_canon, rel))
+}
+
+/// Query recent commits touching `path` (bounded to `limit` entries).
+pub fn file_history(root: &Path, path: &Path, limit: usize) -> Result<Vec<GitFileCommit>, String> {
+    let (top, rel) = repo_relative_file(root, path)?;
+    let limit = limit.clamp(1, 100);
+    let limit_arg = limit.to_string();
+    let rel_string = rel.to_string_lossy().into_owned();
+    let out = run_git_query(
+        &top,
+        &[
+            "log",
+            "--follow",
+            "--date=short",
+            "--format=%x1e%H%x1f%h%x1f%P%x1f%an%x1f%ad%x1f%s",
+            "-n",
+            &limit_arg,
+            "--",
+            &rel_string,
+        ],
+    )?;
+    let mut commits = Vec::new();
+    for record in out.split('\x1e') {
+        let record = record.trim_matches(['\n', '\r']);
+        if record.is_empty() {
+            continue;
+        }
+        let mut fields = record.splitn(6, '\x1f');
+        let hash = fields.next().unwrap_or_default().trim();
+        let short_hash = fields.next().unwrap_or_default().trim();
+        let parents = fields.next().unwrap_or_default().trim();
+        let author = fields.next().unwrap_or_default().trim();
+        let date = fields.next().unwrap_or_default().trim();
+        let subject = fields.next().unwrap_or_default().trim();
+        if hash.is_empty() {
+            continue;
+        }
+        commits.push(GitFileCommit {
+            hash: hash.to_string(),
+            short_hash: if short_hash.is_empty() {
+                hash.chars().take(7).collect()
+            } else {
+                short_hash.to_string()
+            },
+            parent: parents.split_whitespace().next().unwrap_or_default().to_string(),
+            author: author.to_string(),
+            date: date.to_string(),
+            subject: subject.to_string(),
+        });
+    }
+    Ok(commits)
+}
+
+/// Read the contents of `path` at a git revision (`hash` or `hash^`).
+pub fn file_at_revision(root: &Path, path: &Path, rev: &str) -> Result<String, String> {
+    if rev.is_empty()
+        || rev.starts_with('-')
+        || rev.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("invalid git revision".to_string());
+    }
+    let (top, rel) = repo_relative_file(root, path)?;
+    let spec = format!("{rev}:{}", rel.to_string_lossy());
+    let bytes = run_git_raw(&top, ["show", &spec], true)?;
+    String::from_utf8(bytes).map_err(|err| format!("revision is not valid UTF-8: {err}"))
+}
+
 /// Fetch commit log and stash list. Both commands are independent, so they
 /// run concurrently on one scoped helper thread (bounded, joined before
 /// return) to keep extra data from adding their latencies together.
@@ -1359,6 +1461,60 @@ mod tests {
             resolve_workspace_path(&repo, Path::new("workspace/nested/a.txt")),
             sub.join("nested/a.txt")
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_history_and_revision_reads_committed_versions() {
+        if !git_available() {
+            return;
+        }
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("bucode-git-history-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&root);
+        init_test_repo(&root);
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let file = root.join("notes.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        run(&["add", "notes.txt"]);
+        run(&["commit", "-q", "-m", "initial notes"]);
+        let first = run(&["rev-parse", "HEAD"]);
+        std::fs::write(&file, "two\n").unwrap();
+        run(&["add", "notes.txt"]);
+        run(&["commit", "-q", "-m", "update notes"]);
+        let second = run(&["rev-parse", "HEAD"]);
+
+        let history = file_history(&root, &file, 10).unwrap();
+        assert_eq!(history.len(), 2, "{history:?}");
+        assert_eq!(history[0].hash, second);
+        assert_eq!(history[0].subject, "update notes");
+        assert_eq!(history[0].parent, first);
+        assert!(!history[0].short_hash.is_empty());
+        assert_eq!(history[1].hash, first);
+        assert_eq!(history[1].subject, "initial notes");
+        assert!(history[1].parent.is_empty());
+        assert_eq!(history[1].author, "Test");
+        assert!(history[0].date.len() >= 4);
+
+        assert_eq!(file_at_revision(&root, &file, &first).unwrap(), "one\n");
+        assert_eq!(file_at_revision(&root, &file, &second).unwrap(), "two\n");
+        assert!(file_at_revision(&root, &file, "-bad").is_err());
+        let outside = root.with_extension("outside");
+        std::fs::write(&outside, "x").unwrap();
+        assert!(file_history(&root, &outside, 10).is_err());
+        let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&root);
     }
 

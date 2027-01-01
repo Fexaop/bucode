@@ -10,6 +10,7 @@ mod cursor_undo;
 mod debug;
 mod diff;
 mod editor;
+mod explorer_views;
 mod extensions;
 mod git;
 mod icons;
@@ -2725,6 +2726,11 @@ pub struct Workbench {
     pub explorer_drag: Option<ExplorerDrag>,
     explorer_row_rects: Vec<ExplorerRowRect>,
     explorer_drag_suppress_click: bool,
+    /// Explorer footer Outline/Timeline expansion and caches.
+    pub(super) outline_expanded: bool,
+    outline_cache: Option<explorer_views::OutlineCache>,
+    pub(super) timeline_expanded: bool,
+    timeline: explorer_views::TimelineState,
     pub find: FindState,
     pub terminal_search: TerminalSearchState,
     pub dragging: bool,
@@ -3113,6 +3119,10 @@ impl Workbench {
             explorer_drag: None,
             explorer_row_rects: Vec::new(),
             explorer_drag_suppress_click: false,
+            outline_expanded: false,
+            outline_cache: None,
+            timeline_expanded: false,
+            timeline: explorer_views::TimelineState::default(),
             find: FindState::default(),
             terminal_search: TerminalSearchState::default(),
             dragging: false,

@@ -740,6 +740,74 @@ html, body {
   height: 22px;
 }
 
+.outline-list,
+.timeline-list {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.outline-row {
+  padding-right: 8px;
+  gap: 5px;
+}
+
+.outline-glyph {
+  width: 12px;
+  flex: none;
+  text-align: center;
+  color: var(--fg-dim);
+  font-size: 11px;
+}
+
+.outline-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.outline-detail {
+  margin-left: 6px;
+  color: var(--fg-dim);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.outline-empty {
+  padding: 4px 16px;
+  font-size: 12px;
+  color: var(--fg-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.timeline-row {
+  display: flex;
+  flex-direction: column;
+  padding: 3px 12px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.timeline-row:hover {
+  background: var(--hover);
+}
+
+.timeline-subject {
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.timeline-meta {
+  color: var(--fg-dim);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .activity-small {
   height: 48px;
 }
