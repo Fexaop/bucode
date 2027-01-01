@@ -285,6 +285,43 @@ impl OpenDoc {
         self.semantic_tokens_result_id = result_id;
     }
 
+    /// Merge a `textDocument/semanticTokens/range` response into the cached
+    /// document tokens, replacing only the lines covered by the requested
+    /// range so large documents can be tokenized viewport-by-viewport.
+    pub(super) fn merge_lsp_semantic_tokens_range(
+        &mut self,
+        version: u64,
+        start_line: usize,
+        end_line: usize,
+        mut spans: Vec<SemanticTokenSpan>,
+    ) {
+        if end_line < start_line {
+            return;
+        }
+        spans.retain(|span| span.line >= start_line && span.line <= end_line);
+        if self
+            .semantic_tokens
+            .as_ref()
+            .is_none_or(|(cached_version, _)| *cached_version != version)
+        {
+            self.set_semantic_tokens(version, spans);
+            return;
+        }
+        let mut by_line = std::mem::take(&mut self.semantic_tokens_by_line);
+        for line in start_line..=end_line {
+            by_line.remove(&line);
+        }
+        for span in &spans {
+            by_line.entry(span.line).or_default().push(*span);
+        }
+        if let Some((_, cached)) = self.semantic_tokens.as_mut() {
+            cached.retain(|span| span.line < start_line || span.line > end_line);
+            cached.extend(spans);
+            cached.sort_by_key(|span| (span.line, span.start));
+        }
+        self.semantic_tokens_by_line = by_line;
+    }
+
     /// Refresh the cached maximum display width after edits that do not go
     /// through the incremental typing/cursor path (formatting, completion,
     /// extension edits, deletes, workspace edits).
@@ -2825,6 +2862,8 @@ pub struct Workbench {
     fold_ranges_requested: Option<(PathBuf, u64)>,
     /// Version keyed direct-LSP semantic-tokens request for the active doc.
     lsp_semantic_tokens_requested: Option<(PathBuf, u64)>,
+    /// Version/viewport keyed direct-LSP semantic-tokens range request.
+    lsp_semantic_tokens_range_requested: Option<(PathBuf, u64, usize, usize)>,
     lsp_inlay_hints_requested: Option<(PathBuf, u64)>,
     lsp_code_lenses_requested: Option<(PathBuf, u64)>,
     pub(super) selection_chain: Option<SelectionChainState>,
@@ -3195,6 +3234,7 @@ impl Workbench {
             color_requested: None,
             fold_ranges_requested: None,
             lsp_semantic_tokens_requested: None,
+            lsp_semantic_tokens_range_requested: None,
             lsp_inlay_hints_requested: None,
             lsp_code_lenses_requested: None,
             selection_chain: None,
