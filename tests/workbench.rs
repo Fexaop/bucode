@@ -7010,6 +7010,277 @@ fn debugger_variable_expansion_and_set_variable_work() {
 }
 
 #[test]
+fn debugger_set_expression_uses_evaluate_name() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-set-expression");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-set-expression");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_string = log_path.display().to_string();
+    let log_json = serde_json::to_string(&log_string).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        format!(
+            r#"{{
+            "version": "0.2.0",
+            "configurations": [
+                {{
+                    "name": "Mock Debug",
+                    "type": "mock",
+                    "request": "launch",
+                    "program": "${{file}}",
+                    "nestedVariables": true,
+                    "env": {{ "MOCK_DAP_LOG": {log_json} }}
+                }}
+            ]
+        }}"#
+        ),
+    )
+    .unwrap();
+    let file_canon = file.canonicalize().unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            assert!(wb.debug.breakpoints.toggle(&file_canon, 3));
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let paused = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb
+                    .debug
+                    .variables
+                    .get(&1000)
+                    .is_some_and(|vars| vars.len() == 3 && vars.iter().any(|v| v.name == "obj"))
+        });
+        assert!(paused, "debugger did not pause: status={:?}", wb(&h, cx).debug.status);
+        assert!(wb(&h, cx).debug.supports_set_expression_request);
+        cx.draw(w);
+
+        let set_var = |cx: &mut App, id: &str, backspaces: usize, value: &str| {
+            let button = cx.element_bounds(w, id).unwrap_or_else(|| panic!("{id}"));
+            cx.simulate_click(w, button.origin.x + 5.0, button.origin.y + 8.0);
+            cx.draw(w);
+            assert!(matches!(wb(&h, cx).overlay, Overlay::Input(_)));
+            for _ in 0..backspaces {
+                cx.simulate_key(w, "", "BackSpace");
+            }
+            cx.draw(w);
+            type_str(cx, w, value);
+            cx.simulate_key(w, "", "Return");
+            cx.draw(w);
+        };
+
+        // `x` has an evaluateName, so the capability-enabled adapter receives
+        // setExpression instead of setVariable.
+        set_var(cx, "var-set-0-0", 2, "99");
+        let set_x = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .variables
+                .get(&1000)
+                .is_some_and(|vars| vars.iter().any(|v| v.name == "x" && v.value == "99"))
+                && wb
+                    .status_message
+                    .as_deref()
+                    .is_some_and(|msg| msg == "Set x = 99")
+        });
+        assert!(set_x, "setExpression did not update x: {:?}", wb(&h, cx).debug.variables.get(&1000));
+
+        // Expand `obj` and edit its child using the qualified evaluateName.
+        let obj_row = cx.element_bounds(w, "var-0-2").expect("obj row");
+        cx.simulate_click(w, obj_row.origin.x + 14.0, obj_row.origin.y + 8.0);
+        cx.draw(w);
+        let expanded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .variables
+                .get(&1002)
+                .is_some_and(|vars| vars.len() == 2)
+        });
+        assert!(expanded, "obj did not expand");
+        cx.draw(w);
+        set_var(cx, "var-set-0-2-0", 1, "7");
+        let set_a = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .variables
+                .get(&1002)
+                .is_some_and(|vars| vars.iter().any(|v| v.name == "a" && v.value == "7"))
+                && wb
+                    .status_message
+                    .as_deref()
+                    .is_some_and(|msg| msg == "Set obj.a = 7")
+        });
+        assert!(set_a, "setExpression did not update obj.a: {:?}", wb(&h, cx).debug.variables.get(&1002));
+
+        // A variable without an evaluateName still uses setVariable.
+        let globals = wb(&h, cx).debug.variables.get(&1001).cloned().unwrap_or_default();
+        assert!(globals.iter().any(|v| v.name == "GLOBAL"), "globals={globals:?}");
+        cx.draw(w);
+        set_var(cx, "var-set-1-0", 4, "false");
+        let set_global = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .variables
+                .get(&1001)
+                .is_some_and(|vars| vars.iter().any(|v| v.name == "GLOBAL" && v.value == "false"))
+        });
+        assert!(set_global, "fallback setVariable did not update GLOBAL");
+
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        let expressions: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|record| record["event"] == "setExpression")
+            .collect();
+        assert_eq!(expressions.len(), 2, "setExpression records: {expressions:?}");
+        assert_eq!(expressions[0]["data"]["expression"], "x");
+        assert_eq!(expressions[0]["data"]["frameId"], 100);
+        assert_eq!(expressions[0]["data"]["value"], "99");
+        assert_eq!(expressions[1]["data"]["expression"], "obj.a");
+        assert_eq!(expressions[1]["data"]["frameId"], 100);
+        assert_eq!(expressions[1]["data"]["value"], "7");
+        let variables: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|record| record["event"] == "setVariable")
+            .collect();
+        assert_eq!(variables.len(), 1, "fallback records: {variables:?}");
+        assert_eq!(variables[0]["data"]["variablesReference"], 1001);
+        assert_eq!(variables[0]["data"]["name"], "GLOBAL");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_set_expression_falls_back_when_capability_missing() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-set-expression-off");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-set-expression-off");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_string = log_path.display().to_string();
+    let log_json = serde_json::to_string(&log_string).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        format!(
+            r#"{{
+            "version": "0.2.0",
+            "configurations": [
+                {{
+                    "name": "Mock Debug",
+                    "type": "mock",
+                    "request": "launch",
+                    "program": "${{file}}",
+                    "capabilityUpdate": {{ "supportsSetExpression": false }},
+                    "env": {{ "MOCK_DAP_LOG": {log_json} }}
+                }}
+            ]
+        }}"#
+        ),
+    )
+    .unwrap();
+    let file_canon = file.canonicalize().unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            assert!(wb.debug.breakpoints.toggle(&file_canon, 3));
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let paused = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb
+                    .debug
+                    .variables
+                    .get(&1000)
+                    .is_some_and(|vars| vars.iter().any(|v| v.name == "x"))
+        });
+        assert!(paused, "debugger did not pause");
+        assert!(!wb(&h, cx).debug.supports_set_expression_request);
+        cx.draw(w);
+
+        let button = cx.element_bounds(w, "var-set-0-0").expect("set x button");
+        cx.simulate_click(w, button.origin.x + 5.0, button.origin.y + 8.0);
+        cx.draw(w);
+        cx.simulate_key(w, "", "BackSpace");
+        cx.simulate_key(w, "", "BackSpace");
+        cx.draw(w);
+        type_str(cx, w, "55");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let set_x = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .variables
+                .get(&1000)
+                .is_some_and(|vars| vars.iter().any(|v| v.name == "x" && v.value == "55"))
+        });
+        assert!(set_x, "fallback setVariable did not update x");
+
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        assert!(
+            !records.iter().any(|record| record["event"] == "setExpression"),
+            "capability-off adapter must not receive setExpression: {records:?}"
+        );
+        let set_variable = records
+            .iter()
+            .find(|record| record["event"] == "setVariable")
+            .expect("setVariable record");
+        assert_eq!(set_variable["data"]["variablesReference"], 1000);
+        assert_eq!(set_variable["data"]["name"], "x");
+        assert_eq!(set_variable["data"]["value"], "55");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn debugger_variable_paging_and_watch_editing() {
     use bucode::workbench::DebugStatus;
 

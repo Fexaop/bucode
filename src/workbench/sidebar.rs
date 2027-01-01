@@ -1411,6 +1411,7 @@ impl Workbench {
                 inner = inner.child(span().class("run-var-type").child(kind.clone()));
             }
             let set_name = var.name.clone();
+            let set_evaluate_name = var.evaluate_name.clone();
             let set_value = var.value.clone();
             inner = inner.child(
                 div()
@@ -1422,6 +1423,7 @@ impl Workbench {
                         this.debug_prompt_set_variable(
                             target_ref,
                             &set_name,
+                            set_evaluate_name.as_deref(),
                             &set_value,
                             cx,
                         );

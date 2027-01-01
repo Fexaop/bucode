@@ -79,6 +79,7 @@ pub struct DapVariable {
     pub name: String,
     pub value: String,
     pub kind: Option<String>,
+    pub evaluate_name: Option<String>,
     pub variables_reference: i64,
     pub indexed_variables: Option<usize>,
     pub named_variables: Option<usize>,
@@ -261,6 +262,19 @@ fn dap_set_variable_args(
     })
 }
 
+fn dap_set_expression_args(
+    expression: &str,
+    frame_id: Option<i64>,
+    value: &str,
+) -> dapts::SetExpressionArguments {
+    dapts::SetExpressionArguments {
+        expression: expression.to_string(),
+        format: None,
+        frame_id: frame_id.and_then(dap_frame_id),
+        value: value.to_string(),
+    }
+}
+
 fn dap_data_breakpoint_info_args(
     name: &str,
     variables_reference: Option<i64>,
@@ -354,10 +368,7 @@ fn parse_dap_evaluate_result(resp: &DapResponse) -> DapEvaluateResult {
     }
 }
 
-fn parse_dap_set_variable(resp: &DapResponse) -> Option<(String, Option<i64>)> {
-    if let Ok(response) = resp.decode_body::<dapts::request::SetVariable>() {
-        return Some((response.value, response.variables_reference.map(i64::from)));
-    }
+fn parse_dap_value_reference(resp: &DapResponse) -> Option<(String, Option<i64>)> {
     let value = resp.body.get("value")?;
     let value = value
         .as_str()
@@ -365,6 +376,20 @@ fn parse_dap_set_variable(resp: &DapResponse) -> Option<(String, Option<i64>)> {
         .unwrap_or_else(|| value.to_string());
     let variables_reference = resp.body.get("variablesReference").and_then(Value::as_i64);
     Some((value, variables_reference))
+}
+
+fn parse_dap_set_variable(resp: &DapResponse) -> Option<(String, Option<i64>)> {
+    if let Ok(response) = resp.decode_body::<dapts::request::SetVariable>() {
+        return Some((response.value, response.variables_reference.map(i64::from)));
+    }
+    parse_dap_value_reference(resp)
+}
+
+fn parse_dap_set_expression(resp: &DapResponse) -> Option<(String, Option<i64>)> {
+    if let Ok(response) = resp.decode_body::<dapts::request::SetExpression>() {
+        return Some((response.value, response.variables_reference.map(i64::from)));
+    }
+    parse_dap_value_reference(resp)
 }
 
 fn parse_dap_variables(resp: &DapResponse) -> Vec<DapVariable> {
@@ -378,6 +403,7 @@ fn parse_dap_variables(resp: &DapResponse) -> Vec<DapVariable> {
             name: var.name,
             value: var.value,
             kind: var.ty,
+            evaluate_name: var.evaluate_name,
             variables_reference: i64::from(var.variables_reference),
             indexed_variables: var
                 .indexed_variables
@@ -578,6 +604,7 @@ struct AdapterCapabilities {
     log_points: bool,
     exception_info: bool,
     loaded_sources: bool,
+    set_expression: bool,
     step_back: bool,
     stepping_granularity: bool,
 }
@@ -595,6 +622,7 @@ impl Default for AdapterCapabilities {
             log_points: true,
             exception_info: false,
             loaded_sources: false,
+            set_expression: false,
             step_back: false,
             stepping_granularity: false,
         }
@@ -628,6 +656,7 @@ impl AdapterCapabilities {
             log_points: caps.supports_log_points.unwrap_or(true),
             exception_info: caps.supports_exception_info_request.unwrap_or(false),
             loaded_sources: caps.supports_loaded_sources_request.unwrap_or(false),
+            set_expression: caps.supports_set_expression.unwrap_or(false),
             step_back: caps.supports_step_back.unwrap_or(false),
             stepping_granularity: caps.supports_stepping_granularity.unwrap_or(false),
         }
@@ -681,6 +710,9 @@ fn merge_primary_capabilities(state: &mut DebugState, caps: &dapts::Capabilities
     if let Some(v) = caps.supports_loaded_sources_request {
         state.supports_loaded_sources_request = v;
     }
+    if let Some(v) = caps.supports_set_expression {
+        state.supports_set_expression_request = v;
+    }
     if let Some(v) = caps.supports_step_back {
         state.supports_step_back = v;
     }
@@ -729,6 +761,9 @@ fn merge_child_capabilities(
     }
     if let Some(v) = caps.supports_loaded_sources_request {
         child.supports_loaded_sources_request = v;
+    }
+    if let Some(v) = caps.supports_set_expression {
+        child.supports_set_expression_request = v;
     }
     if let Some(v) = caps.supports_step_back {
         child.supports_step_back = v;
@@ -1213,6 +1248,7 @@ fn is_paused_scoped_pending(pending: &DapPending) -> bool {
             | DapPending::EvaluateBpCondition
             | DapPending::EvaluateBpLog
             | DapPending::SetVariable
+            | DapPending::SetExpression
             | DapPending::ExceptionInfo
     )
 }
@@ -1228,6 +1264,7 @@ fn is_frame_selection_scoped_pending(pending: &DapPending) -> bool {
             | DapPending::VariablesPage(..)
             | DapPending::EvaluateWatch(..)
             | DapPending::SetVariable
+            | DapPending::SetExpression
     )
 }
 
@@ -1451,6 +1488,7 @@ enum DapPending {
     EvaluateBpCondition,
     EvaluateBpLog,
     SetVariable,
+    SetExpression,
     SetFunctionBreakpoints,
     SetDataBreakpoints,
     DataBreakpointInfo,
@@ -1689,6 +1727,24 @@ enum CompoundStartOutcome {
     Started,
 }
 
+#[derive(Clone, Debug)]
+struct PendingSetVariable {
+    variables_reference: i64,
+    name: String,
+    evaluate_name: Option<String>,
+    set_expression: bool,
+}
+
+impl PendingSetVariable {
+    fn display_target(&self) -> &str {
+        if self.set_expression {
+            self.evaluate_name.as_deref().unwrap_or(&self.name)
+        } else {
+            &self.name
+        }
+    }
+}
+
 pub struct CompoundChild {
     pub name: String,
     pub kind: String,
@@ -1707,7 +1763,7 @@ pub struct CompoundChild {
     client: DapClient,
     generation: u64,
     pending: HashMap<i64, DapPending>,
-    pending_set_variables: HashMap<i64, (i64, String)>,
+    pending_set_variables: HashMap<i64, PendingSetVariable>,
     pending_data_breakpoint_requests: HashMap<i64, String>,
     stop_hit_ids: Vec<i64>,
     pending_bp_check: Option<PendingBreakpointCheck>,
@@ -1729,6 +1785,7 @@ pub struct CompoundChild {
     exception_filters: Vec<ExceptionFilter>,
     pub supports_exception_info_request: bool,
     pub supports_loaded_sources_request: bool,
+    pub supports_set_expression_request: bool,
     pub supports_step_back: bool,
     pub supports_stepping_granularity: bool,
     pub loaded_sources: Vec<DapLoadedSource>,
@@ -1748,6 +1805,7 @@ impl CompoundChild {
             log_points: self.supports_log_points,
             exception_info: self.supports_exception_info_request,
             loaded_sources: self.supports_loaded_sources_request,
+            set_expression: self.supports_set_expression_request,
             step_back: self.supports_step_back,
             stepping_granularity: self.supports_stepping_granularity,
         }
@@ -1827,10 +1885,10 @@ pub struct DebugState {
     /// Indexed-variable paging state keyed by variablesReference.
     pub variable_paging: HashMap<i64, VariablePaging>,
     /// Prompt target for a pending "Set Value" input.
-    pub(crate) set_variable_target: Option<(i64, String)>,
+    pub(crate) set_variable_target: Option<(i64, String, Option<String>)>,
     /// Watch index for a pending "Edit Watch" input.
     pub(crate) edit_watch_target: Option<usize>,
-    pending_set_variables: HashMap<i64, (i64, String)>,
+    pending_set_variables: HashMap<i64, PendingSetVariable>,
     pub output: Vec<String>,
     /// Running sum of `output` line lengths, maintained incrementally so
     /// trimming does not re-scan the whole buffer on every log line.
@@ -1847,6 +1905,7 @@ pub struct DebugState {
     pub exception_info: Option<DapExceptionInfo>,
     pub supports_exception_info_request: bool,
     pub supports_loaded_sources_request: bool,
+    pub supports_set_expression_request: bool,
     pub supports_step_back: bool,
     pub supports_stepping_granularity: bool,
     pub supports_function_breakpoints: bool,
@@ -1941,6 +2000,7 @@ impl Default for DebugState {
             exception_info: None,
             supports_exception_info_request: false,
             supports_loaded_sources_request: false,
+            supports_set_expression_request: false,
             supports_step_back: false,
             supports_stepping_granularity: false,
             supports_function_breakpoints: false,
@@ -2088,6 +2148,7 @@ impl DebugState {
             log_points: self.supports_log_points,
             exception_info: self.supports_exception_info_request,
             loaded_sources: self.supports_loaded_sources_request,
+            set_expression: self.supports_set_expression_request,
             step_back: self.supports_step_back,
             stepping_granularity: self.supports_stepping_granularity,
         }
@@ -2468,6 +2529,7 @@ impl DebugState {
         self.exception_info = None;
         self.supports_exception_info_request = false;
         self.supports_loaded_sources_request = false;
+        self.supports_set_expression_request = false;
         self.supports_step_back = false;
         self.supports_stepping_granularity = false;
         self.supports_function_breakpoints = false;
@@ -3767,10 +3829,15 @@ impl Workbench {
         &mut self,
         variables_reference: i64,
         name: &str,
+        evaluate_name: Option<&str>,
         current_value: &str,
         cx: &mut Context<Self>,
     ) {
-        self.debug.set_variable_target = Some((variables_reference, name.to_string()));
+        self.debug.set_variable_target = Some((
+            variables_reference,
+            name.to_string(),
+            evaluate_name.map(str::to_string),
+        ));
         let suggested = current_value.trim().trim_matches('"').to_string();
         self.open_input(
             InputPurpose::DebugSetVariable,
@@ -3787,6 +3854,20 @@ impl Workbench {
         value: &str,
         cx: &mut Context<Self>,
     ) {
+        self.debug_set_variable_with_expression(variables_reference, name, None, value, cx);
+    }
+
+    fn debug_set_variable_with_expression(
+        &mut self,
+        variables_reference: i64,
+        name: &str,
+        evaluate_name: Option<&str>,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let expression = evaluate_name
+            .map(str::trim)
+            .filter(|expression| !expression.is_empty());
         if let Some(index) = self.debug.selected_session {
             let Some(child) = self.debug.compound_children.get(index) else {
                 return;
@@ -3796,18 +3877,33 @@ impl Workbench {
                 cx.notify();
                 return;
             }
-            let Some(args) = dap_set_variable_args(variables_reference, name, value) else {
-                self.status_message = Some("Set variable has an invalid reference".into());
-                cx.notify();
-                return;
-            };
             let client = child.client.clone();
-            let seq = client.request_typed::<dapts::request::SetVariable>(&args);
+            let use_expression = expression.is_some() && child.supports_set_expression_request;
+            let (seq, pending, set_expression) = if use_expression {
+                let expression = expression.unwrap_or_default();
+                let args = dap_set_expression_args(expression, child.selected_frame, value);
+                let seq = client.request_typed::<dapts::request::SetExpression>(&args);
+                (seq, DapPending::SetExpression, true)
+            } else {
+                let Some(args) = dap_set_variable_args(variables_reference, name, value) else {
+                    self.status_message = Some("Set variable has an invalid reference".into());
+                    cx.notify();
+                    return;
+                };
+                let seq = client.request_typed::<dapts::request::SetVariable>(&args);
+                (seq, DapPending::SetVariable, false)
+            };
             if let Some(child) = self.debug.compound_children.get_mut(index) {
-                child.pending.insert(seq, DapPending::SetVariable);
-                child
-                    .pending_set_variables
-                    .insert(seq, (variables_reference, name.to_string()));
+                child.pending.insert(seq, pending);
+                child.pending_set_variables.insert(
+                    seq,
+                    PendingSetVariable {
+                        variables_reference,
+                        name: name.to_string(),
+                        evaluate_name: evaluate_name.map(str::to_string),
+                        set_expression,
+                    },
+                );
             }
             cx.notify();
             return;
@@ -3822,28 +3918,51 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let Some(args) = dap_set_variable_args(variables_reference, name, value) else {
-            self.status_message = Some("Set variable has an invalid reference".into());
-            cx.notify();
-            return;
+        let use_expression = expression.is_some() && self.debug.supports_set_expression_request;
+        let (seq, pending, set_expression) = if use_expression {
+            let expression = expression.unwrap_or_default();
+            let args = dap_set_expression_args(expression, self.debug.selected_frame, value);
+            let seq = client.request_typed::<dapts::request::SetExpression>(&args);
+            (seq, DapPending::SetExpression, true)
+        } else {
+            let Some(args) = dap_set_variable_args(variables_reference, name, value) else {
+                self.status_message = Some("Set variable has an invalid reference".into());
+                cx.notify();
+                return;
+            };
+            let seq = client.request_typed::<dapts::request::SetVariable>(&args);
+            (seq, DapPending::SetVariable, false)
         };
-        let seq = client.request_typed::<dapts::request::SetVariable>(&args);
-        self.debug.pending.insert(seq, DapPending::SetVariable);
-        self.debug
-            .pending_set_variables
-            .insert(seq, (variables_reference, name.to_string()));
+        self.debug.pending.insert(seq, pending);
+        self.debug.pending_set_variables.insert(
+            seq,
+            PendingSetVariable {
+                variables_reference,
+                name: name.to_string(),
+                evaluate_name: evaluate_name.map(str::to_string),
+                set_expression,
+            },
+        );
         cx.notify();
     }
 
     pub(crate) fn debug_submit_set_variable(&mut self, value: &str, cx: &mut Context<Self>) {
-        let Some((variables_reference, name)) = self.debug.set_variable_target.take() else {
+        let Some((variables_reference, name, evaluate_name)) =
+            self.debug.set_variable_target.take()
+        else {
             return;
         };
         if value.trim().is_empty() {
             self.status_message = Some("Set variable cancelled".into());
             return;
         }
-        self.debug_set_variable(variables_reference, &name, value, cx);
+        self.debug_set_variable_with_expression(
+            variables_reference,
+            &name,
+            evaluate_name.as_deref(),
+            value,
+            cx,
+        );
     }
 
     pub(crate) fn debug_add_watch(&mut self, expression: &str, cx: &mut Context<Self>) {
@@ -6271,6 +6390,7 @@ impl Workbench {
             exception_filters: Vec::new(),
             supports_exception_info_request: false,
             supports_loaded_sources_request: false,
+            supports_set_expression_request: false,
             supports_step_back: false,
             supports_stepping_granularity: false,
             loaded_sources: Vec::new(),
@@ -7066,10 +7186,10 @@ impl Workbench {
                             }
                             self.advance_breakpoint_check();
                         }
-                        DapPending::SetVariable => {
+                        DapPending::SetVariable | DapPending::SetExpression => {
                             self.status_message = Some(format!("Set variable failed: {msg}"));
                             self.debug
-                                .push_output(&format!("[setVariable] error: {msg}"));
+                                .push_output(&format!("[{}] error: {msg}", resp.command));
                         }
                         DapPending::Initialize
                         | DapPending::Launch
@@ -7120,6 +7240,7 @@ impl Workbench {
                         self.debug.supports_log_points = caps.log_points;
                         self.debug.supports_exception_info_request = caps.exception_info;
                         self.debug.supports_loaded_sources_request = caps.loaded_sources;
+                        self.debug.supports_set_expression_request = caps.set_expression;
                         self.debug.supports_step_back = caps.step_back;
                         self.debug.supports_stepping_granularity = caps.stepping_granularity;
                         let previous = self.debug.exception_filters.clone();
@@ -7357,19 +7478,29 @@ impl Workbench {
                         }
                         self.advance_breakpoint_check();
                     }
-                    DapPending::SetVariable => {
-                        if let Some((variables_ref, name)) = pending_set_variable {
-                            let (new_value, new_ref) =
-                                parse_dap_set_variable(&resp).unwrap_or_default();
-                            if let Some(vars) = self.debug.variables.get_mut(&variables_ref) {
-                                if let Some(var) = vars.iter_mut().find(|var| var.name == name) {
+                    DapPending::SetVariable | DapPending::SetExpression => {
+                        if let Some(target) = pending_set_variable {
+                            let (new_value, new_ref) = if target.set_expression {
+                                parse_dap_set_expression(&resp).unwrap_or_default()
+                            } else {
+                                parse_dap_set_variable(&resp).unwrap_or_default()
+                            };
+                            if let Some(vars) =
+                                self.debug.variables.get_mut(&target.variables_reference)
+                            {
+                                if let Some(var) =
+                                    vars.iter_mut().find(|var| var.name == target.name)
+                                {
                                     var.value = new_value.clone();
                                     if let Some(new_ref) = new_ref {
                                         var.variables_reference = new_ref;
                                     }
                                 }
                             }
-                            self.status_message = Some(format!("Set {name} = {new_value}"));
+                            self.status_message = Some(format!(
+                                "Set {} = {new_value}",
+                                target.display_target()
+                            ));
                         }
                     }
                     DapPending::SetFunctionBreakpoints => {
@@ -8001,10 +8132,12 @@ impl Workbench {
                             }
                             self.advance_child_breakpoint_check(index);
                         }
-                        DapPending::SetVariable => {
+                        DapPending::SetVariable | DapPending::SetExpression => {
                             self.status_message = Some(format!("Set variable failed: {msg}"));
-                            self.debug
-                                .push_output(&format!("[{name}] [setVariable] error: {msg}"));
+                            self.debug.push_output(&format!(
+                                "[{name}] [{}] error: {msg}",
+                                resp.command
+                            ));
                         }
                         DapPending::Initialize
                         | DapPending::Launch
@@ -8077,6 +8210,7 @@ impl Workbench {
                         child.supports_log_points = caps.log_points;
                         child.supports_exception_info_request = caps.exception_info;
                         child.supports_loaded_sources_request = caps.loaded_sources;
+                        child.supports_set_expression_request = caps.set_expression;
                         child.supports_step_back = caps.step_back;
                         child.supports_stepping_granularity = caps.stepping_granularity;
                         let previous_filters = child.exception_filters.clone();
@@ -8270,13 +8404,19 @@ impl Workbench {
                             );
                         }
                     }
-                    DapPending::SetVariable => {
-                        if let Some((variables_ref, var_name)) = pending_set {
-                            let (new_value, new_ref) =
-                                parse_dap_set_variable(&resp).unwrap_or_default();
+                    DapPending::SetVariable | DapPending::SetExpression => {
+                        if let Some(target) = pending_set {
+                            let (new_value, new_ref) = if target.set_expression {
+                                parse_dap_set_expression(&resp).unwrap_or_default()
+                            } else {
+                                parse_dap_set_variable(&resp).unwrap_or_default()
+                            };
                             let child = &mut self.debug.compound_children[index];
-                            if let Some(vars) = child.variables.get_mut(&variables_ref) {
-                                if let Some(var) = vars.iter_mut().find(|var| var.name == var_name)
+                            if let Some(vars) =
+                                child.variables.get_mut(&target.variables_reference)
+                            {
+                                if let Some(var) =
+                                    vars.iter_mut().find(|var| var.name == target.name)
                                 {
                                     var.value = new_value.clone();
                                     if let Some(new_ref) = new_ref {
@@ -8284,7 +8424,10 @@ impl Workbench {
                                     }
                                 }
                             }
-                            self.status_message = Some(format!("Set {var_name} = {new_value}"));
+                            self.status_message = Some(format!(
+                                "Set {} = {new_value}",
+                                target.display_target()
+                            ));
                         }
                     }
                     DapPending::Evaluate => {
@@ -9512,6 +9655,7 @@ mod tests {
             DapPending::VariablesPage(4, 100, VariableFilter::Named),
             DapPending::EvaluateWatch(0, "x".into()),
             DapPending::SetVariable,
+            DapPending::SetExpression,
         ] {
             assert!(is_frame_selection_scoped_pending(&pending), "{pending:?}");
         }
@@ -9539,7 +9683,15 @@ mod tests {
         );
         let snapshot = capture_primary_paused(&state);
         state.pending_pause_rollbacks.insert(2, snapshot);
-        state.pending_set_variables.insert(3, (4, "x".into()));
+        state.pending_set_variables.insert(
+            3,
+            PendingSetVariable {
+                variables_reference: 4,
+                name: "x".into(),
+                evaluate_name: Some("x".into()),
+                set_expression: true,
+            },
+        );
         state.pending_function_breakpoints.insert(5, vec![0]);
         state.pending_data_breakpoints.insert(6, vec![1]);
         state
