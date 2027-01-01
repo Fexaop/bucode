@@ -121,6 +121,9 @@ pub struct SessionState {
     pub debug_data_breakpoints: Vec<PersistedDataBreakpoint>,
     #[serde(default)]
     pub debug_exception_filters: Vec<PersistedExceptionFilter>,
+    /// Recent SCM commit messages, oldest first, for Up/Down recall.
+    #[serde(default)]
+    pub scm_history: Vec<String>,
 }
 
 fn default_version() -> u32 {
@@ -145,6 +148,7 @@ impl Default for SessionState {
             debug_function_breakpoints: Vec::new(),
             debug_data_breakpoints: Vec::new(),
             debug_exception_filters: Vec::new(),
+            scm_history: Vec::new(),
         }
     }
 }
@@ -276,6 +280,7 @@ mod tests {
                 supports_condition: true,
                 condition_description: Some("cond".into()),
             }],
+            scm_history: vec!["initial".into(), "follow-up".into()],
         };
         let path = session_path(&dir, Some(&root));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

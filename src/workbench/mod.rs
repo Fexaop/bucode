@@ -2880,6 +2880,16 @@ pub struct Workbench {
     pub scm_more_open: bool,
     pub scm_more_submenus: Vec<String>,
     pub scm_message: String,
+    /// Recent commit messages for Up/Down recall in the SCM input, oldest first.
+    pub scm_history: Vec<String>,
+    /// Index into `scm_history` while navigating, `None` means the draft.
+    scm_history_index: Option<usize>,
+    /// Draft restored when navigating past the newest history entry.
+    scm_history_draft: String,
+    /// HEAD commit message loaded with the SCM extras for amend prefill.
+    scm_head_message: Option<String>,
+    /// Message to restore when amend toggles back off.
+    scm_amend_draft: Option<String>,
     /// Collapsed SCM folder rows keyed by `"{group_id}:{relative_folder_path}"`.
     pub scm_collapsed_folders: HashSet<String>,
     git_root: Option<PathBuf>,
@@ -3240,6 +3250,11 @@ impl Workbench {
             scm_more_open: false,
             scm_more_submenus: Vec::new(),
             scm_message: String::new(),
+            scm_history: Vec::new(),
+            scm_history_index: None,
+            scm_history_draft: String::new(),
+            scm_head_message: None,
+            scm_amend_draft: None,
             scm_collapsed_folders: HashSet::new(),
             git_root: None,
             git_generation: 0,
@@ -5226,6 +5241,9 @@ impl Workbench {
         self.scm_amend = false;
         self.scm_more_open = false;
         self.scm_message.clear();
+        self.scm_history.clear();
+        self.reset_scm_input_navigation();
+        self.scm_head_message = None;
         self.scm_collapsed_folders.clear();
         self.active_webview = None;
         self.settings_open = false;
@@ -7898,6 +7916,9 @@ impl Workbench {
                         self.scm_amend = false;
                         self.scm_more_open = false;
                         self.scm_message.clear();
+                        self.scm_history.clear();
+                        self.reset_scm_input_navigation();
+                        self.scm_head_message = None;
                         self.scm_collapsed_folders.clear();
                         self.active_webview = None;
                         self.settings_open = false;
@@ -10355,6 +10376,7 @@ impl Workbench {
             debug_function_breakpoints,
             debug_data_breakpoints,
             debug_exception_filters,
+            scm_history: self.scm_history.clone(),
         }
     }
 
@@ -10458,6 +10480,22 @@ impl Workbench {
     fn restore_session(&mut self, state: Option<&SessionState>) {
         self.deferred_docs.clear();
         self.navigation.clear();
+        self.scm_history = state
+            .map(|state| {
+                let mut history: Vec<String> = state
+                    .scm_history
+                    .iter()
+                    .map(|entry| entry.trim())
+                    .filter(|entry| !entry.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if history.len() > git::MAX_SCM_HISTORY {
+                    history.drain(..history.len() - git::MAX_SCM_HISTORY);
+                }
+                history
+            })
+            .unwrap_or_default();
+        self.reset_scm_input_navigation();
         let Some(state) = state else {
             return;
         };
