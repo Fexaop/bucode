@@ -2595,6 +2595,9 @@ pub struct SelectionChainState {
     pub cursor: Position,
 }
 
+/// Bounded query/replacement history size shared by find and workspace search.
+pub const HISTORY_LIMIT: usize = 50;
+
 #[derive(Debug, Default)]
 pub struct FindState {
     pub open: bool,
@@ -2612,6 +2615,72 @@ pub struct FindState {
     pub selection_range: Option<(Position, Position)>,
     /// Project the match's casing onto replacement text.
     pub preserve_case: bool,
+    /// Recent non-empty queries/replacements, oldest first.
+    pub query_history: Vec<String>,
+    pub replace_history: Vec<String>,
+    pub query_history_pos: Option<usize>,
+    pub query_history_draft: String,
+    pub replace_history_pos: Option<usize>,
+    pub replace_history_draft: String,
+}
+
+/// Insert `value` as the newest history entry without duplicates and trim to
+/// `HISTORY_LIMIT`. Empty values are ignored.
+pub(super) fn push_history(history: &mut Vec<String>, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    history.retain(|entry| entry != value);
+    history.push(value.to_string());
+    if history.len() > HISTORY_LIMIT {
+        let excess = history.len() - HISTORY_LIMIT;
+        history.drain(..excess);
+    }
+}
+
+/// Repair a persisted history list: drop empty/duplicate entries and keep the
+/// newest `HISTORY_LIMIT` entries.
+fn sanitize_history(entries: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in entries {
+        push_history(&mut out, &entry);
+    }
+    out
+}
+
+/// Advance one history selection. Returns the history entry to apply (or the
+/// saved draft when stepping past the newest entry). `None` means no change.
+pub(super) fn step_history(
+    history: &[String],
+    pos: &mut Option<usize>,
+    draft: &mut String,
+    current: &str,
+    delta: isize,
+) -> Option<String> {
+    if history.is_empty() {
+        return None;
+    }
+    let next = match (*pos, delta) {
+        (None, d) if d < 0 => Some(history.len() - 1),
+        (None, _) => return None,
+        (Some(i), d) if d < 0 => Some(i.saturating_sub((-d) as usize)),
+        (Some(i), d) => {
+            let j = i.saturating_add(d as usize);
+            if j >= history.len() {
+                None
+            } else {
+                Some(j)
+            }
+        }
+    };
+    if pos.is_none() {
+        *draft = current.to_string();
+    }
+    *pos = next;
+    Some(match next {
+        Some(i) => history[i].clone(),
+        None => draft.clone(),
+    })
 }
 
 /// VS Code-style terminal find widget state. Matches are cached against the
@@ -2744,6 +2813,15 @@ pub struct Workbench {
     pub search_replace_open: bool,
     pub search_preserve_case: bool,
     pub search_replacing: bool,
+    pub search_history: Vec<String>,
+    pub search_replace_history: Vec<String>,
+    search_history_pos: Option<usize>,
+    search_history_draft: String,
+    search_replace_history_pos: Option<usize>,
+    search_replace_history_draft: String,
+    /// A restored session had a non-empty workspace query; run it the next
+    /// time the Search view renders.
+    search_restore_pending: bool,
     search_generation: u64,
     search_token: Arc<std::sync::atomic::AtomicU64>,
     search_scheduler: Option<SearchScheduler>,
@@ -3131,6 +3209,13 @@ impl Workbench {
             search_replace_open: false,
             search_preserve_case: false,
             search_replacing: false,
+            search_history: Vec::new(),
+            search_replace_history: Vec::new(),
+            search_history_pos: None,
+            search_history_draft: String::new(),
+            search_replace_history_pos: None,
+            search_replace_history_draft: String::new(),
+            search_restore_pending: false,
             search_generation: 0,
             search_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             search_scheduler: None,
@@ -10355,7 +10440,63 @@ impl Workbench {
             debug_function_breakpoints,
             debug_data_breakpoints,
             debug_exception_filters,
+            find_history: self.find.query_history.clone(),
+            replace_history: self.find.replace_history.clone(),
+            search_history: self.search_history.clone(),
+            search_replace_history: self.search_replace_history.clone(),
+            search_query: self.search_query.clone(),
+            search_replace: self.search_replace.clone(),
+            search_include: self.search_include.clone(),
+            search_exclude: self.search_exclude.clone(),
+            search_case_sensitive: self.search_case_sensitive,
+            search_whole_word: self.search_whole_word,
+            search_regex: self.search_regex,
+            search_preserve_case: self.search_preserve_case,
+            search_replace_open: self.search_replace_open,
         }
+    }
+
+    /// Populate editor find and workspace search histories/options from a
+    /// restored session. Clearing the query schedules a fresh search the next
+    /// time the Search view renders.
+    fn apply_session_search_state(&mut self, state: Option<&SessionState>) {
+        self.invalidate_search();
+        let Some(state) = state else {
+            self.find.query_history.clear();
+            self.find.replace_history.clear();
+            self.search_history.clear();
+            self.search_replace_history.clear();
+            self.search_query.clear();
+            self.search_replace.clear();
+            self.search_include.clear();
+            self.search_exclude.clear();
+            self.search_case_sensitive = false;
+            self.search_whole_word = false;
+            self.search_regex = false;
+            self.search_preserve_case = false;
+            self.search_replace_open = false;
+            self.search_restore_pending = false;
+            return;
+        };
+        self.find.query_history = sanitize_history(state.find_history.clone());
+        self.find.replace_history = sanitize_history(state.replace_history.clone());
+        self.find.query_history_pos = None;
+        self.find.replace_history_pos = None;
+        self.search_history = sanitize_history(state.search_history.clone());
+        self.search_replace_history = sanitize_history(state.search_replace_history.clone());
+        self.search_history_pos = None;
+        self.search_replace_history_pos = None;
+        self.search_query = state.search_query.clone();
+        self.search_replace = state.search_replace.clone();
+        self.search_include = state.search_include.clone();
+        self.search_exclude = state.search_exclude.clone();
+        self.search_case_sensitive = state.search_case_sensitive;
+        self.search_whole_word = state.search_whole_word;
+        self.search_regex = state.search_regex;
+        self.search_preserve_case = state.search_preserve_case;
+        self.search_replace_open = state.search_replace_open;
+        self.search_restore_pending =
+            !self.search_query.trim().is_empty() && self.workspace.root.is_some();
     }
 
     /// Reload persisted debug breakpoints and exception-filter selections into
@@ -10458,6 +10599,7 @@ impl Workbench {
     fn restore_session(&mut self, state: Option<&SessionState>) {
         self.deferred_docs.clear();
         self.navigation.clear();
+        self.apply_session_search_state(state);
         let Some(state) = state else {
             return;
         };
@@ -10643,6 +10785,9 @@ impl Workbench {
     pub fn save_session_now(&mut self) {
         self.session_dirty = false;
         self.capture_hot_exit_backups(true);
+        // Drain any queued debounced snapshot first so it cannot later
+        // overwrite this newer synchronous write when the writer shuts down.
+        self.session_saver.flush_pending();
         let root = self.workspace.root.clone();
         let state = self.build_session_state(root.as_deref());
         if let Some(json) = encode_session(&state) {

@@ -1778,13 +1778,83 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Record the workspace query/replacement as recent search history.
+    pub(crate) fn record_search_history(&mut self) {
+        let query = self.search_query.clone();
+        let replace = self.search_replace.clone();
+        super::push_history(&mut self.search_history, &query);
+        super::push_history(&mut self.search_replace_history, &replace);
+        self.search_history_pos = None;
+        self.search_replace_history_pos = None;
+    }
+
+    fn reset_search_history_pos_for_field(&mut self) {
+        match self.search_field {
+            super::SearchField::Query => self.search_history_pos = None,
+            super::SearchField::Replace => self.search_replace_history_pos = None,
+            _ => {}
+        }
+    }
+
+    fn search_history_step(&mut self, delta: isize, replace: bool, cx: &mut Context<Self>) {
+        if replace {
+            let current = self.search_replace.clone();
+            let next = super::step_history(
+                &self.search_replace_history,
+                &mut self.search_replace_history_pos,
+                &mut self.search_replace_history_draft,
+                &current,
+                delta,
+            );
+            if let Some(value) = next {
+                self.search_replace = value;
+            }
+        } else {
+            let current = self.search_query.clone();
+            let next = super::step_history(
+                &self.search_history,
+                &mut self.search_history_pos,
+                &mut self.search_history_draft,
+                &current,
+                delta,
+            );
+            if let Some(value) = next {
+                self.search_query = value;
+                if self.search_query.trim().is_empty() {
+                    self.invalidate_search();
+                } else {
+                    self.run_search(cx);
+                }
+            }
+        }
+    }
+
     fn search_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         let mods = e.keystroke.modifiers;
+        if matches!(key, "Up" | "Down" | "ArrowUp" | "ArrowDown") && !mods.control && !mods.alt {
+            let delta = if matches!(key, "Up" | "ArrowUp") { -1 } else { 1 };
+            match self.search_field {
+                super::SearchField::Query => {
+                    self.search_history_step(delta, false, cx);
+                    cx.notify();
+                    return;
+                }
+                super::SearchField::Replace => {
+                    self.search_history_step(delta, true, cx);
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         let mut changed = false;
         match key {
             "Escape" => {
                 if self.sidebar == SidebarView::Search {
+                    if !self.search_query.trim().is_empty() {
+                        self.record_search_history();
+                    }
                     self.focus = FocusArea::Editor;
                 }
             }
@@ -1818,6 +1888,7 @@ impl Workbench {
                 return;
             }
             "Return" | "KP_Enter" => {
+                self.record_search_history();
                 if mods.control && mods.alt {
                     self.run_replace_all(cx);
                 } else {
@@ -1855,6 +1926,9 @@ impl Workbench {
                 }
             }
         }
+        if changed {
+            self.reset_search_history_pos_for_field();
+        }
         if changed && self.search_field != super::SearchField::Replace {
             if self.search_query.trim().is_empty() {
                 self.invalidate_search();
@@ -1887,6 +1961,8 @@ impl Workbench {
     fn open_find_with(&mut self, replace: bool) {
         self.find.open = true;
         self.find.focus_replace = false;
+        self.find.query_history_pos = None;
+        self.find.replace_history_pos = None;
         if replace {
             self.find.replace_open = true;
         }
@@ -1903,6 +1979,54 @@ impl Workbench {
             }
         }
         self.jump_to_find(0);
+    }
+
+    /// Store the current query and replacement as recent find history.
+    pub(crate) fn record_find_history(&mut self) {
+        let query = self.find.query.clone();
+        let replace = self.find.replace.clone();
+        super::push_history(&mut self.find.query_history, &query);
+        super::push_history(&mut self.find.replace_history, &replace);
+        self.find.query_history_pos = None;
+        self.find.replace_history_pos = None;
+    }
+
+    fn reset_find_history_pos(&mut self, replace_field: bool) {
+        if replace_field {
+            self.find.replace_history_pos = None;
+        } else {
+            self.find.query_history_pos = None;
+        }
+    }
+
+    fn find_history_step(&mut self, delta: isize, replace_field: bool) {
+        if replace_field {
+            let current = self.find.replace.clone();
+            let next = super::step_history(
+                &self.find.replace_history,
+                &mut self.find.replace_history_pos,
+                &mut self.find.replace_history_draft,
+                &current,
+                delta,
+            );
+            if let Some(value) = next {
+                self.find.replace = value;
+            }
+        } else {
+            let current = self.find.query.clone();
+            let next = super::step_history(
+                &self.find.query_history,
+                &mut self.find.query_history_pos,
+                &mut self.find.query_history_draft,
+                &current,
+                delta,
+            );
+            if let Some(value) = next {
+                self.find.query = value;
+                self.find.index = 0;
+                self.jump_to_find(0);
+            }
+        }
     }
 
     fn find_matches_for(&mut self, idx: usize) -> Rc<Vec<FindMatch>> {
@@ -1939,7 +2063,10 @@ impl Workbench {
             regex,
             selection,
         };
-        let matches = Rc::new(open.doc.find_all_with_options(&query, options, 2000));
+        // Keep every match so navigation, counts and replace-all are exact.
+        // Rendering only walks the matches intersecting visible line ranges
+        // (see below), so this does not add per-frame work for large match sets.
+        let matches = Rc::new(open.doc.find_all_with_options(&query, options, usize::MAX));
         open.find_cache = Some(FindCache {
             version,
             query,
@@ -2055,6 +2182,7 @@ impl Workbench {
                 .rposition(|m| m.end <= start)
                 .unwrap_or(matches.len() - 1)
         };
+        self.record_find_history();
         self.jump_to_find(next);
         self.ensure_cursor_visible();
     }
@@ -2082,6 +2210,7 @@ impl Workbench {
     }
 
     fn find_step(&mut self, delta: isize) {
+        self.record_find_history();
         let matches = self.find_matches();
         if matches.is_empty() {
             self.find.index = 0;
@@ -2094,6 +2223,7 @@ impl Workbench {
 
     /// Replace the current match with the replacement text and advance.
     pub(crate) fn replace_current(&mut self) {
+        self.record_find_history();
         let matches = self.find_matches();
         if matches.is_empty() {
             self.find.index = 0;
@@ -2159,6 +2289,7 @@ impl Workbench {
 
     /// Replace every match as a single undoable edit.
     pub(crate) fn replace_all(&mut self) {
+        self.record_find_history();
         let matches = self.find_matches();
         if matches.is_empty() {
             self.status_message = Some("No results to replace".to_string());
@@ -2174,7 +2305,10 @@ impl Workbench {
             None
         };
         let mut total_delta: isize = 0;
-        let mut replacements: Vec<String> = Vec::with_capacity(matches.len());
+        // Borrow `base` for each replacement unless preserve-case needs a
+        // per-match transformed string, avoiding one allocation per match in
+        // the common replace-all case.
+        let mut replacements: Vec<Cow<'_, str>> = Vec::with_capacity(matches.len());
         {
             let open = self.active_doc();
             for m in matches.iter() {
@@ -2182,9 +2316,11 @@ impl Workbench {
                     let matched = open
                         .map(|o| o.doc.slice(m.start, m.end))
                         .unwrap_or_default();
-                    crate::model::document::preserve_case_replace(&matched, &base)
+                    Cow::Owned(crate::model::document::preserve_case_replace(
+                        &matched, &base,
+                    ))
                 } else {
-                    base.clone()
+                    Cow::Borrowed(base.as_str())
                 };
                 if let Some(o) = open {
                     let removed = o
@@ -2204,7 +2340,7 @@ impl Workbench {
         let edits: Vec<(Position, Position, &str)> = matches
             .iter()
             .zip(replacements.iter())
-            .map(|(m, replacement)| (m.start, m.end, replacement.as_str()))
+            .map(|(m, replacement)| (m.start, m.end, replacement.as_ref()))
             .collect();
         if let Some(open) = self.active_doc_mut() {
             open.doc.apply_edits_atomic(&edits, selection_after);
@@ -2239,6 +2375,14 @@ impl Workbench {
     fn find_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         let mods = &e.keystroke.modifiers;
+        // Up/Down (or Alt+Up/Down) cycle the focused field's search history.
+        if matches!(key, "Up" | "Down" | "ArrowUp" | "ArrowDown") && !mods.control {
+            let delta = if matches!(key, "Up" | "ArrowUp") { -1 } else { 1 };
+            let replace_field = self.find.focus_replace && self.find.replace_open;
+            self.find_history_step(delta, replace_field);
+            cx.notify();
+            return;
+        }
         if mods.alt && !mods.control {
             match key.to_ascii_lowercase().as_str() {
                 "c" => self.toggle_find_case(),
@@ -2253,6 +2397,7 @@ impl Workbench {
         }
         match key {
             "Escape" => {
+                self.record_find_history();
                 self.find.open = false;
                 self.find.focus_replace = false;
                 self.focus = FocusArea::Editor;
@@ -2263,7 +2408,9 @@ impl Workbench {
                 }
             }
             "Return" | "KP_Enter" => {
-                if self.find.focus_replace {
+                if mods.control && mods.alt {
+                    self.replace_all();
+                } else if self.find.focus_replace {
                     self.replace_current();
                 } else if mods.shift {
                     self.find_step(-1);
@@ -2278,12 +2425,14 @@ impl Workbench {
                     } else {
                         self.find.replace.pop();
                     }
+                    self.reset_find_history_pos(true);
                 } else {
                     if mods.control || mods.alt {
                         super::delete_word_backward(&mut self.find.query);
                     } else {
                         self.find.query.pop();
                     }
+                    self.reset_find_history_pos(false);
                     self.find.index = 0;
                     self.jump_to_find(0);
                 }
@@ -2291,8 +2440,10 @@ impl Workbench {
             "space" if !mods.control && !mods.alt => {
                 if self.find.focus_replace {
                     self.find.replace.push(' ');
+                    self.reset_find_history_pos(true);
                 } else {
                     self.find.query.push(' ');
+                    self.reset_find_history_pos(false);
                     self.find.index = 0;
                     self.jump_to_find(0);
                 }
@@ -2303,8 +2454,10 @@ impl Workbench {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
                             if self.find.focus_replace {
                                 self.find.replace.push_str(ch);
+                                self.reset_find_history_pos(true);
                             } else {
                                 self.find.query.push_str(ch);
+                                self.reset_find_history_pos(false);
                                 self.find.index = 0;
                                 self.jump_to_find(0);
                             }
@@ -3568,26 +3721,46 @@ impl Workbench {
             find_count = matches.len();
             if find_count > 0 {
                 find_current = find_index.min(find_count - 1);
-                for (mi, m) in matches.iter().enumerate() {
-                    if m.end.line < first_line || m.start.line > last_line {
-                        continue;
-                    }
-                    let line_start = m.start.line.max(first_line);
-                    let line_end = m.end.line.min(last_line);
-                    for line in line_start..=line_end {
-                        let sc = if line == m.start.line { m.start.col } else { 0 };
-                        let ec = if line == m.end.line {
-                            m.end.col
-                        } else {
-                            self.docs[idx].doc.line_len(line)
-                        };
-                        if ec <= sc {
-                            continue;
+                // Matches are sorted by start and non-overlapping. Group the
+                // visible rows into contiguous line intervals and binary-search
+                // each interval so huge match sets cost O(log n + visible hits)
+                // per frame instead of scanning every match. This also skips
+                // matches hidden inside a folded region between visible rows.
+                let mut intervals: Vec<(usize, usize)> = Vec::new();
+                for rv in &rows {
+                    match intervals.last_mut() {
+                        Some((_, end)) if rv.line <= *end + 1 => {
+                            if rv.line > *end {
+                                *end = rv.line;
+                            }
                         }
-                        find_by_line
-                            .entry(line)
-                            .or_default()
-                            .push((sc, ec, mi == find_current));
+                        _ => intervals.push((rv.line, rv.line)),
+                    }
+                }
+                for (interval_start, interval_end) in intervals {
+                    let visible_start = Position::new(interval_start, 0);
+                    let start_idx = matches.partition_point(|m| m.end < visible_start);
+                    for (mi, m) in matches.iter().enumerate().skip(start_idx) {
+                        if m.start.line > interval_end {
+                            break;
+                        }
+                        let line_start = m.start.line.max(interval_start);
+                        let line_end = m.end.line.min(interval_end);
+                        for line in line_start..=line_end {
+                            let sc = if line == m.start.line { m.start.col } else { 0 };
+                            let ec = if line == m.end.line {
+                                m.end.col
+                            } else {
+                                self.docs[idx].doc.line_len(line)
+                            };
+                            if ec <= sc {
+                                continue;
+                            }
+                            find_by_line
+                                .entry(line)
+                                .or_default()
+                                .push((sc, ec, mi == find_current));
+                        }
                     }
                 }
             }
@@ -5066,6 +5239,7 @@ impl Workbench {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
+                                        this.record_find_history();
                                         this.find.open = false;
                                         this.find.focus_replace = false;
                                         this.focus = FocusArea::Editor;

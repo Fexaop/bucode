@@ -121,6 +121,35 @@ pub struct SessionState {
     pub debug_data_breakpoints: Vec<PersistedDataBreakpoint>,
     #[serde(default)]
     pub debug_exception_filters: Vec<PersistedExceptionFilter>,
+    /// Editor find query/replacement history, oldest first.
+    #[serde(default)]
+    pub find_history: Vec<String>,
+    #[serde(default)]
+    pub replace_history: Vec<String>,
+    /// Workspace search query/replacement history, oldest first.
+    #[serde(default)]
+    pub search_history: Vec<String>,
+    #[serde(default)]
+    pub search_replace_history: Vec<String>,
+    /// Last workspace search inputs and toggles.
+    #[serde(default)]
+    pub search_query: String,
+    #[serde(default)]
+    pub search_replace: String,
+    #[serde(default)]
+    pub search_include: String,
+    #[serde(default)]
+    pub search_exclude: String,
+    #[serde(default)]
+    pub search_case_sensitive: bool,
+    #[serde(default)]
+    pub search_whole_word: bool,
+    #[serde(default)]
+    pub search_regex: bool,
+    #[serde(default)]
+    pub search_preserve_case: bool,
+    #[serde(default)]
+    pub search_replace_open: bool,
 }
 
 fn default_version() -> u32 {
@@ -145,6 +174,19 @@ impl Default for SessionState {
             debug_function_breakpoints: Vec::new(),
             debug_data_breakpoints: Vec::new(),
             debug_exception_filters: Vec::new(),
+            find_history: Vec::new(),
+            replace_history: Vec::new(),
+            search_history: Vec::new(),
+            search_replace_history: Vec::new(),
+            search_query: String::new(),
+            search_replace: String::new(),
+            search_include: String::new(),
+            search_exclude: String::new(),
+            search_case_sensitive: false,
+            search_whole_word: false,
+            search_regex: false,
+            search_preserve_case: false,
+            search_replace_open: false,
         }
     }
 }
@@ -276,6 +318,19 @@ mod tests {
                 supports_condition: true,
                 condition_description: Some("cond".into()),
             }],
+            find_history: vec!["alpha".into(), "beta".into()],
+            replace_history: vec!["one".into()],
+            search_history: vec!["needle".into()],
+            search_replace_history: vec!["pin".into()],
+            search_query: "needle".into(),
+            search_replace: "pin".into(),
+            search_include: "src/**".into(),
+            search_exclude: "*.min.js".into(),
+            search_case_sensitive: true,
+            search_whole_word: true,
+            search_regex: true,
+            search_preserve_case: true,
+            search_replace_open: true,
         };
         let path = session_path(&dir, Some(&root));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -23630,6 +23630,237 @@ fn replace_all_is_a_single_undo_step() {
 }
 
 #[test]
+fn find_navigation_and_replace_all_beyond_2000_matches() {
+    let dir = temp_dir("find-uncapped");
+    let file = dir.join("many.txt");
+    std::fs::write(&file, "needle\n".repeat(2500)).unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        cx.simulate_key_with(w, "", "f", true, false);
+        cx.draw(w);
+        type_str(cx, w, "needle");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let cache = wb
+                .active_doc()
+                .and_then(|open| open.find_cache.as_ref())
+                .expect("find cache");
+            assert_eq!(cache.matches.len(), 2500);
+            assert_eq!(cache.matches[2499].start, Position::new(2499, 0));
+        }
+
+        // F3 wraps from the final match back to the first beyond the old cap.
+        h.update(cx, |wb, _, _| wb.find.index = 2499);
+        cx.draw(w);
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.index, 0);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection.anchor,
+            Position::new(0, 0)
+        );
+        cx.simulate_key_with(w, "", "F3", false, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.index, 2499);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection.anchor,
+            Position::new(2499, 0)
+        );
+
+        // Replace All covers every match in one undoable edit.
+        h.update(cx, |wb, _, cx| {
+            wb.find.replace = "x".to_string();
+            wb.find.replace_open = true;
+            cx.notify();
+        });
+        cx.draw(w);
+        let b = cx
+            .element_bounds(w, "find-replace-all")
+            .expect("replace all button");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "x\n".repeat(2500));
+        assert_eq!(
+            wb(&h, cx).status_message.as_deref(),
+            Some("Replaced 2500 occurrences")
+        );
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "needle\n".repeat(2500));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_and_search_history_cycle_and_restore_in_session() {
+    use bucode::workbench::SearchField;
+
+    let dir = temp_dir("find-search-history");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "alpha beta alpha\nneedle needle\n").unwrap();
+    let cfg = temp_config("find-search-history");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| wb.load_file(&file));
+        cx.draw(w);
+
+        // Find query history is recorded on Enter/F3/navigation actions.
+        cx.simulate_key_with(w, "", "f", true, false);
+        cx.draw(w);
+        type_str(cx, w, "alpha");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.query_history, vec!["alpha"]);
+
+        let b = cx
+            .element_bounds(w, "find-toggle-replace")
+            .expect("replace toggle");
+        cx.simulate_click(w, b.origin.x + 4.0, b.origin.y + 4.0);
+        cx.draw(w);
+        type_str(cx, w, "X");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.replace_history, vec!["X"]);
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.text(),
+            "alpha beta X\nneedle needle\n"
+        );
+
+        h.update(cx, |wb, _, cx| {
+            wb.find.query = "beta".to_string();
+            wb.find.index = 0;
+            wb.find.focus_replace = false;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.query_history, vec!["alpha", "beta"]);
+
+        // Typing a new draft then cycling through history preserves the draft
+        // when stepping past the newest entry.
+        h.update(cx, |wb, _, cx| {
+            wb.find.query = "gamma".to_string();
+            wb.find.index = 0;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Up");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.query, "beta");
+        cx.simulate_key(w, "", "Up");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.query, "alpha");
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.query, "beta");
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.query, "gamma");
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).find.query_history,
+            vec!["alpha", "beta", "gamma"]
+        );
+
+        // Replace-input history works independently of the query field.
+        h.update(cx, |wb, _, cx| {
+            wb.find.replace.clear();
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+            cx.notify();
+        });
+        cx.simulate_key_with(w, "", "h", true, false);
+        cx.draw(w);
+        let b = cx
+            .element_bounds(w, "find-replace-input")
+            .expect("replace input");
+        cx.simulate_click(w, b.origin.x + 5.0, b.origin.y + 5.0);
+        cx.draw(w);
+        type_str(cx, w, "Y");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Up");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.replace, "X");
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.replace, "Y");
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.replace_history, vec!["X", "Y"]);
+
+        // Workspace search records query/replacement on explicit submit and
+        // cycles history with Up/Down.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("view.search", window, cx);
+            cx.notify();
+        });
+        cx.draw(w);
+        type_str(cx, w, "needle");
+        cx.draw(w);
+        h.update(cx, |wb, _, cx| {
+            wb.search_replace = "pin".to_string();
+            wb.search_replace_open = true;
+            wb.search_case_sensitive = true;
+            wb.search_include = "src/**".to_string();
+            wb.search_exclude = "*.min.js".to_string();
+            wb.search_preserve_case = true;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).search_history, vec!["needle"]);
+        assert_eq!(wb(&h, cx).search_replace_history, vec!["pin"]);
+        h.update(cx, |wb, _, cx| {
+            wb.search_query = "draft".to_string();
+            wb.search_field = SearchField::Query;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Up");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).search_query, "needle");
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).search_query, "draft");
+        h.update(cx, |wb, _, cx| {
+            wb.search_query = "needle".to_string();
+            wb.search_field = SearchField::Query;
+            wb.save_session_now();
+            cx.notify();
+        });
+        cx.draw(w);
+    });
+
+    // A fresh workbench for the same folder restores find/search histories and
+    // workspace search options.
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let wb = wb(&h, cx);
+        assert_eq!(wb.find.query_history, vec!["alpha", "beta", "gamma"]);
+        assert_eq!(wb.find.replace_history, vec!["X", "Y"]);
+        assert_eq!(wb.search_history, vec!["needle"]);
+        assert_eq!(wb.search_replace_history, vec!["pin"]);
+        assert_eq!(wb.search_query, "needle");
+        assert_eq!(wb.search_replace, "pin");
+        assert_eq!(wb.search_include, "src/**");
+        assert_eq!(wb.search_exclude, "*.min.js");
+        assert!(wb.search_case_sensitive);
+        assert!(wb.search_preserve_case);
+        assert!(wb.search_replace_open);
+        assert!(wb.search_searched);
+    });
+}
+
+#[test]
 fn expand_and_shrink_selection_use_local_smart_select_without_lsp() {
     use bucode::model::document::Selection;
 

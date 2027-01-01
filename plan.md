@@ -69,8 +69,9 @@ Core parity means:
   - Multi-cursor is point-only; no per-cursor selections, paste, indent, word/line
     delete, or durable multi-cursor undo semantics.
   - Snippets have limited mirrored deletion/undo and transform grammar.
-  - Find is single-line and capped at 2,000 matches; no replace-in-files/full
-    workspace replace behavior or search editor parity.
+  - Editor find returns every match with visible-row-bounded rendering and
+    query/replace history, but replace preview and search editor parity remain
+    gaps.
   - Folding/wrap are heuristic; sticky scroll, bracket pair colorization/guides,
     and exact word-wrap behavior are incomplete.
   - No diff editor or 3-way merge editor.
@@ -246,6 +247,10 @@ are reusable by debug/tasks/Git/extensions; headless tests pass.
 - Recent files/workspaces, reopen with encoding/EOL, folders as workspaces.
 - Backup/hot exit, untitled buffers, crash recovery, dirty restore prompts.
 - Session restore of editors/groups/scroll/selection/folds/terminals/search state.
+  - Implemented: editor find and workspace search histories, workspace query,
+    replace/options/include/exclude toggles, and pending search re-run when the
+    Search view renders. Group layout and terminal/search result restoration
+    remain partial.
 - Workspace-scoped UI state and extension storage integration points.
 
 ### 2.4 Explorer and file operations (`src/workbench/sidebar.rs`, `src/model/workspace.rs`)
@@ -322,12 +327,17 @@ Implement/complete the VS Code command set:
 ### 3.4 Find/replace and search editing
 
 - Document find: multiline, regex, preserve case, whole word, selection-only,
-  replace one/all/selection, replace preview, wrapping, search history.
-- Remove 2,000-match cap or stream/paginate with bounded memory and UI progress.
-- Find widget parity: match count, navigation, selection/case/word/regex toggles,
-  replace expand/collapse, preserve case, accessibility.
+  replace one/all/selection, wrapping, match count/navigation, exact
+  replace-all over any match count with bounded per-frame rendering, and
+  session-persisted query/replace history navigation are in place. Replace
+  preview and replace-in-selection remain gaps.
+- Find widget parity: selection/case/word/regex/preserve-case toggles and
+  replace expand/collapse exist; accessibility and full VS Code replace-button
+  state remain gaps.
 - Search editor and workspace replace core behavior (coordinate with
-  Workstream 5 search UI where appropriate).
+  Workstream 5 search UI where appropriate). Workspace search/replace supports
+  filters, regex/whole-word/preserve-case and atomic writes with bounded file
+  and result caps.
 
 ### 3.5 Folding, wrap, visual editor surface (`editor.rs`, `syntax.rs`, `textmate.rs`)
 
