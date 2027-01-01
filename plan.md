@@ -228,6 +228,10 @@ are reusable by debug/tasks/Git/extensions; headless tests pass.
   tab context menus, group split/move commands.
 - Native close prompt for dirty buffers; quit confirmation.
 - Window title format settings and file/folder representations.
+  - Implemented `window.title` variables (`${activeEditorShort/Medium/Long}`,
+    `${activeFolderShort/Medium/Long}`, `${rootName}`, `${rootPath}`,
+    `${dirty}`, `${separator}`, `${appName}`) and `window.titleSeparator`,
+    with cached title recomputation and Settings UI editors.
 
 ### 2.2 Settings and configuration (`src/model/settings.rs`, `src/workbench/settings.rs`)
 

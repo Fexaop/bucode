@@ -11502,6 +11502,93 @@ fn toggle_menu_bar_hides_menus_persists_and_reloads() {
 }
 
 #[test]
+fn window_title_format_and_separator_follow_settings_and_dirty_state() {
+    let dir = temp_dir("window-title-format");
+    let root = dir.canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let file = root.join("src/main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let cfg = temp_config("window-title-format");
+    let root_name = root
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| wb.load_file(&file));
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).title_text(),
+            format!("main.rs - {root_name} - bucode")
+        );
+
+        // Dirty indicator is rendered by ${dirty}.
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.insert_text("x");
+            cx.notify();
+        });
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).title_text(),
+            format!("● main.rs - {root_name} - bucode")
+        );
+
+        // Edit window.title from the Settings page using an input prompt.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("preferences.open_settings_ui", window, cx);
+        });
+        cx.draw(w);
+        let row = cx
+            .element_bounds(w, "settings-row-window-title")
+            .expect("window title row");
+        cx.simulate_click(w, row.origin.x + 80.0, row.origin.y + 16.0);
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Input(state) if state.purpose == InputPurpose::WindowTitle
+        ));
+        cx.simulate_key_with(w, "", "a", true, false);
+        type_str(cx, w, "${activeEditorShort}${separator}${rootName}");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.settings.window_title,
+                "${activeEditorShort}${separator}${rootName}"
+            );
+            assert_eq!(wb.title_text(), format!("main.rs - {root_name}"));
+            let disk = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&disk).unwrap();
+            assert_eq!(
+                json["window.title"],
+                "${activeEditorShort}${separator}${rootName}"
+            );
+        }
+
+        // window.titleSeparator controls ${separator}.
+        let row = cx
+            .element_bounds(w, "settings-row-window-title-separator")
+            .expect("window title separator row");
+        cx.simulate_click(w, row.origin.x + 80.0, row.origin.y + 16.0);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "a", true, false);
+        type_str(cx, w, " :: ");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.settings.window_title_separator, " :: ");
+            assert_eq!(wb.title_text(), format!("main.rs :: {root_name}"));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn toggle_activity_bar_visibility_persists_and_resizes_viewport() {
     let dir = temp_dir("toggle-activitybar");
     std::fs::write(dir.join("a.txt"), "alpha\nbeta\n").unwrap();
