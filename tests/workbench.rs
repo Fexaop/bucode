@@ -13393,6 +13393,59 @@ fn settings_view_filters_and_edits_language_overrides() {
 }
 
 #[test]
+fn settings_view_filters_by_catalog_metadata() {
+    let dir = temp_dir("settings-metadata");
+    std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    let file = dir.join("a.txt");
+    let cfg = temp_config("settings-metadata");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("preferences.open_settings_ui", window, cx);
+        });
+        let set_query = |cx: &mut App, query: &str| {
+            h.update(cx, |wb, _, cx| {
+                wb.settings_query = query.to_string();
+                cx.notify();
+            });
+            cx.draw(w);
+        };
+
+        set_query(cx, "@ext:bucode");
+        assert!(cx.element_bounds(w, "settings-row-terminal-shell").is_some());
+        assert!(cx.element_bounds(w, "settings-row-workspace-file").is_some());
+        assert!(cx.element_bounds(w, "settings-row-color-theme").is_none());
+        assert!(cx.element_bounds(w, "settings-row-word-wrap").is_none());
+
+        set_query(cx, "@ext:vscode");
+        assert!(cx.element_bounds(w, "settings-row-color-theme").is_some());
+        assert!(cx.element_bounds(w, "settings-row-word-wrap").is_some());
+        assert!(cx.element_bounds(w, "settings-row-terminal-shell").is_none());
+
+        set_query(cx, "@tag:theme");
+        assert!(cx.element_bounds(w, "settings-row-color-theme").is_some());
+        assert!(cx.element_bounds(w, "settings-row-icon-theme").is_some());
+        assert!(cx.element_bounds(w, "settings-row-terminal-shell").is_none());
+
+        set_query(cx, "@feature:terminal");
+        assert!(cx.element_bounds(w, "settings-row-terminal-shell").is_some());
+        assert!(cx.element_bounds(w, "settings-row-color-theme").is_none());
+
+        set_query(cx, "@feature:formatting");
+        assert!(cx.element_bounds(w, "settings-row-format-on-save").is_some());
+        assert!(cx.element_bounds(w, "settings-row-word-wrap").is_none());
+
+        set_query(cx, "@ext:vscode @tag:editor @feature:editor wrap");
+        assert!(cx.element_bounds(w, "settings-row-word-wrap").is_some());
+        assert!(cx.element_bounds(w, "settings-row-minimap").is_none());
+        assert!(cx.element_bounds(w, "settings-row-color-theme").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn keybindings_view_records_searches_conflicts_resets_and_closes() {
     let dir = temp_dir("keybindings-ui");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();

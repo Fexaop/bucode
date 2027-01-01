@@ -5,7 +5,8 @@ use blenderui::prelude::*;
 use serde_json::{Value, json};
 
 use crate::model::settings::{
-    user_settings_path, workspace_settings_path, write_user_setting, write_workspace_setting,
+    SettingCategory, SettingSpec, setting_spec, user_settings_path, workspace_settings_path,
+    write_user_setting, write_workspace_setting,
 };
 
 use super::icons;
@@ -45,33 +46,35 @@ pub(super) fn open_settings_query_arg(args: &[Value]) -> Option<String> {
     (!query.is_empty()).then_some(query)
 }
 
-/// Settings that accept `"[lang]"` override blocks and therefore remain
-/// visible while a `@lang:<id>` filter is active.
-const LANGUAGE_OVERRIDABLE_KEYS: &[&str] = &[
-    "editor.wordWrap",
-    "editor.minimap.enabled",
-    "editor.lineNumbers",
-    "breadcrumbs.enabled",
-    "editor.formatOnSave",
-    "files.trimTrailingWhitespace",
-    "files.trimTrailingWhitespaceInRegexAndStrings",
-    "files.trimFinalNewlines",
-    "files.insertFinalNewline",
-];
+/// Pseudo-row linking to the workspace settings JSON file. It is not a real
+/// setting key but uses the same metadata filter path as catalog rows.
+const WORKSPACE_SETTINGS_ROW: SettingSpec = SettingSpec {
+    key: "workspace settings",
+    label: "Workspace Settings (.bucode/settings.json)",
+    description: "Open the workspace settings file in the editor.",
+    category: SettingCategory::Workspace,
+    extension: "bucode",
+    feature: "workspace",
+    tags: &["workspace", "settings"],
+    language_overridable: false,
+};
 
-/// Parsed VS Code-style Settings search query. `query` passed in must already
-/// be trimmed and lowercased once per frame.
+/// Parsed VS Code-style Settings search query.
 #[derive(Debug, Default)]
 struct SettingsQuery {
     id: Option<String>,
     modified_only: bool,
     language: Option<String>,
+    extension: Option<String>,
+    tags: Vec<String>,
+    feature: Option<String>,
     terms: Vec<String>,
 }
 
 fn parse_settings_query(query: &str) -> SettingsQuery {
     let mut out = SettingsQuery::default();
-    for token in query.split_whitespace() {
+    for raw in query.split_whitespace() {
+        let token = raw.to_lowercase();
         if let Some(id) = token.strip_prefix("@id:") {
             if !id.is_empty() {
                 out.id = Some(id.to_string());
@@ -82,33 +85,66 @@ fn parse_settings_query(query: &str) -> SettingsQuery {
             if !lang.is_empty() {
                 out.language = Some(lang.to_string());
             }
+        } else if let Some(ext) = token.strip_prefix("@ext:") {
+            if !ext.is_empty() {
+                out.extension = Some(ext.to_string());
+            }
+        } else if let Some(tag) = token.strip_prefix("@tag:") {
+            if !tag.is_empty() {
+                out.tags.push(tag.to_string());
+            }
+        } else if let Some(feature) = token.strip_prefix("@feature:") {
+            if !feature.is_empty() {
+                out.feature = Some(feature.to_string());
+            }
         } else if token.starts_with('@') {
             // Unknown filter tokens are ignored, matching VS Code's
             // forward-compatible search behavior.
         } else {
-            out.terms.push(token.to_string());
+            out.terms.push(token);
         }
     }
     out
 }
 
 impl SettingsQuery {
-    fn matches(&self, label: &str, desc: &str, key: &str, modified: bool) -> bool {
+    fn matches_spec(&self, spec: &SettingSpec, modified: bool) -> bool {
         if self.modified_only && !modified {
             return false;
         }
-        if self.language.is_some() && !LANGUAGE_OVERRIDABLE_KEYS.contains(&key) {
+        if self.language.is_some() && !spec.language_overridable {
             return false;
         }
         if let Some(id) = &self.id {
-            if !contains_ignore_case(key, id) {
+            if !contains_ignore_case(spec.key, id) {
                 return false;
             }
         }
+        if let Some(extension) = &self.extension {
+            if !contains_ignore_case(spec.extension, extension) {
+                return false;
+            }
+        }
+        if let Some(feature) = &self.feature {
+            if !contains_ignore_case(spec.feature, feature) {
+                return false;
+            }
+        }
+        if !self.tags.iter().all(|tag| {
+            spec.tags
+                .iter()
+                .any(|candidate| contains_ignore_case(candidate, tag))
+        }) {
+            return false;
+        }
+        let category = spec.category.label();
         self.terms.iter().all(|term| {
-            contains_ignore_case(label, term)
-                || contains_ignore_case(desc, term)
-                || contains_ignore_case(key, term)
+            contains_ignore_case(spec.label, term)
+                || contains_ignore_case(spec.description, term)
+                || contains_ignore_case(spec.key, term)
+                || contains_ignore_case(category, term)
+                || contains_ignore_case(spec.feature, term)
+                || spec.tags.iter().any(|tag| contains_ignore_case(tag, term))
         })
     }
 }
@@ -125,10 +161,11 @@ fn clear_language_filters(query: &str) -> String {
 
 /// Convenience wrapper for tests without modified metadata. Treats the row
 /// as modified so `@modified` does not filter it out; UI rendering uses
-/// [`SettingsQuery::matches`] with real scope state.
+/// [`SettingsQuery::matches_spec`] with real scope state.
 #[cfg(test)]
-fn setting_matches(query: &str, label: &str, desc: &str, key: &str) -> bool {
-    parse_settings_query(query).matches(label, desc, key, true)
+fn setting_matches(query: &str, key: &str) -> bool {
+    let spec = setting_spec(key).expect("known setting key");
+    parse_settings_query(query).matches_spec(spec, true)
 }
 
 impl Workbench {
@@ -398,8 +435,11 @@ impl Workbench {
                 crate::model::settings::value_has_setting(&scope_values, key)
             }
         };
-        let row_matches = |label: &str, desc: &str, key: &str| {
-            parsed_query.matches(label, desc, key, modified_for(key))
+        let spec = |key: &'static str| {
+            setting_spec(key).expect("known setting metadata")
+        };
+        let row_matches = |spec: &SettingSpec| {
+            parsed_query.matches_spec(spec, modified_for(spec.key))
         };
 
         let mut page = div().id("settings-page").class("settings-page");
@@ -488,8 +528,9 @@ impl Workbench {
 
         // ---- Appearance ---------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
-        if row_matches("Color Theme", "Sets the color theme of the workbench.", "workbench.colorTheme") {
-            let modified = modified_for("workbench.colorTheme");
+        let meta = spec("workbench.colorTheme");
+        if row_matches(meta) {
+            let modified = modified_for(meta.key);
             let row = div()
                 .id("settings-row-color-theme")
                 .class(Self::setting_row_class(modified))
@@ -500,17 +541,17 @@ impl Workbench {
                 .child(
                     div()
                         .class("setting-info")
-                        .child(Self::setting_title("Color Theme", modified))
+                        .child(Self::setting_title(meta.label, modified))
                         .child(
                             div()
                                 .class("setting-desc")
-                                .child("Specifies the color theme used in the workbench."),
+                                .child(meta.description),
                         ),
                 );
             rows.push(row.child(self.setting_control(
                 scope,
                 language.as_deref(),
-                "workbench.colorTheme",
+                meta.key,
                 modified,
                 div()
                     .class("setting-select")
@@ -519,8 +560,9 @@ impl Workbench {
                 cx,
             )));
         }
-        if row_matches("File Icon Theme", "Specifies the file icon theme used in the workbench.", "workbench.iconTheme") {
-            let modified = modified_for("workbench.iconTheme");
+        let meta = spec("workbench.iconTheme");
+        if row_matches(meta) {
+            let modified = modified_for(meta.key);
             let row = div()
                 .id("settings-row-icon-theme")
                 .class(Self::setting_row_class(modified))
@@ -531,17 +573,17 @@ impl Workbench {
                 .child(
                     div()
                         .class("setting-info")
-                        .child(Self::setting_title("File Icon Theme", modified))
+                        .child(Self::setting_title(meta.label, modified))
                         .child(
                             div()
                                 .class("setting-desc")
-                                .child("Specifies the file icon theme used in the workbench."),
+                                .child(meta.description),
                         ),
                 );
             rows.push(row.child(self.setting_control(
                 scope,
                 language.as_deref(),
-                "workbench.iconTheme",
+                meta.key,
                 modified,
                 div()
                     .class("setting-select")
@@ -550,52 +592,46 @@ impl Workbench {
                 cx,
             )));
         }
-        if row_matches("Menu Bar Visibility",
-            "Controls the visibility of the menu bar.",
-            "window.menuBarVisibility",
-        ) {
+        let meta = spec("window.menuBarVisibility");
+        if row_matches(meta) {
             rows.push(self.bool_setting_row(
                 scope,
                 language.as_deref(),
                 "settings-row-menu-bar",
-                "Menu Bar Visibility",
-                "Controls the visibility of the menu bar.",
-                "window.menuBarVisibility",
-                modified_for("window.menuBarVisibility"),
+                meta.label,
+                meta.description,
+                meta.key,
+                modified_for(meta.key),
                 s.menu_bar_visible(),
                 false,
                 cx,
             ));
         }
-        if row_matches("Activity Bar Visibility",
-            "Controls whether the activity bar is visible.",
-            "workbench.activityBar.visible",
-        ) {
+        let meta = spec("workbench.activityBar.visible");
+        if row_matches(meta) {
             rows.push(self.bool_setting_row(
                 scope,
                 language.as_deref(),
                 "settings-row-activity-bar",
-                "Activity Bar Visibility",
-                "Controls whether the activity bar is visible.",
-                "workbench.activityBar.visible",
-                modified_for("workbench.activityBar.visible"),
+                meta.label,
+                meta.description,
+                meta.key,
+                modified_for(meta.key),
                 s.activity_bar_visible,
                 false,
                 cx,
             ));
         }
-        if row_matches("Status Bar Visibility",
-            "Controls whether the status bar is visible.",
-            "workbench.statusBar.visible",
-        ) {
+        let meta = spec("workbench.statusBar.visible");
+        if row_matches(meta) {
             rows.push(self.bool_setting_row(
                 scope,
                 language.as_deref(),
                 "settings-row-status-bar",
-                "Status Bar Visibility",
-                "Controls whether the status bar is visible.",
-                "workbench.statusBar.visible",
-                modified_for("workbench.statusBar.visible"),
+                meta.label,
+                meta.description,
+                meta.key,
+                modified_for(meta.key),
                 s.status_bar_visible,
                 false,
                 cx,
@@ -603,7 +639,9 @@ impl Workbench {
         }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(
-                div().class("settings-category-title").child("Appearance"),
+                div()
+                    .class("settings-category-title")
+                    .child(SettingCategory::Appearance.label()),
             );
             for row in rows {
                 cat = cat.child(row);
@@ -613,49 +651,22 @@ impl Workbench {
 
         // ---- Editor -------------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
-        for (id, label, desc, key, value, string_value) in [
-            (
-                "settings-row-word-wrap",
-                "Word Wrap",
-                "Controls how the editor wraps long lines.",
-                "editor.wordWrap",
-                s.word_wrap,
-                true,
-            ),
-            (
-                "settings-row-minimap",
-                "Minimap",
-                "Controls whether the minimap is shown.",
-                "editor.minimap.enabled",
-                s.minimap,
-                false,
-            ),
-            (
-                "settings-row-line-numbers",
-                "Line Numbers",
-                "Controls whether line numbers are shown in the editor.",
-                "editor.lineNumbers",
-                s.line_numbers,
-                true,
-            ),
-            (
-                "settings-row-breadcrumbs",
-                "Breadcrumbs",
-                "Controls whether breadcrumbs are shown above the editor.",
-                "breadcrumbs.enabled",
-                s.breadcrumbs,
-                false,
-            ),
+        for (id, key, value, string_value) in [
+            ("settings-row-word-wrap", "editor.wordWrap", s.word_wrap, true),
+            ("settings-row-minimap", "editor.minimap.enabled", s.minimap, false),
+            ("settings-row-line-numbers", "editor.lineNumbers", s.line_numbers, true),
+            ("settings-row-breadcrumbs", "breadcrumbs.enabled", s.breadcrumbs, false),
         ] {
-            if row_matches(label, desc, key) {
+            let meta = spec(key);
+            if row_matches(meta) {
                 rows.push(self.bool_setting_row(
                     scope,
                     language.as_deref(),
                     id,
-                    label,
-                    desc,
-                    key,
-                    modified_for(key),
+                    meta.label,
+                    meta.description,
+                    meta.key,
+                    modified_for(meta.key),
                     value,
                     string_value,
                     cx,
@@ -664,7 +675,9 @@ impl Workbench {
         }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(
-                div().class("settings-category-title").child("Editor"),
+                div()
+                    .class("settings-category-title")
+                    .child(SettingCategory::Editor.label()),
             );
             for row in rows {
                 cat = cat.child(row);
@@ -674,8 +687,9 @@ impl Workbench {
 
         // ---- Files --------------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
-        if row_matches("Auto Save", "Controls auto save of editors that have unsaved changes.", "files.autoSave") {
-            let modified = modified_for("files.autoSave");
+        let meta = spec("files.autoSave");
+        if row_matches(meta) {
+            let modified = modified_for(meta.key);
             let row = div()
                 .id("settings-row-auto-save")
                 .class(Self::setting_row_class(modified))
@@ -685,22 +699,22 @@ impl Workbench {
                         "afterDelay" => "onFocusChange",
                         _ => "off",
                     };
-                    this.write_setting_in_scope(scope, "files.autoSave", json!(next), cx);
+                    this.write_setting_in_scope(scope, meta.key, json!(next), cx);
                 }))
                 .child(
                     div()
                         .class("setting-info")
-                        .child(Self::setting_title("Auto Save", modified))
+                        .child(Self::setting_title(meta.label, modified))
                         .child(
                             div()
                                 .class("setting-desc")
-                                .child("Controls auto save of editors that have unsaved changes."),
+                                .child(meta.description),
                         ),
                 );
             rows.push(row.child(self.setting_control(
                 scope,
                 language.as_deref(),
-                "files.autoSave",
+                meta.key,
                 modified,
                 div()
                     .class("setting-select")
@@ -709,9 +723,10 @@ impl Workbench {
                 cx,
             )));
         }
-        if row_matches("Auto Save Delay", "Controls the delay in milliseconds after which an editor with unsaved changes is saved.", "files.autoSaveDelay") {
+        let meta = spec("files.autoSaveDelay");
+        if row_matches(meta) {
             let value = s.auto_save_delay_ms;
-            let modified = modified_for("files.autoSaveDelay");
+            let modified = modified_for(meta.key);
             let row = div()
                 .id("settings-row-auto-save-delay")
                 .class(Self::setting_row_class(modified))
@@ -720,22 +735,22 @@ impl Workbench {
                     let current = this.settings.auto_save_delay_ms;
                     let idx = STEPS.iter().position(|v| *v == current).unwrap_or(2);
                     let next = STEPS[(idx + 1) % STEPS.len()];
-                    this.write_setting_in_scope(scope, "files.autoSaveDelay", json!(next), cx);
+                    this.write_setting_in_scope(scope, meta.key, json!(next), cx);
                 }))
                 .child(
                     div()
                         .class("setting-info")
-                        .child(Self::setting_title("Auto Save Delay", modified))
+                        .child(Self::setting_title(meta.label, modified))
                         .child(
                             div()
                                 .class("setting-desc")
-                                .child("Controls the delay in milliseconds after which an editor with unsaved changes is saved."),
+                                .child(meta.description),
                         ),
                 );
             rows.push(row.child(self.setting_control(
                 scope,
                 language.as_deref(),
-                "files.autoSaveDelay",
+                meta.key,
                 modified,
                 div()
                     .class("setting-select")
@@ -744,71 +759,76 @@ impl Workbench {
                 cx,
             )));
         }
-        if row_matches("Format On Save", "Formats a file on save using the active language server.", "editor.formatOnSave") {
+        let meta = spec("editor.formatOnSave");
+        if row_matches(meta) {
             rows.push(self.bool_setting_row(
                 scope,
                 language.as_deref(),
                 "settings-row-format-on-save",
-                "Format On Save",
-                "Formats a file on save using the active language server.",
-                "editor.formatOnSave",
-                modified_for("editor.formatOnSave"),
+                meta.label,
+                meta.description,
+                meta.key,
+                modified_for(meta.key),
                 s.format_on_save,
                 false,
                 cx,
             ));
         }
-        if row_matches("Trim Trailing Whitespace", "Trims trailing whitespace when saving a file.", "files.trimTrailingWhitespace") {
+        let meta = spec("files.trimTrailingWhitespace");
+        if row_matches(meta) {
             rows.push(self.bool_setting_row(
                 scope,
                 language.as_deref(),
                 "settings-row-trim-trailing-whitespace",
-                "Trim Trailing Whitespace",
-                "Trims trailing whitespace when saving a file.",
-                "files.trimTrailingWhitespace",
-                modified_for("files.trimTrailingWhitespace"),
+                meta.label,
+                meta.description,
+                meta.key,
+                modified_for(meta.key),
                 s.trim_trailing_whitespace,
                 false,
                 cx,
             ));
         }
-        if row_matches("Trim Trailing Whitespace In Regex And Strings", "Removes trailing whitespace from multiline strings and regexes on save or when running Trim Trailing Whitespace.", "files.trimTrailingWhitespaceInRegexAndStrings") {
+        let meta = spec("files.trimTrailingWhitespaceInRegexAndStrings");
+        if row_matches(meta) {
             rows.push(self.bool_setting_row(
                 scope,
                 language.as_deref(),
                 "settings-row-trim-trailing-whitespace-regex-strings",
-                "Trim Trailing Whitespace In Regex And Strings",
-                "Removes trailing whitespace from multiline strings and regexes on save or when running Trim Trailing Whitespace.",
-                "files.trimTrailingWhitespaceInRegexAndStrings",
-                modified_for("files.trimTrailingWhitespaceInRegexAndStrings"),
+                meta.label,
+                meta.description,
+                meta.key,
+                modified_for(meta.key),
                 s.trim_trailing_whitespace_in_regex_and_strings,
                 false,
                 cx,
             ));
         }
-        if row_matches("Trim Final Newlines", "Trims all new lines after the final content in a file when saving.", "files.trimFinalNewlines") {
+        let meta = spec("files.trimFinalNewlines");
+        if row_matches(meta) {
             rows.push(self.bool_setting_row(
                 scope,
                 language.as_deref(),
                 "settings-row-trim-final-newlines",
-                "Trim Final Newlines",
-                "Trims all new lines after the final content in a file when saving.",
-                "files.trimFinalNewlines",
-                modified_for("files.trimFinalNewlines"),
+                meta.label,
+                meta.description,
+                meta.key,
+                modified_for(meta.key),
                 s.trim_final_newlines,
                 false,
                 cx,
             ));
         }
-        if row_matches("Insert Final Newline", "Ensures a file ends in a newline when saving.", "files.insertFinalNewline") {
+        let meta = spec("files.insertFinalNewline");
+        if row_matches(meta) {
             rows.push(self.bool_setting_row(
                 scope,
                 language.as_deref(),
                 "settings-row-insert-final-newline",
-                "Insert Final Newline",
-                "Ensures a file ends in a newline when saving.",
-                "files.insertFinalNewline",
-                modified_for("files.insertFinalNewline"),
+                meta.label,
+                meta.description,
+                meta.key,
+                modified_for(meta.key),
                 s.insert_final_newline,
                 false,
                 cx,
@@ -816,7 +836,9 @@ impl Workbench {
         }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(
-                div().class("settings-category-title").child("Files"),
+                div()
+                    .class("settings-category-title")
+                    .child(SettingCategory::Files.label()),
             );
             for row in rows {
                 cat = cat.child(row);
@@ -826,9 +848,10 @@ impl Workbench {
 
         // ---- Terminal -----------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
-        if row_matches("Terminal Shell", "The shell used by the integrated terminal.", "bucode.terminalShell") {
+        let meta = spec("bucode.terminalShell");
+        if row_matches(meta) {
             let shell = s.terminal_shell.as_deref().unwrap_or("$SHELL").to_string();
-            let modified = modified_for("bucode.terminalShell");
+            let modified = modified_for(meta.key);
             let row = div()
                 .id("settings-row-terminal-shell")
                 .class(Self::setting_row_class(modified))
@@ -855,29 +878,26 @@ impl Workbench {
                 .child(
                     div()
                         .class("setting-info")
-                        .child(Self::setting_title("Terminal Shell", modified))
+                        .child(Self::setting_title(meta.label, modified))
                         .child(
                             div()
                                 .class("setting-desc")
-                                .child("The shell used by the integrated terminal."),
+                                .child(meta.description),
                         ),
                 );
             rows.push(row.child(self.setting_control(
                 scope,
                 language.as_deref(),
-                "bucode.terminalShell",
+                meta.key,
                 modified,
                 div().class("setting-input").child(shell),
                 cx,
             )));
         }
         let default_profile_key = crate::model::settings::terminal_default_profile_setting_key();
-        if row_matches(
-            "Default Terminal Profile",
-            "The default terminal profile used by the integrated terminal.",
-            default_profile_key,
-        ) {
-            let modified = modified_for(default_profile_key);
+        let meta = spec(default_profile_key);
+        if row_matches(meta) {
+            let modified = modified_for(meta.key);
             let label = s
                 .terminal_default_profile
                 .clone()
@@ -892,17 +912,17 @@ impl Workbench {
                 .child(
                     div()
                         .class("setting-info")
-                        .child(Self::setting_title("Default Terminal Profile", modified))
+                        .child(Self::setting_title(meta.label, modified))
                         .child(
                             div()
                                 .class("setting-desc")
-                                .child("The default terminal profile used by the integrated terminal."),
+                                .child(meta.description),
                         ),
                 );
             rows.push(row.child(self.setting_control(
                 scope,
                 language.as_deref(),
-                default_profile_key,
+                meta.key,
                 modified,
                 div()
                     .class("setting-select")
@@ -913,7 +933,9 @@ impl Workbench {
         }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(
-                div().class("settings-category-title").child("Terminal"),
+                div()
+                    .class("settings-category-title")
+                    .child(SettingCategory::Terminal.label()),
             );
             for row in rows {
                 cat = cat.child(row);
@@ -922,9 +944,11 @@ impl Workbench {
         }
 
         // ---- Workspace files ---------------------------------------------
-        if row_matches("Workspace Settings .bucode settings.json", "Open the workspace settings file in the editor.", "workspace settings") {
+        if row_matches(&WORKSPACE_SETTINGS_ROW) {
             let mut cat = div().class("settings-category").child(
-                div().class("settings-category-title").child("Workspace"),
+                div()
+                    .class("settings-category-title")
+                    .child(SettingCategory::Workspace.label()),
             );
             cat = cat.child(
                 div()
@@ -939,7 +963,7 @@ impl Workbench {
                             .child(
                                 div()
                                     .class("setting-title")
-                                    .child("Workspace Settings (.bucode/settings.json)"),
+                                    .child(WORKSPACE_SETTINGS_ROW.label),
                             )
                             .child(
                                 div()
@@ -1054,80 +1078,32 @@ mod tests {
 
     #[test]
     fn setting_matches_is_case_insensitive_and_checks_each_field() {
-        assert!(setting_matches(
-            "",
-            "Word Wrap",
-            "Controls how the editor wraps long lines.",
-            "editor.wordWrap"
-        ));
+        assert!(setting_matches("", "editor.wordWrap"));
         let query = "  WORD wrap ".trim().to_lowercase();
-        assert!(setting_matches(
-            &query,
-            "Word Wrap",
-            "Controls how the editor wraps long lines.",
-            "editor.wordWrap"
-        ));
-        assert!(setting_matches(
-            "editor.wordwrap",
-            "Word Wrap",
-            "Controls how the editor wraps long lines.",
-            "editor.wordWrap"
-        ));
-        assert!(setting_matches(
-            "wraps long lines",
-            "Word Wrap",
-            "Controls how the editor wraps long lines.",
-            "editor.wordWrap"
-        ));
-        assert!(!setting_matches(
-            "minimap",
-            "Word Wrap",
-            "Controls how the editor wraps long lines.",
-            "editor.wordWrap"
-        ));
+        assert!(setting_matches(&query, "editor.wordWrap"));
+        assert!(setting_matches("editor.wordwrap", "editor.wordWrap"));
+        assert!(setting_matches("wraps long lines", "editor.wordWrap"));
+        assert!(setting_matches("editor", "editor.wordWrap"));
+        assert!(!setting_matches("minimap", "editor.wordWrap"));
         let unicode = "Über".trim().to_lowercase();
-        assert!(setting_matches(&unicode, "ÜBERSICHT", "", ""));
-        assert!(setting_matches(&unicode, "über", "", ""));
-        assert!(!setting_matches(&unicode, "other", "", ""));
+        assert!(contains_ignore_case("ÜBERSICHT", &unicode));
+        assert!(contains_ignore_case("über", &unicode));
+        assert!(!contains_ignore_case("other", &unicode));
     }
 
     #[test]
     fn setting_matches_handles_vscode_filter_tokens_and_terms() {
         // The Go extension links to `workbench.action.openSettings` with
-        // `@lang:go onSave`; the language filter is dropped and the free term
-        // matches the setting key.
-        assert!(setting_matches(
-            &"@lang:go onSave".to_lowercase(),
-            "Format On Save",
-            "Formats a file on save using the active language server.",
-            "editor.formatOnSave"
-        ));
-        assert!(setting_matches(
-            "@id:editor.formatonsave",
-            "Format On Save",
-            "Formats a file on save using the active language server.",
-            "editor.formatOnSave"
-        ));
-        assert!(!setting_matches(
-            "@id:editor.formatonsave",
-            "Word Wrap",
-            "Controls how the editor wraps long lines.",
-            "editor.wordWrap"
-        ));
-        assert!(setting_matches(
-            "wrap long",
-            "Word Wrap",
-            "Controls how the editor wraps long lines.",
-            "editor.wordWrap"
-        ));
-        assert!(!setting_matches(
-            "wrap minimap",
-            "Word Wrap",
-            "Controls how the editor wraps long lines.",
-            "editor.wordWrap"
-        ));
+        // `@lang:go onSave`; the language filter restricts rows to
+        // language-overridable settings and the free term matches the key.
+        assert!(setting_matches("@lang:go onSave", "editor.formatOnSave"));
+        assert!(!setting_matches("@lang:go", "workbench.colorTheme"));
+        assert!(setting_matches("@id:editor.formatonsave", "editor.formatOnSave"));
+        assert!(!setting_matches("@id:editor.formatonsave", "editor.wordWrap"));
+        assert!(setting_matches("wrap long", "editor.wordWrap"));
+        assert!(!setting_matches("wrap minimap", "editor.wordWrap"));
         // A query with only filters falls back to showing every setting.
-        assert!(setting_matches("@modified", "Word Wrap", "", "editor.wordWrap"));
+        assert!(setting_matches("@modified", "editor.wordWrap"));
     }
 
     #[test]
@@ -1140,23 +1116,58 @@ mod tests {
 
         // @modified hides rows that are not modified in the selected scope.
         let modified = parse_settings_query("@modified");
-        assert!(modified.matches("Word Wrap", "", "editor.wordWrap", true));
-        assert!(!modified.matches("Word Wrap", "", "editor.wordWrap", false));
+        let wrap = setting_spec("editor.wordWrap").unwrap();
+        assert!(modified.matches_spec(wrap, true));
+        assert!(!modified.matches_spec(wrap, false));
 
-        // @lang: restricts rows to language-overridable settings.
+        // @lang: restricts rows to language-overridable catalog metadata.
         let lang = parse_settings_query("@lang:typescript");
-        assert!(lang.matches("Word Wrap", "", "editor.wordWrap", false));
-        assert!(!lang.matches(
-            "Color Theme",
-            "Sets the color theme.",
-            "workbench.colorTheme",
-            false
-        ));
+        let theme = setting_spec("workbench.colorTheme").unwrap();
+        assert!(lang.matches_spec(wrap, false));
+        assert!(!lang.matches_spec(theme, false));
 
         assert_eq!(
             clear_language_filters("@lang:go onSave @lang:rust"),
             "onSave"
         );
+    }
+
+    #[test]
+    fn settings_query_parses_metadata_filters() {
+        let parsed = parse_settings_query("@EXT:Bucode @TAG:terminal @feature:term");
+        assert_eq!(parsed.extension.as_deref(), Some("bucode"));
+        assert_eq!(parsed.tags, vec!["terminal"]);
+        assert_eq!(parsed.feature.as_deref(), Some("term"));
+
+        let terminal = setting_spec("bucode.terminalShell").unwrap();
+        let theme = setting_spec("workbench.colorTheme").unwrap();
+        let ext = parse_settings_query("@ext:bucode");
+        assert!(ext.matches_spec(terminal, false));
+        assert!(!ext.matches_spec(theme, false));
+
+        let tag = parse_settings_query("@tag:theme");
+        assert!(tag.matches_spec(theme, false));
+        assert!(!tag.matches_spec(terminal, false));
+
+        let feature = parse_settings_query("@feature:themes");
+        assert!(feature.matches_spec(theme, false));
+        assert!(!feature.matches_spec(terminal, false));
+
+        // Combined filters are ANDed with free terms; case-insensitive and
+        // unicode terms still match metadata.
+        assert!(setting_matches(
+            "@ext:VSCode @tag:editor @feature:editor wrap",
+            "editor.wordWrap"
+        ));
+        assert!(!setting_matches(
+            "@ext:bucode @feature:editor wrap",
+            "editor.wordWrap"
+        ));
+        assert!(setting_matches("@id:editor.wordwrap", "editor.wordWrap"));
+        assert!(!setting_matches("@id:language", "editor.formatOnSave"));
+        // Unknown @ filters are ignored rather than hiding all rows.
+        assert!(setting_matches("@unknown:value wrap", "editor.wordWrap"));
+        assert!(setting_matches("@tag:", "editor.wordWrap"));
     }
 
     #[test]
