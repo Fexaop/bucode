@@ -1829,6 +1829,7 @@ impl Workbench {
                 self.docs[idx].doc.set_language(new);
                 self.docs[idx].minimap = None;
                 self.docs[idx].fold_ranges.clear();
+                self.docs[idx].sticky_scopes = None;
                 self.docs[idx].folds.clear();
                 self.docs[idx].fold_ranges_version = None;
                 self.docs[idx].provider_fold_ranges.clear();
@@ -6030,6 +6031,7 @@ impl Workbench {
                 self.docs[idx].doc.set_language(new_lang);
                 self.docs[idx].minimap = None;
                 self.docs[idx].fold_ranges.clear();
+                self.docs[idx].sticky_scopes = None;
                 self.docs[idx].folds.clear();
                 self.docs[idx].fold_ranges_version = None;
                 self.docs[idx].provider_fold_ranges.clear();

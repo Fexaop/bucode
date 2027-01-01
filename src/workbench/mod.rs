@@ -232,6 +232,7 @@ impl OpenDoc {
             wrap_key: None,
             fold_ranges: Vec::new(),
             fold_ranges_version: None,
+            sticky_scopes: None,
             manual_fold_ranges: Vec::new(),
             extension_folds: None,
             ext_folds_requested_version: None,
@@ -304,6 +305,7 @@ impl OpenDoc {
         self.wrap_key = None;
         self.fold_ranges.clear();
         self.fold_ranges_version = None;
+        self.sticky_scopes = None;
         self.manual_fold_ranges.clear();
         self.extension_folds = None;
         self.ext_folds_requested_version = None;
@@ -953,6 +955,9 @@ pub struct OpenDoc {
     /// Fold ranges `(start, end)` (inclusive hidden end) detected for this doc.
     pub fold_ranges: Vec<(usize, usize)>,
     fold_ranges_version: Option<u64>,
+    /// Parent-linked sticky-scroll scope index derived from `fold_ranges`.
+    /// Built lazily and cleared whenever the fold ranges change.
+    pub(super) sticky_scopes: Option<crate::model::sticky_scroll::StickyScopeIndex>,
     /// User-defined folding ranges created from editor selections.
     pub manual_fold_ranges: Vec<(usize, usize)>,
     /// Folding ranges returned by an extension provider for a document version.
@@ -8176,6 +8181,13 @@ impl Workbench {
             .unwrap_or(base)
     }
 
+    /// Resolve an integer setting, honoring language-specific overrides.
+    pub fn doc_usize_setting(&self, idx: usize, key: &str, base: usize) -> usize {
+        self.doc_language_id(idx)
+            .and_then(|lang| self.settings.language_usize(lang, key))
+            .unwrap_or(base)
+    }
+
     /// Whether the given document currently wraps, including a transient
     /// per-model override from Toggle Word Wrap and language overrides.
     pub fn doc_word_wrap(&self, idx: usize) -> bool {
@@ -8292,6 +8304,7 @@ impl Workbench {
                 let open = &mut self.docs[idx];
                 open.fold_ranges = ranges;
                 open.fold_ranges_version = Some(version);
+                open.sticky_scopes = None;
                 open.folds.retain(|s| {
                     open.fold_ranges
                         .binary_search_by_key(s, |r| r.0)
@@ -8420,6 +8433,7 @@ impl Workbench {
             open.provider_fold_ranges.clear();
             open.provider_fold_ranges_version = None;
             open.fold_ranges_version = None;
+            open.sticky_scopes = None;
             open.wrap_key = None;
         }
     }

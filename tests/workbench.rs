@@ -11785,6 +11785,125 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
 }
 
 #[test]
+fn sticky_scroll_pins_scopes_caps_click_jumps_and_language_override() {
+    let dir = temp_dir("sticky-scroll");
+    let file = dir.join("main.rs");
+    let mut source = String::from("fn outer() {\n    if ready {\n");
+    for i in 0..60 {
+        source.push_str(&format!("        let v{i} = {i};\n"));
+    }
+    source.push_str("    }\n}\n");
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("sticky-scroll");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.settings.sticky_scroll_enabled);
+            assert_eq!(wb.settings.sticky_scroll_max_line_count, 5);
+            assert_eq!(
+                wb.doc_usize_setting(0, "editor.stickyScroll.maxLineCount", 5),
+                5
+            );
+        }
+        // Scroll inside both nested scopes.
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].scroll_y = 20.0 * LINE_H;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "sticky-row-0").is_some(),
+            "outer scope should be pinned"
+        );
+        assert!(
+            cx.element_bounds(w, "sticky-row-1").is_some(),
+            "inner scope should be pinned"
+        );
+        assert!(
+            cx.element_bounds(w, "sticky-row-2").is_none(),
+            "body line should not be pinned"
+        );
+        // A scope header at the top of the viewport is not duplicated.
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].scroll_y = LINE_H;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "sticky-row-0").is_some());
+        assert!(cx.element_bounds(w, "sticky-row-1").is_none());
+
+        // maxLineCount keeps the innermost scopes.
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].scroll_y = 20.0 * LINE_H;
+            wb.settings.sticky_scroll_max_line_count = 1;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "sticky-row-0").is_none());
+        assert!(cx.element_bounds(w, "sticky-row-1").is_some());
+
+        // Clicking a pinned row jumps to its header line.
+        let row = cx.element_bounds(w, "sticky-row-1").unwrap();
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor().line, 1);
+            assert!(
+                (wb.docs[0].scroll_y - LINE_H).abs() < 0.5,
+                "click should scroll to the header: {}",
+                wb.docs[0].scroll_y
+            );
+        }
+
+        // Disabling the setting hides sticky rows.
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].scroll_y = 20.0 * LINE_H;
+            wb.settings.sticky_scroll_enabled = false;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "sticky-row-0").is_none());
+        assert!(cx.element_bounds(w, "sticky-row-1").is_none());
+
+        // Language-specific overrides apply to matching editors.
+        std::fs::create_dir_all(cfg.join("User")).unwrap();
+        std::fs::write(
+            cfg.join("User/settings.json"),
+            r#"{ "[rust]": { "editor.stickyScroll.enabled": false, "editor.stickyScroll.maxLineCount": 2 } }"#,
+        )
+        .unwrap();
+        h.update(cx, |wb, _, _| {
+            wb.reload_config();
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.doc_bool_setting(
+                0,
+                "editor.stickyScroll.enabled",
+                wb.settings.sticky_scroll_enabled
+            ));
+            assert_eq!(
+                wb.doc_usize_setting(0, "editor.stickyScroll.maxLineCount", 5),
+                2
+            );
+        }
+        assert!(cx.element_bounds(w, "sticky-row-1").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn folding_navigation_goto_parent_previous_and_next() {
     let dir = temp_dir("fold-nav");
     let file = dir.join("main.rs");
@@ -13184,6 +13303,69 @@ fn settings_view_opens_from_bottom_gear_has_scope_search_and_toggles() {
         cx.draw(w);
         assert!(!wb(&h, cx).settings_open);
         assert!(cx.element_bounds(w, "tab-0").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn sticky_scroll_settings_rows_toggle_cycle_and_show_under_language_filter() {
+    let dir = temp_dir("sticky-settings");
+    std::fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
+    let file = dir.join("a.rs");
+    let cfg = temp_config("sticky-settings");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command_with_args(
+                "workbench.action.openSettings",
+                &[serde_json::json!("sticky")],
+                window,
+                cx,
+            );
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "settings-row-sticky-scroll").is_some());
+        assert!(cx
+            .element_bounds(w, "settings-row-sticky-scroll-max-lines")
+            .is_some());
+
+        let row = cx.element_bounds(w, "settings-row-sticky-scroll").unwrap();
+        cx.simulate_click(w, row.origin.x + 80.0, row.origin.y + 16.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).settings.sticky_scroll_enabled);
+
+        let row = cx
+            .element_bounds(w, "settings-row-sticky-scroll-max-lines")
+            .unwrap();
+        cx.simulate_click(w, row.origin.x + 80.0, row.origin.y + 16.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).settings.sticky_scroll_max_line_count, 10);
+        let user_text = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(
+            user_text.contains("\"editor.stickyScroll.enabled\": false"),
+            "{user_text}"
+        );
+        assert!(
+            user_text.contains("\"editor.stickyScroll.maxLineCount\": 10"),
+            "{user_text}"
+        );
+
+        // Both keys accept language overrides and stay visible with @lang:.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command_with_args(
+                "workbench.action.openSettings",
+                &[serde_json::json!("@lang:rust")],
+                window,
+                cx,
+            );
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "settings-row-sticky-scroll").is_some());
+        assert!(cx
+            .element_bounds(w, "settings-row-sticky-scroll-max-lines")
+            .is_some());
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);

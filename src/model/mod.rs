@@ -70,6 +70,7 @@ pub mod rope;
 pub mod session;
 pub mod settings;
 pub mod snippet;
+pub mod sticky_scroll;
 pub mod syntax;
 pub mod task;
 pub mod terminal;

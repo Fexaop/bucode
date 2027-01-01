@@ -71,8 +71,9 @@ Core parity means:
   - Snippets have limited mirrored deletion/undo and transform grammar.
   - Find is single-line and capped at 2,000 matches; no replace-in-files/full
     workspace replace behavior or search editor parity.
-  - Folding/wrap are heuristic; sticky scroll, bracket pair colorization/guides,
-    and exact word-wrap behavior are incomplete.
+  - Folding/wrap are heuristic; bracket pair colorization/guides and exact
+    word-wrap behavior are incomplete. Sticky scroll is implemented from fold
+    ranges with `editor.stickyScroll.enabled` / `maxLineCount` settings.
   - No diff editor or 3-way merge editor.
   - LSP semantic token styling/modifiers and delta are partial; provider kinds
     such as selection ranges/call hierarchy/document links are incomplete.
